@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.1
+
+- Preserve typed owner rejections through PostgreSQL snapshot context managers.
+- A repository without an active sprint returns the intended rejection instead of an internal handler error.
+- No migration, operation catalog, or schema compatibility changes (Work35; runtime accepts 32–35).
+
 ## 0.31.0
 
 - Added browser-administrator operations to export and restore repository work history.
