@@ -155,9 +155,12 @@ class InvocationContext(Protocol):
     repo_id: str | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class ApplicationRejection(Exception):
-    """A stable caller-visible rejection, not an infrastructure failure."""
+    """A stable caller-visible rejection, not an infrastructure failure.
+
+    Exceptions must allow traceback assignment by generator context managers.
+    """
 
     code: str
     message: str
