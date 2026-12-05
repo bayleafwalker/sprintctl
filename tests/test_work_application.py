@@ -645,6 +645,23 @@ def test_work_read_context_returns_the_exact_frozen_v1_contract(conn, active_spr
     assert result["next_action"]["kind"] == "start-ready-item"
 
 
+def test_work_read_context_preserves_rejection_through_snapshot(conn):
+    class SnapshotBackend:
+        @contextmanager
+        def repeatable_read_snapshot(self, store):
+            yield store
+
+        def __getattr__(self, name):
+            return getattr(db, name)
+
+    app = _application(store=conn, backend=SnapshotBackend())
+    with pytest.raises(ApplicationRejection) as rejected:
+        app.invoke("work.read.context", {}, _context())
+    assert rejected.value.code == "sprint-not-found"
+    assert rejected.value.http_status == 404
+    assert str(rejected.value) == "no active sprint found"
+
+
 def test_work_read_context_candidates_returns_reservation_admissible_explicit_target(
     conn, active_sprint
 ):

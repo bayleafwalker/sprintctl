@@ -638,6 +638,33 @@ def test_handoff_snapshot_rejection_closes_sibling_without_altering_caller(store
         store.conn.close()
 
 
+def test_context_snapshot_no_active_sprint_preserves_typed_rejection(store_factory):
+    store = store_factory("context-no-active-sprint")
+    pg.list_sprints(store)
+    status = store.conn.info.transaction_status
+    siblings = []
+
+    def factory():
+        connection = psycopg.connect(_PG_URL, row_factory=dict_row)
+        siblings.append(connection)
+        return connection
+
+    store.connection_factory = factory
+    try:
+        with pytest.raises(ApplicationRejection) as rejected:
+            _application(store, {}).invoke(
+                "work.read.context", {}, _context("reader", None, None),
+            )
+        assert rejected.value.code == "sprint-not-found"
+        assert rejected.value.http_status == 404
+        assert str(rejected.value) == "no active sprint found"
+        assert len(siblings) == 1 and siblings[0].closed
+        assert store.conn.info.transaction_status == status
+    finally:
+        store.conn.rollback()
+        store.conn.close()
+
+
 def test_snapshot_uses_store_connection_factory_instead_of_redacted_dsn(monkeypatch):
     class Transaction:
         def __enter__(self):
