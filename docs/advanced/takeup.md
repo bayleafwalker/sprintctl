@@ -54,24 +54,30 @@ sprintctl takeup show --sprint-id <id> --json
 `sprintctl render` and `sprintctl sprint show --detail` include active takeups
 when any exist.
 
-Release stale takeups whose actionq runtime session is no longer active:
+### Recovery after native runtime termination
+
+The ActionQ-backed `takeup sweep` is retired. Neither absence from the old
+ActionQ session directory nor takeup age proves that a native runtime has
+ended. The old command and its flags (`--sprint-id`, `--actionctl-bin`,
+`--stale-after`, `--json`) remain as an explicit nonzero compatibility
+refusal. No subprocess or store is opened, no release is recorded, and no
+takeup is classified as stale by that invocation.
+
+In an authorized local SQLite store, examine the recorded actor and instance
+with `takeup list/show --json`. Confirm the holder's or native runtime's
+termination evidence before making an explicit scoped release:
 
 ```sh
-sprintctl takeup sweep --json
+sprintctl takeup release --sprint-id <id> --actor <name> \
+  --instance-id <reviewed-instance> --reason confirmed-ended --json
 ```
 
-By default, sweep only releases active takeups that recorded a
-`runtime_session_id` and whose session is absent from `actionctl sessions
---active`. To clean up old pre-integration takeups that never recorded a runtime
-session, pass a conservative age threshold:
-
-```sh
-sprintctl takeup sweep --stale-after 86400 --json
-```
-
-Sweep is append-only. It records `sprint-released` events with `actor=sweep`,
-`reason=session-not-active` or `reason=no-session-stale`, and
-`matched_takeup_event_id` pointing at the takeup being released.
+Existing historical sweep events and their `session-not-active` or
+`no-session-stale` reason and matched event ID remain historical evidence;
+the new command never rewrites or erases them. A reviewed manual release
+continues to append a `sprint-released` event. Takeup commands, including
+release, remain unavailable through the served catalog; do not switch
+backend to manufacture a sweep or use a direct store without authorization.
 
 ## Force
 

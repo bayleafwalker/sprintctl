@@ -367,6 +367,11 @@ def _guard_served_command(command_path: str, params: dict[str, object]) -> None:
     if config is None or disposition == "catalog":
         return
     replacements = {
+        "takeup sweep": (
+            "Legacy ActionQ sweep is retired on all backends. "
+            "Do not switch backend to sweep; use authorized operator review of "
+            "native runtime state and an explicit local release if applicable."
+        ),
         "session resume": (
             "The combined session-resume contract is not yet served. "
             "Use 'sprintctl usage --context --json', 'sprintctl next-work --json --explain', "
