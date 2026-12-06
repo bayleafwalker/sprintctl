@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.3
+
+- Retire the legacy ActionQ-backed local takeup sweep: old invocations fail closed without connecting to a provider or releasing any takeup.
+- Preserve explicit reviewed local takeup release, historical records, and the served-mode refusal.
+- No migration, operation catalog, or served schema compatibility change (Work35; runtime accepts 32–35).
+
 ## 0.31.2
 
 - Allow hosted composition to bound the lifetime of transient PostgreSQL read-snapshot connections.
