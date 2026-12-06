@@ -32,13 +32,14 @@ TABLES = (
 FUNCTIONS = (
     "append_only",
     "guard_work_evidence",
+    "guard_work_run",
     "approve_historical_manifest",
     "close_historical_manifest",
     "import_historical_material",
     "historical_import_receipt",
 )
 EXPECTED_CATALOG_FINGERPRINT = (
-    "79907dd9934bf936165538f13e9b4c258acde148f4b50c326ab120f09a6093c4"
+    "eb6bf9dd25b284c25ad9cf9f230b740464dfb16529a633ae0e0cc5a9f9665344"
 )
 
 
@@ -274,7 +275,7 @@ def _catalog_content(cur) -> dict:
         "triggers": """SELECT n.nspname,c.relname,t.tgname,pg_get_triggerdef(t.oid),t.tgenabled
             FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE NOT t.tgisinternal AND (n.nspname='work_evidence' OR
-                (n.nspname='work' AND c.relname='evidence_item' AND t.tgname LIKE 'sprintctl_historical_%'))
+                (n.nspname='work' AND c.relname IN ('evidence_item','run') AND t.tgname LIKE 'sprintctl_historical_%'))
             ORDER BY n.nspname,c.relname,t.tgname""",
     }
     return {key: _rows(cur, q) for key, q in queries.items()}
@@ -488,6 +489,18 @@ CREATE TRIGGER sprintctl_historical_guard_row BEFORE INSERT OR UPDATE OR DELETE 
 CREATE TRIGGER sprintctl_historical_guard_truncate BEFORE TRUNCATE ON work.evidence_item
  FOR EACH STATEMENT EXECUTE FUNCTION work_evidence.guard_work_evidence();
 
+CREATE FUNCTION work_evidence.guard_work_run() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+  IF EXISTS(SELECT 1 FROM work_evidence.historical_manifest WHERE repo_id=OLD.repo_id AND run_id=OLD.run_id) THEN
+    RAISE EXCEPTION 'historical import run is immutable' USING ERRCODE='23514';
+  END IF;
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER sprintctl_historical_run_guard BEFORE UPDATE OR DELETE ON work.run
+ FOR EACH ROW EXECUTE FUNCTION work_evidence.guard_work_run();
+
 CREATE FUNCTION work_evidence.approve_historical_manifest(p_bytes bytea,p_sha text) RETURNS jsonb
 LANGUAGE plpgsql SET search_path=pg_catalog AS $$
 DECLARE j json; m jsonb; e jsonb; original json; n integer; i integer:=0; at_time timestamptz;
@@ -525,7 +538,7 @@ BEGIN
   IF n NOT BETWEEN 1 AND 100000 OR expiry<=at_time OR expiry>at_time+interval '24 hours' THEN
     RAISE EXCEPTION 'manifest expiry or count invalid' USING ERRCODE='22023';
   END IF;
-  SELECT * INTO r FROM work.run WHERE repo_id=m->>'target_repo_id' AND run_id=m->>'import_run_id' FOR KEY SHARE;
+  SELECT * INTO r FROM work.run WHERE repo_id=m->>'target_repo_id' AND run_id=m->>'import_run_id' FOR UPDATE;
   IF NOT FOUND OR r.workspace_id<>m->>'target_workspace_id' OR r.principal_id<>m->>'import_run_principal_id'
      OR r.grant_id IS NOT NULL OR r.grant_ids<>'[]'::jsonb OR r.claim_ids<>'[]'::jsonb
      OR EXISTS(SELECT 1 FROM work.evidence_item WHERE repo_id=r.repo_id AND run_id=r.run_id) THEN

@@ -74,7 +74,8 @@ def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool, target_version:
 
     store = _remote_schema_store(pg_url)
     try:
-        result = _pg_migrations.migrate_schema(store, target_version=int(target_version) if target_version is not None else None)
+        result = (_pg_migrations.migrate_schema(store) if target_version is None
+                  else _pg_migrations.migrate_schema(store, target_version=int(target_version)))
     finally:
         store.conn.close()
     if as_json:

@@ -266,7 +266,7 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
             from .agent_inbox_schema import inspect_catalog as inspect_agent_inbox
             agent_inbox = inspect_agent_inbox(cur)
             from .approval_schema import inspect_catalog as inspect_approval
-            approval = inspect_approval(cur)
+            approval = inspect_approval(cur, historical_guard=True) if state.version == 36 else inspect_approval(cur)
             from .delegation_schema import inspect_catalog as inspect_delegation
             if state.version is not None and state.version >= 31:
                 from . import work_currentness_schema
@@ -291,6 +291,18 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
             if state.version == 36:
                 from .historical_import_schema import inspect_catalog as inspect_historical
                 historical_storage = inspect_historical(cur)
+            elif state.version is not None and MINIMUM_SCHEMA_VERSION <= state.version < 36:
+                # An empty preprovisioned namespace is allowed at the previous
+                # coordinate. Populated history under an old ledger is not a
+                # valid schema36 deployment and may not be silently served.
+                cur.execute("""SELECT current_schema()='work' AND EXISTS(
+                    SELECT 1 FROM pg_namespace n WHERE n.nspname='work_evidence'
+                    AND (obj_description(n.oid,'pg_namespace') IS NOT NULL
+                    OR EXISTS(SELECT 1 FROM pg_class c WHERE c.relnamespace=n.oid)
+                    OR EXISTS(SELECT 1 FROM pg_proc p WHERE p.pronamespace=n.oid))
+                ) AS historical_namespace_populated""")
+                if _value(cur.fetchone(), "historical_namespace_populated"):
+                    historical_storage = {"available": True, "complete": False, "catalog_fingerprint": None}
     finally:
         if was_idle:
             store.conn.rollback()
@@ -726,6 +738,12 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
                 install(cur)
                 cur.execute("UPDATE schema_version SET version = %s", (36,))
                 applied.append(36)
+                # Independently qualify all existing owner guards plus the new
+                # history boundary while the same DDL/ledger transaction can
+                # still roll back. Never publish a schema36 ledger that the
+                # composed read-only owner handshake would refuse.
+                if not compatibility_handshake(store)["compatible"]:
+                    raise RemoteSchemaMigrationError("schema36 complete owner compatibility qualification failed")
         store.conn.commit()
     except Exception:
         store.conn.rollback()

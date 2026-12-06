@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import threading
@@ -37,9 +38,13 @@ def estate(monkeypatch):
 
     root = Path(ROOT).resolve()
     assert root.is_relative_to(Path("/tmp")) and (root / "data").is_dir()
-    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert (
+        stat.S_IMODE(root.stat().st_mode) == 0o700 and root.stat().st_uid == os.getuid()
+    )
     base = {"host": str(root / "sock"), "port": 55483, "row_factory": dict_row}
-    admin = psycopg.connect(dbname="postgres", autocommit=True, **base)
+    admin = psycopg.connect(
+        dbname="postgres", user="pgadmin_s4_disposable", autocommit=True, **base
+    )
     identity = admin.execute(
         "SELECT current_setting('data_directory') AS path,inet_server_addr() AS addr"
     ).fetchone()
@@ -73,7 +78,9 @@ def estate(monkeypatch):
             dbname=database, user=names[purpose], options="-c search_path=work", **base
         )
 
-    with psycopg.connect(dbname=database, **base) as provision:
+    with psycopg.connect(
+        dbname=database, user="pgadmin_s4_disposable", **base
+    ) as provision:
         for namespace in ("work", "work_evidence"):
             provision.execute(
                 sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
@@ -299,6 +306,11 @@ def test_canonical_preconditions_rollback_and_exact_catalog(estate, monkeypatch)
         conn.execute("DELETE FROM work.evidence_item WHERE run_id=%s", (old_run,))
     with connect("migration") as conn:
         conn.execute("CREATE TABLE work_evidence.foreign_fixture(id int)")
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+        assert (
+            not h["compatible"] and h["reason"] == "historical-import-storage-invalid"
+        )
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
         migrate(estate)
     assert version(estate) == 35
@@ -316,6 +328,28 @@ def test_canonical_preconditions_rollback_and_exact_catalog(estate, monkeypatch)
             == schema.EXPECTED_CATALOG_FINGERPRINT
         )
     with connect("migration") as conn:
+        conn.execute(
+            "ALTER TABLE work.run DISABLE TRIGGER sprintctl_historical_run_guard"
+        )
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+        assert (
+            not h["compatible"] and h["reason"] == "historical-import-storage-invalid"
+        )
+    with connect("migration") as conn:
+        conn.execute(
+            "ALTER TABLE work.run ENABLE TRIGGER sprintctl_historical_run_guard"
+        )
+        conn.execute(
+            "ALTER TABLE work.run DISABLE TRIGGER sprintctl_run_binding_immutable"
+        )
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+        assert not h["compatible"] and h["reason"] == "approval-storage-partial"
+    with connect("migration") as conn:
+        conn.execute(
+            "ALTER TABLE work.run ENABLE TRIGGER sprintctl_run_binding_immutable"
+        )
         conn.execute(
             sql.SQL(
                 "GRANT SELECT (material_bytes) ON work_evidence.historical_material TO {}"
@@ -388,6 +422,33 @@ def test_manifest_owned_transaction_chain_replay_and_runtime_denials(estate):
     second = import_row(estate, digest, 1, rows[1])
     third = import_row(estate, digest, 2, rows[2])
     assert counts(estate) == (1, 3, 3, 3, 3)
+    with connect("migration") as conn:
+        stored = conn.execute(
+            "SELECT content_digest,material_bytes FROM work_evidence.historical_material"
+        ).fetchall()
+        assert {
+            item["content_digest"]: bytes(item["material_bytes"]) for item in stored
+        } == {content_digest(row): row for row in rows}
+        source_scopes = conn.execute(
+            "SELECT DISTINCT repo_id,source_scope FROM work_evidence.historical_identity"
+        ).fetchall()
+        assert source_scopes and all(
+            item["repo_id"] == "fixture-target"
+            and item["source_scope"] != item["repo_id"]
+            for item in source_scopes
+        )
+    deny(
+        estate,
+        "migration",
+        "UPDATE work_evidence.historical_material SET material_bytes=material_bytes",
+        code="23514",
+    )
+    deny(
+        estate,
+        "migration",
+        "DELETE FROM work_evidence.historical_receipt",
+        code="23514",
+    )
     with connect("importer") as conn:
         assert (
             conn.execute(
@@ -462,7 +523,14 @@ def test_manifest_owned_transaction_chain_replay_and_runtime_denials(estate):
         (run,),
         "23514",
     )
-    deny(estate, "runtime", "DELETE FROM work.run WHERE run_id=%s", (run,))
+    deny(
+        estate,
+        "runtime",
+        "UPDATE work.run SET grant_ids=%s::jsonb WHERE run_id=%s",
+        (json.dumps(["fixture-new-grant"]), run),
+        "23514",
+    )
+    deny(estate, "runtime", "DELETE FROM work.run WHERE run_id=%s", (run,), "23514")
     deny(
         estate,
         "runtime",
@@ -697,3 +765,76 @@ def test_historical_chain_not_a_bound_effect_prerequisite(estate):
             ).fetchone()["n"]
             == 0
         )
+
+
+def test_raw_historical_decision_and_report_only_gap_preserve_no_authored_authority(
+    estate,
+):
+    from sprintctl.historical_source import prepare_index_gap
+    from tests.test_historical_source import INDEX, event, index_row
+
+    _, connect, login = estate
+    migrate(estate)
+    raw = prepare(event(cls="decision"))
+    gap = prepare_index_gap(
+        binding=INDEX,
+        review=REVIEW,
+        source_row=index_row(event_id="ad:" + "E" * 26, origin_seq=3),
+    )
+    run = registered_run(estate)
+    manifest_raw, digest = manifest(estate, run, [raw, gap])
+    approve(estate, manifest_raw, digest)
+    login(True)
+    for ordinal, source in enumerate([raw, gap]):
+        receipt = import_row(estate, digest, ordinal, source)
+        assert receipt["establishes_terminal_decision"] is False
+    with connect("migration") as conn:
+        materials_ = conn.execute(
+            "SELECT material_bytes FROM work_evidence.historical_material"
+        ).fetchall()
+        decoded = [json.loads(bytes(value["material_bytes"])) for value in materials_]
+        gap_value = next(v for v in decoded if v["representation"] == "index-only-gap")
+        assert (
+            gap_value["raw_line_available"] is False
+            and gap_value["original_event"] is None
+        )
+        decision = next(v for v in decoded if v["representation"] == "raw-line")
+        assert decision["original_record_class"] == {
+            "present": True,
+            "value": "decision",
+        }
+        assert (
+            conn.execute("SELECT count(*) AS n FROM work.work_decision").fetchone()["n"]
+            == 0
+        )
+
+
+def test_full_composed_compatibility_failure_rolls_back_ddl_and_ledger(
+    estate, monkeypatch
+):
+    _, connect, _ = estate
+    migrate(estate, 35)
+    original = pg_migrations.compatibility_handshake
+
+    def refuse_after_ddl(store):
+        observed = original(store)
+        if observed["remote_schema"]["actual"] == 36:
+            assert observed["compatible"]
+            return {**observed, "compatible": False}
+        return observed
+
+    monkeypatch.setattr(pg_migrations, "compatibility_handshake", refuse_after_ddl)
+    with pytest.raises(
+        pg_migrations.RemoteSchemaMigrationError, match="complete owner compatibility"
+    ):
+        migrate(estate)
+    assert version(estate) == 35
+    with connect("migration") as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='work_evidence'"
+            ).fetchone()["n"]
+            == 0
+        )
+    monkeypatch.setattr(pg_migrations, "compatibility_handshake", original)
+    assert migrate(estate)["applied_versions"] == [36]

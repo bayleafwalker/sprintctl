@@ -3,10 +3,15 @@
 set -euo pipefail
 : "${PG_BIN:?set path to exact PostgreSQL 16 bin directory}"
 : "${PYTHON:?set path to test environment Python with psycopg and pytest}"
+pg_bin=$PG_BIN
+test_python=$PYTHON
+# libpq ambient PG* variables can redirect otherwise explicit connections.
+while IFS= read -r name; do unset "$name"; done < <(compgen -e | grep '^PG' || true)
 root=$(mktemp -d /tmp/sprintctl-s4-pg-XXXXXX)
 chmod 700 "$root"
 mkdir -m700 "$root/sock"
-"$PG_BIN/initdb" -D "$root/data" --auth-local=trust --auth-host=reject --no-locale -E UTF8 >"$root/init.log"
-"$PG_BIN/pg_ctl" -D "$root/data" -l "$root/server.log" -o "-k $root/sock -c listen_addresses='' -p 55483" start >/dev/null
-trap '"$PG_BIN/pg_ctl" -D "$root/data" -m fast stop >/dev/null; printf "Disposable evidence: %s\n" "$root"' EXIT
-env -u SPRINTCTL_URL -u SPRINTCTL_TEST_PG_URL -u PGPASSWORD -u PGHOST -u PGUSER -u PGDATABASE   SPRINTCTL_S4_DISPOSABLE_ROOT="$root" PYTHONPATH="$PWD" "$PYTHON" -m pytest -q tests/test_historical_import_pg.py "$@"
+"$pg_bin/initdb" -D "$root/data" -U pgadmin_s4_disposable --auth-local=trust --auth-host=reject --no-locale -E UTF8 >"$root/init.log"
+"$pg_bin/pg_ctl" -D "$root/data" -l "$root/server.log" -o "-k $root/sock -c listen_addresses='' -p 55483" start >/dev/null
+trap '"$pg_bin/pg_ctl" -D "$root/data" -m fast stop >/dev/null; printf "Disposable evidence: %s\n" "$root"' EXIT
+env -i PATH="$PATH" HOME="$root" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+  SPRINTCTL_S4_DISPOSABLE_ROOT="$root" PYTHONPATH="$PWD" "$test_python" -m pytest -q tests/test_historical_import_pg.py "$@"

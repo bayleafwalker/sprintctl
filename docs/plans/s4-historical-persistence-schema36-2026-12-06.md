@@ -49,8 +49,14 @@ obtains only schema USAGE and execute on the exact two entrypoints below.
 The owner catalog probe checks exact normal role boundary and participating
 storage, constraints, indexes, SQL function definitions and triggers,
 without reading material. PostgreSQL 16.16 observed catalog fingerprint:
-`79907dd9934bf936165538f13e9b4c258acde148f4b50c326ab120f09a6093c4`.
-No ad-hoc repair of missing/altered historical storage at runtime.
+`eb6bf9dd25b284c25ad9cf9f230b740464dfb16529a633ae0e0cc5a9f9665344`.
+No ad-hoc repair of missing/altered historical storage at runtime. The
+existing schema26 approval catalog still fingerprints every original
+trigger; only the exact added schema36 run guard is accounted for by
+the separate historical fingerprint at schema36. Complete composed
+compatibility is verified *inside* the schema36 migration transaction
+before ledger commit. A populated historical namespace under an older
+owner ledger refuses instead of silently serving mismatched history.
 
 ## Owner-admin approval (separate from importer)
 
@@ -123,7 +129,8 @@ claims**, no old run/actor/grant authority, and opaque digest-only
 reference. Ordinary runtime may read its standard opaque chain item,
 not private raw contents. The migration reserves this kind/reference
 and protects the dedicated run from ordinary inserts, update/delete or
-cascade deletion of its historical chain rows. Existing ordinary runs
+cascade deletion of its historical chain rows and from mutation of the
+approved import run itself (including later grant/claim arrays). Existing ordinary runs
 continue their previous chain contract. Historical evidence cannot satisfy
 the protected artifact verification kind or bound effect causal-tail
 admission. It never writes terminal/effect authority.
@@ -132,7 +139,9 @@ admission. It never writes terminal/effect authority.
 
 All private material/manifest/closure/source identities and exact receipts
 must survive a qualified owner-controlled database backup/restore with
-the existing Work run-chain references. Ordinary portable Work task-graph
+the existing Work run-chain references and original tenant role
+coordinates. A different-role/different-tenant restore is not qualified
+by this slice and must not silently relabel prior importer identities. Ordinary portable Work task-graph
 archive is not that full database backup. The separate Cloud/Appservice
 owner must preserve isolated namespace/owner/grants, include it in
 retirement dump/catalog verification, and restore importer NOLOGIN with

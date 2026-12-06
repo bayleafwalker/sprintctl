@@ -74,13 +74,17 @@ def install(cur: Any) -> None:
     cur.execute(DDL)
 
 
-def inspect_catalog(cur: Any) -> dict[str, Any]:
+def inspect_catalog(cur: Any, *, historical_guard: bool = False) -> dict[str, Any]:
     """Return an exact schema fingerprint for startup compatibility checks."""
     from .agent_inbox_schema import inspect_relations
 
     return inspect_relations(
         cur, relations=RELATIONS, functions=FUNCTIONS, table_total=len(TABLES),
         expected=EXPECTED_CATALOG_FINGERPRINT, trigger_tables=TRIGGER_TABLES,
+        # At schema36 this one added run trigger is independently and exactly
+        # covered by the separate historical storage fingerprint. Every other
+        # original trigger remains in the schema26 fingerprint.
+        excluded_trigger_names=("sprintctl_historical_run_guard",) if historical_guard else (),
     )
 
 

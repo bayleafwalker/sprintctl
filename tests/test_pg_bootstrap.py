@@ -96,6 +96,8 @@ class _SchemaCursor:
         raise AssertionError(f"unexpected fetchall for query: {self._query}")
 
     def fetchone(self):
+        if "AS historical_namespace_populated" in self._query:
+            return {"historical_namespace_populated": False}
         if "WITH names(name) AS (VALUES ('work_run_invocation_binding')" in self._query:
             # This fake models schemas before migration 23, so none of the
             # append-only invocation binding/attempt objects exist yet.
