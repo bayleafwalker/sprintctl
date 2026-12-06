@@ -352,7 +352,7 @@ class TestProducerOutboxIngestion:
             conn=psycopg.connect(_PG_URL, row_factory=dict_row),
             repo_id=repo_id,
         )
-        pg.init_db(rebuild_store)
+        pg.init_db(rebuild_store, target_version=35)
         try:
             records = self._records(tmp_path, count=4)
             admitted = pg.ingest_records(rebuild_store, records)

@@ -181,7 +181,7 @@ def test_foreign_repository_events_and_receipts_are_not_used(seed_driver, pg_tes
     d = seed_driver
     event = d.candidate()
     foreign = replace(d.store, repo_id=pg_test_scope("seed-foreign"), authority_repo_uuid=str(uuid4()))
-    pg.init_db(foreign)
+    pg.init_db(foreign, target_version=35)
     source = pg.create_sprint(foreign, "foreign source", status="active")
     pg.create_event(foreign, source, "foreign", event_type="backlog-seeded", payload={"source_event_id": event})
     assert len(d.seed()) == 1

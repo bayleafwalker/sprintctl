@@ -10,7 +10,7 @@ def lifecycle_driver(pg_test_scope):
     connection = psycopg.connect(_PG_URL, row_factory=dict_row)
     assert_disposable_connection(connection)
     store = pg.PgStore(connection, pg_test_scope('lifecycle'))
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     sprint = pg.create_sprint(store, 'lifecycle', status='active')
     track = pg.get_or_create_track(store, sprint, 'lifecycle')
     item = pg.create_work_item(store, sprint, track, 'lifecycle')

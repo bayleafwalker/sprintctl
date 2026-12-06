@@ -114,7 +114,7 @@ def runtime(pg_test_scope):
         authority_repo_uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, f"sprintctl-repo:{repo_id}")),
         connection_factory=factory,
     )
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     runtime = SimpleNamespace(
         store=store,
         app=WorkApplication.postgres(store),

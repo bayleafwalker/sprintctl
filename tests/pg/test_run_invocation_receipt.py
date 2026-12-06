@@ -39,7 +39,7 @@ def receipt_store(pg_test_scope, store):
             cur.execute(f'SET search_path TO "{schema}"')
         conn.commit()
         store = pg.PgStore(conn=conn, repo_id=repo_id)
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
         yield store
     finally:
         conn.rollback()

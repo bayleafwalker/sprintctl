@@ -86,7 +86,7 @@ def test_signed_gateway_delivery_and_private_owner_readback(
         token_scopes=frozenset({"vuoro:work.read", "vuoro:evidence.record"}),
     )
     try:
-        pg.init_db(store)
+        pg.init_db(store, target_version=35)
         sprint = pg.create_sprint(store, "private-receiver", status="active")
         track = pg.get_or_create_track(store, sprint, "receiver")
         work_item_id = pg.create_work_item(store, sprint, track, "Private receiver fixture")

@@ -179,7 +179,7 @@ def test_two_phase_status_caller_keeps_target_pending_until_caller_rollback(muta
 def test_foreign_repository_sprint_remains_missing(mutation_driver, pg_test_scope, operation, value):
     d = mutation_driver
     foreign = replace(d.store, repo_id=pg_test_scope("mutation-foreign"), authority_repo_uuid=str(uuid4()))
-    pg.init_db(foreign)
+    pg.init_db(foreign, target_version=35)
     sprint = pg.create_sprint(foreign, "foreign kind/status")
     before = pg.get_sprint(foreign, sprint)
     with pytest.raises(ValueError, match=f"Sprint #{sprint} not found"):

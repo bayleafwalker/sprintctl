@@ -112,10 +112,10 @@ class TestSchema13:
         assert pg.get_sprint(store, sprint_id) is not None
 
     def test_migration_is_idempotent_at_13(self, store):
-        pg_migrations.migrate_schema(store)
-        result = pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
+        result = pg_migrations.migrate_schema(store, target_version=35)
         assert result["applied_versions"] == []
-        assert result["to_version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+        assert result["to_version"] == 35
         with store.conn.cursor() as cur:
             cur.execute(
                 "SELECT confdeltype FROM pg_constraint "

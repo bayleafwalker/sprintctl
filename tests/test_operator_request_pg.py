@@ -83,7 +83,7 @@ def request_owner(request):
         authority_repo_uuid=str(uuid4()),
         connection_factory=lambda: psycopg.connect(_PG_URL, row_factory=dict_row),
     )
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     sprint_id = pg.create_sprint(store, "operator-request-db-tests", status="active")
     track_id = pg.get_or_create_track(store, sprint_id, "request-tests")
     item_id = pg.create_work_item(store, sprint_id, track_id, "Operator request fixture")

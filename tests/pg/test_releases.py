@@ -329,7 +329,7 @@ class TestSchema15Migration:
                 patch.setattr(delegation_schema, "install", lambda cur: None)
                 patch.setattr(work_currentness_schema, "install", lambda cur: None)
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
-                pg_migrations.migrate_schema(store)
+                pg_migrations.migrate_schema(store, target_version=35)
             with conn.cursor() as cur:
                 cur.execute("UPDATE schema_version SET version = 14")
                 cur.execute("SELECT to_regclass('work_release') AS relation")
@@ -347,14 +347,14 @@ class TestSchema15Migration:
                 )
             conn.commit()
 
-            assert pg_migrations.migrate_schema(store)["applied_versions"] == list(range(15, pg_migrations.CURRENT_SCHEMA_VERSION + 1))
+            assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == list(range(15, 35 + 1))
             with conn.cursor() as cur:
                 assert recipient_binding_schema.inspect_catalog(cur)["complete"]
                 assert recipient_binding_schema.inspect_catalog(cur)["available"]
             with conn.cursor() as cur:
                 pg._apply_schema_version_15(cur)
             conn.commit()
-            assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+            assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
 
             with conn.cursor() as cur:
                 cur.execute("SELECT release_digest FROM reservation WHERE repo_id = %s", (repo_id,))
@@ -397,7 +397,7 @@ class TestBackendParity:
         buf = io.StringIO()
         pg.export_ndjson(conn, rt_repo_id, buf)
         rt_store = pg.PgStore(conn=psycopg.connect(_PG_URL, row_factory=dict_row), repo_id=rt_repo_id)
-        pg.init_db(rt_store)
+        pg.init_db(rt_store, target_version=35)
         try:
             records = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
             counts = pg.import_ndjson(rt_store, records, remap_ids=True)

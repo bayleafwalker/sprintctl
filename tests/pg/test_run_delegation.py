@@ -42,7 +42,7 @@ def _declaration() -> dict:
 
 
 def _world(store):
-    store.remote_schema_version = pg_migrations.CURRENT_SCHEMA_VERSION
+    store.remote_schema_version = 35
     app = WorkApplication.postgres(store)
     ctx = _context()
     run = _register(app, idempotency_key=_key(), context=ctx)["run"]["run_id"]
@@ -106,7 +106,7 @@ def test_concurrent_mints_for_one_run_admit_exactly_one_live_row(store):
     second_conn = psycopg.connect(_PG_URL, row_factory=dict_row)
     second_store = pg.PgStore(
         conn=second_conn, repo_id=store.repo_id,
-        remote_schema_version=pg_migrations.CURRENT_SCHEMA_VERSION,
+        remote_schema_version=35,
     )
     second_app = WorkApplication.postgres(second_store)
     barrier = threading.Barrier(2)
@@ -211,7 +211,7 @@ def test_delegated_write_and_revoke_serialize_on_the_owner_row(store, monkeypatc
     observer = psycopg.connect(_PG_URL, row_factory=dict_row)
     revoke_store = pg.PgStore(
         conn=revoke_conn, repo_id=store.repo_id,
-        remote_schema_version=pg_migrations.CURRENT_SCHEMA_VERSION,
+        remote_schema_version=35,
     )
     revoke_app = WorkApplication.postgres(revoke_store)
     writer_pid = store.conn.info.backend_pid

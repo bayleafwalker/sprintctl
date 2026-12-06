@@ -161,3 +161,18 @@ CI also provisions a production-like probe role on the ephemeral database.
 That role receives narrowly scoped insert permission and the integration test
 proves the server trigger rejects its attempted `itest-*` write. No production
 database or production data cleanup is part of this workflow.
+
+## Isolated historical import owner gate (schema36 source candidate)
+
+The ordinary disposable PostgreSQL gate explicitly stages the previous
+compatible Work schema when its fixture creates arbitrary schema names.
+The separate `scripts/s4-disposable-pg.sh` gate provisions newly created,
+local Unix-socket-only databases and distinct migration/runtime/NOLOGIN
+historical importer roles. It requires explicit PostgreSQL16 binary and test
+Python paths, discards the ambient process environment, and checks the
+complete historical import test file with zero skipped or deselected cases.
+Both CI and the release workflow call the same reusable historical import
+workflow; release publication depends on that gate as well as the existing
+tests and gateway admission. No production endpoint or credential belongs
+to this fixture. See the [schema36 owner contract](../plans/s4-historical-persistence-schema36-2026-12-06.md)
+for exact migration and role boundaries.

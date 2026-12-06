@@ -216,7 +216,7 @@ def test_existing_forbidden_commit_leaves_pending_effect_until_owner_rollback(st
 def test_foreign_tenant_target_is_missing(status_driver, pg_test_scope):
     d = status_driver
     foreign = replace(d.store, repo_id=pg_test_scope('status-foreign'), authority_repo_uuid=str(uuid4()))
-    pg.init_db(foreign)
+    pg.init_db(foreign, target_version=35)
     sid = pg.create_sprint(foreign, 'foreign status', status='active')
     tid = pg.get_or_create_track(foreign, sid, 'status')
     iid = pg.create_work_item(foreign, sid, tid, 'foreign item')

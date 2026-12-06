@@ -179,7 +179,7 @@ def test_key_cursor_lifetime_replay_rollback_and_fresh_event_order(decision_driv
 def test_repository_scope_retained(decision_driver, pg_test_scope, kind):
     d = decision_driver
     foreign = replace(d.store, repo_id=pg_test_scope('keyed-foreign'), authority_repo_uuid=str(uuid4()))
-    pg.init_db(foreign)
+    pg.init_db(foreign, target_version=35)
     sid = pg.create_sprint(foreign, 'foreign keyed', status='active')
     tid = pg.get_or_create_track(foreign, sid, 'keyed')
     foreign_item = pg.create_work_item(foreign, sid, tid, 'foreign')

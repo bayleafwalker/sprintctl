@@ -50,7 +50,7 @@ capabilities = [
     "volatile-context-item-projection/v1",
 ]
 sqlite-schema-version = 25
-remote-schema-version = 35
+remote-schema-version = 36
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

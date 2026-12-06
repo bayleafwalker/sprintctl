@@ -1319,11 +1319,11 @@ class TestSchema18Migration:
                 install_29(cur)
 
             monkeypatch.setattr(pg, "_apply_schema_version_29", verify_schema_18_then_install_29)
-            applied = pg_migrations.migrate_schema(pg.PgStore(conn, "migration-18"))
+            applied = pg_migrations.migrate_schema(pg.PgStore(conn, "migration-18"), target_version=35)
             # Schema 19 (agentops#2541) follows 18 in the ladder.
             assert 18 in applied["applied_versions"]
             assert observed_schema_18 == [True]
-            assert applied["to_version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+            assert applied["to_version"] == 35
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
                 from sprintctl import lease_basis_schema
@@ -1332,7 +1332,7 @@ class TestSchema18Migration:
             # The full current schema reruns without applying any migrations.
             assert pg_migrations.migrate_schema(
                 pg.PgStore(conn, "migration-18")
-            )["applied_versions"] == []
+            , target_version=35)["applied_versions"] == []
         finally:
             conn.close()
             with store.conn.cursor() as cur:
@@ -1359,7 +1359,7 @@ class TestSchema18Migration:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
             with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match=table):
-                pg_migrations.migrate_schema(pg.PgStore(conn, f"migration-18-{table}"))
+                pg_migrations.migrate_schema(pg.PgStore(conn, f"migration-18-{table}"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute("SELECT version FROM schema_version")
                 assert cur.fetchone()["version"] == 2
@@ -1554,7 +1554,7 @@ class TestReviewFindings:
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
-            pg_migrations.migrate_schema(pg.PgStore(conn, "migration-18-index"))
+            pg_migrations.migrate_schema(pg.PgStore(conn, "migration-18-index"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
                 # Recreate the schema-18 relation shape before exercising its
@@ -2302,7 +2302,7 @@ class TestSchema18IndexKeyColumns:
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
-            pg_migrations.migrate_schema(pg.PgStore(conn, "migration-18-keys"))
+            pg_migrations.migrate_schema(pg.PgStore(conn, "migration-18-keys"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
                 # This historical guard is specified against schema 18's
