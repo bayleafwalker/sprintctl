@@ -39,7 +39,7 @@ FUNCTIONS = (
     "historical_import_receipt",
 )
 EXPECTED_CATALOG_FINGERPRINT = (
-    "eb6bf9dd25b284c25ad9cf9f230b740464dfb16529a633ae0e0cc5a9f9665344"
+    "d9cd70203d402194ca9cdcbdfd678093915483d329e69d9c4ac2d9e94d11eeb8"
 )
 
 
@@ -432,6 +432,7 @@ CREATE TABLE work_evidence.historical_receipt (
     AND receipt->'establishes_terminal_decision' IS NOT DISTINCT FROM 'false'::jsonb
     AND receipt->'establishes_stream_completeness' IS NOT DISTINCT FROM 'false'::jsonb),
   PRIMARY KEY(manifest_sha256,ordinal),
+  UNIQUE(content_digest),
   FOREIGN KEY(manifest_sha256,ordinal,content_digest)
     REFERENCES work_evidence.historical_expected(manifest_sha256,ordinal,content_digest) ON DELETE RESTRICT,
   FOREIGN KEY(repo_id,run_id,item_id) REFERENCES work.evidence_item(repo_id,run_id,item_id) ON DELETE RESTRICT
@@ -556,6 +557,9 @@ BEGIN
        OR jsonb_typeof(e->'event_id')<>'string' OR e->>'event_id' !~ '^ad:[0-9A-HJKMNP-TV-Z]{26}$' THEN
       RAISE EXCEPTION 'invalid manifest ordinal or source identity' USING ERRCODE='22023';
     END IF;
+    IF EXISTS(SELECT 1 FROM work_evidence.historical_receipt WHERE content_digest=e->>'content_digest') THEN
+      RAISE EXCEPTION 'historical material already committed; reconcile original manifest receipt' USING ERRCODE='23505';
+    END IF;
     INSERT INTO work_evidence.historical_expected VALUES(p_sha,i,e->>'content_digest',e->>'event_id');
     i:=i+1;
   END LOOP;
@@ -614,6 +618,9 @@ BEGIN
     SELECT material_bytes INTO STRICT raw_material FROM work_evidence.historical_material WHERE content_digest=stored.content_digest;
     IF raw_material<>p_material THEN RAISE EXCEPTION 'material replay conflict' USING ERRCODE='23505'; END IF;
     RETURN stored.receipt;
+  END IF;
+  IF EXISTS(SELECT 1 FROM work_evidence.historical_receipt WHERE content_digest=p_digest) THEN
+    RAISE EXCEPTION 'historical material already committed; reconcile original manifest receipt' USING ERRCODE='23505';
   END IF;
   now_at:=clock_timestamp();
   IF now_at>=m.expires_at OR EXISTS(SELECT 1 FROM work_evidence.historical_manifest_close WHERE manifest_sha256=p_sha) THEN

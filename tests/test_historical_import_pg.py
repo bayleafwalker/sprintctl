@@ -838,3 +838,43 @@ def test_full_composed_compatibility_failure_rolls_back_ddl_and_ledger(
         )
     monkeypatch.setattr(pg_migrations, "compatibility_handshake", original)
     assert migrate(estate)["applied_versions"] == [36]
+
+
+def test_exact_material_cannot_mint_a_second_chain_item_across_manifests(estate):
+    _, connect, login = estate
+    migrate(estate)
+    row = materials()[0]
+    first_run = registered_run(estate)
+    second_run = registered_run(estate)
+    one, one_id = manifest(estate, first_run, [row])
+    two, two_id = manifest(estate, second_run, [row])
+    approve(estate, one, one_id)
+    approve(estate, two, two_id)  # both pre-approved before any commit
+    login(True)
+    first = import_row(estate, one_id, 0, row)
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+        (two_id, content_digest(row), row),
+        "23505",
+    )
+    assert import_row(estate, one_id, 0, row) == first
+    third_run = registered_run(estate)
+    three, three_id = manifest(estate, third_run, [row])
+    deny(
+        estate,
+        "migration",
+        "SELECT work_evidence.approve_historical_manifest(%s,%s)",
+        (three, three_id),
+        "23505",
+    )
+    assert counts(estate) == (2, 2, 1, 1, 1)
+    with connect("runtime") as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM work.evidence_item WHERE run_id IN (%s,%s)",
+                (second_run, third_run),
+            ).fetchone()["n"]
+            == 0
+        )

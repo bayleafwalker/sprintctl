@@ -49,7 +49,7 @@ obtains only schema USAGE and execute on the exact two entrypoints below.
 The owner catalog probe checks exact normal role boundary and participating
 storage, constraints, indexes, SQL function definitions and triggers,
 without reading material. PostgreSQL 16.16 observed catalog fingerprint:
-`eb6bf9dd25b284c25ad9cf9f230b740464dfb16529a633ae0e0cc5a9f9665344`.
+`d9cd70203d402194ca9cdcbdfd678093915483d329e69d9c4ac2d9e94d11eeb8`.
 No ad-hoc repair of missing/altered historical storage at runtime. The
 existing schema26 approval catalog still fingerprints every original
 trigger; only the exact added schema36 run guard is accounted for by
@@ -106,7 +106,9 @@ normal runtime never receives its DSN. Exact SQL interfaces:
   expired/closed or out-of-order new material, and stores immutable
   material with exact content hash. Distinct source locations can bind
   the same verified original source identity; exact duplicate material
-  uses its original ordinal; competing source event IDs/producer tuples/
+  uses its original ordinal. A different manifest may not create another
+  receipt or chain item for an already committed exact content digest;
+  reconcile the original receipt instead; competing source event IDs/producer tuples/
   explicit source idempotency keys or conflicting immutable content stop.
   Any refusal rolls back the entire attempted ordinal (including new
   material, ordinary-chain item and receipt), and the unchanged expected
