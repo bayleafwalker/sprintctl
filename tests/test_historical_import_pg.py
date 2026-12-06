@@ -878,3 +878,85 @@ def test_exact_material_cannot_mint_a_second_chain_item_across_manifests(estate)
             ).fetchone()["n"]
             == 0
         )
+
+
+def test_offline_reviewed_selection_receipt_reconciliation(estate):
+    """Separate reviewed selection preparation from owner approval and replay."""
+    from sprintctl.historical_reconciliation import reconcile_selection, verify_selection
+
+    migrate(estate)
+    _, connect, login = estate
+    rows = materials()
+    run = registered_run(estate)
+    raw, digest = manifest(estate, run, rows)
+
+    def reconcile(receipts, **kwargs):
+        return reconcile_selection(
+            manifest=raw, expected_manifest_sha256=digest,
+            materials=rows, approval=approval, receipts=receipts, **kwargs,
+        )
+
+    offline = verify_selection(manifest=raw, expected_manifest_sha256=digest, materials=rows)
+    assert offline["selected_coverage"] == {"current-valid": 1, "index-only-material": 2}
+    assert counts(estate) == (0, 0, 0, 0, 0)
+
+    approval = approve(estate, raw, digest)
+    login(True)
+
+    def read_receipts():
+        with connect("importer") as conn:
+            return [
+                conn.execute(
+                    "SELECT work_evidence.historical_import_receipt(%s,%s) AS v",
+                    (digest, ordinal),
+                ).fetchone()["v"]
+                for ordinal in range(len(rows))
+            ]
+
+    empty = reconcile(read_receipts())
+    assert empty["confirmed_prefix"] == 0
+    assert not empty["all_selected_receipts_confirmed"]
+    # Committed response lost; recover authoritative receipt in fresh session.
+    with connect("importer") as conn:
+        conn.execute(
+            "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+            (digest, content_digest(rows[0]), rows[0]),
+        )
+    recovered = read_receipts()
+    assert reconcile(recovered)["confirmed_prefix"] == 1
+    assert recovered[0] == import_row(estate, digest, 0, rows[0])
+    for ordinal in range(1, len(rows)):
+        import_row(estate, digest, ordinal, rows[ordinal])
+    complete = read_receipts()
+    result = reconcile(complete, previously_confirmed={0: recovered[0]})
+    assert result["all_selected_receipts_confirmed"]
+    assert result["confirmed_coverage"] == empty["selected_coverage"]
+    assert result["establishes_execution_fact"] is False
+    assert result["establishes_terminal_decision"] is False
+    assert result["establishes_stream_completeness"] is False
+    assert counts(estate) == (1, 3, 3, 3, 3)
+
+    # Explicitly stop on a changed selection, missing read, receipt gap,
+    # altered historical claim or previously confirmed immutable receipt.
+    from copy import deepcopy
+    bad = deepcopy(complete)
+    bad[1]["establishes_stream_completeness"] = True
+    expired = deepcopy(complete)
+    expired[0]["recorded_at"] = approval["expires_at"]
+    for invalid in ([None, *complete[1:]], complete[:-1], bad, expired):
+        with pytest.raises(HistoricalSourceError):
+            reconcile(invalid)
+    with pytest.raises(HistoricalSourceError):
+        reconcile([None] * len(rows), previously_confirmed={0: recovered[0]})
+    with pytest.raises(HistoricalSourceError):
+        reconcile_selection(manifest=raw, expected_manifest_sha256=digest,
+                            materials=list(reversed(rows)), approval=approval, receipts=complete)
+    with pytest.raises(HistoricalSourceError):
+        reconcile_selection(manifest=raw, expected_manifest_sha256="f" * 64,
+                            materials=rows, approval=approval, receipts=complete)
+    with connect("migration") as conn:
+        conn.execute(
+            "SELECT work_evidence.close_historical_manifest(%s,'fixture-close')", (digest,)
+        )
+    assert reconcile(read_receipts(), previously_confirmed=dict(enumerate(complete))) == result
+    login(False)

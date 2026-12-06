@@ -209,3 +209,37 @@ after the complete runs. New workflow/static checks and the full isolated
 schema36 harness passed against the final gate change. This is a local
 CI-equivalent qualification, not a remote GitHub Actions run, release,
 deployment or approval to apply the migration.
+
+## Offline selected-manifest reconciliation (source-only)
+
+`historical_reconciliation.verify_selection` checks the complete ordered
+material byte selection against a separately supplied reviewed manifest digest.
+It reconstructs canonical bytes through the existing owner preparation function
+and keeps authored current/rejected classes, report-only gaps and typed index
+material distinct. The review digest is an independently obtained input, not
+an authority a local caller can manufacture by hashing its own selection.
+Offline preparation does not claim any receipt is absent.
+
+After a separately authorized owner approval, retain its exact authenticated
+approval receipt (manifest digest, item count, approval and expiry). The
+operator may obtain one
+receipt per ordinal through the existing manifest-scoped receipt function.
+Only a successful owner read returning SQL NULL is an unconfirmed receipt;
+an unavailable or failed response stops reconciliation. With writers paused
+and an exact source selection, `reconcile_selection` checks the entire receipt
+vector, the deterministic item identities, exact canonical chain linkage,
+closed nonauthority flags, timestamps inside the owner-approved interval and
+previously confirmed receipts.
+A changed or disappearing confirmation, receipt gap, selection mutation or
+missing read fails closed. A complete selected receipt vector is **not** a
+complete real historical inventory or an independent source/destination raw
+byte export comparison. Preserved index gaps never become authored coverage.
+
+The helper is pure Python: no connection/profile discovery, role activation,
+outbox, import execution or terminal/effect authority. The disposable PostgreSQL
+test proves separately approved fixture material can be committed and its
+discarded response recovered from a fresh importer connection, then exact
+receipt reconciliation survives manifest closure. This complements rather than
+replaces the released offline ordinary reservation/trailer/evidence/proposal
+proof and does not prove authenticated execution facts, live import, actual
+source coverage, hook transition, cutover or soak.
