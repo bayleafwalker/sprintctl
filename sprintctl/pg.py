@@ -24,7 +24,7 @@ import secrets
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, ContextManager, Mapping
 from uuid import uuid4
 from urllib.parse import urlparse
 
@@ -573,6 +573,10 @@ class PgStore:
     # operator-supplied DSN without exposing it through store metadata.
     connection_factory: Callable[[], Any] | None = None
     remote_schema_version: int | None = None
+    # Optional owner-composition admission guard for the entire sibling lifetime.
+    # Keep recovery connection_factory separate: it replaces the ordinary
+    # runtime connection, while this guard accounts for transient snapshots.
+    snapshot_admission: Callable[[], ContextManager[None]] | None = None
 
 
 @contextmanager
@@ -587,27 +591,30 @@ def repeatable_read_snapshot(store: PgStore):
     """
     if not _PSYCOPG_AVAILABLE:  # pragma: no cover - defensive optional-extra guard
         raise RuntimeError("psycopg is not installed")
-    snapshot_conn = (
-        store.connection_factory()
-        if store.connection_factory is not None
-        else psycopg.connect(store.conn.info.dsn, row_factory=dict_row)
-    )
-    snapshot_store = PgStore(
-        conn=snapshot_conn,
-        repo_id=store.repo_id,
-        authority_repo_uuid=store.authority_repo_uuid,
-        connection_factory=store.connection_factory,
-        remote_schema_version=store.remote_schema_version,
-    )
-    try:
-        with snapshot_conn.transaction():
-            with snapshot_conn.cursor() as cursor:
-                cursor.execute(
-                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-                )
-            yield snapshot_store
-    finally:
-        snapshot_conn.close()
+    admission = store.snapshot_admission
+    with admission() if admission is not None else nullcontext():
+        snapshot_conn = (
+            store.connection_factory()
+            if store.connection_factory is not None
+            else psycopg.connect(store.conn.info.dsn, row_factory=dict_row)
+        )
+        snapshot_store = PgStore(
+            conn=snapshot_conn,
+            repo_id=store.repo_id,
+            authority_repo_uuid=store.authority_repo_uuid,
+            connection_factory=store.connection_factory,
+            remote_schema_version=store.remote_schema_version,
+            snapshot_admission=admission,
+        )
+        try:
+            with snapshot_conn.transaction():
+                with snapshot_conn.cursor() as cursor:
+                    cursor.execute(
+                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    )
+                yield snapshot_store
+        finally:
+            snapshot_conn.close()
 
 
 # ---------------------------------------------------------------------------
