@@ -410,9 +410,9 @@ def prepare_raw_line(
 def prepare_index_gap(*, binding: dict, review: dict, source_row: dict) -> bytes:
     """Bind a reviewed index-only position as a gap, never a reconstructed row.
 
-    The source report supplies the type-tagged original row digest, not the
-    stored row representation; until a separate verified material carrier
-    exists this result qualifies neither original payload nor full coverage.
+    The report-only gap representation supplies the type-tagged original row
+    digest, not stored values. The separate index-source material preparation
+    consumes a verified carrier without retroactively upgrading this gap.
     """
     _review(review)
     _fields(
@@ -519,6 +519,15 @@ def content_digest(material: bytes) -> str:
                 binding=value["binding"],
                 review=value["review"],
                 source_row=value["source_row"],
+            )
+        elif value.get("representation") == "index-only-material":
+            from .index_source_material import _prepare_record
+
+            expected = _prepare_record(
+                binding=value["binding"],
+                review=value["review"],
+                source_row=value["source_row"],
+                index_material=value["index_material"],
             )
         else:
             raise HistoricalSourceError("invalid material representation")
