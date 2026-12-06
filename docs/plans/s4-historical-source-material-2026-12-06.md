@@ -107,3 +107,75 @@ complete manifest replay/coverage reconciliation (including genuine source
 gaps and loss decisions), real isolated destination rehearsal, cutover and
 soak remain open. Do not use the synthetic source material as a substitute
 for any of those gates.
+
+## Follow-on: exact typed index carrier binding (6 December 2026)
+
+The source material carrier prerequisite described above now has a source-only
+implementation in Auditctl PR37, exact merged revision
+`f15fc3cfb1ac22e6044e47fb28c2e09e2169005d`. This follow-on uses the landed
+Sprintctl preparation PR240 at
+`78efd5123c32218592b63afe5ab7f42286e365ac`.
+
+`sprintctl.index_source_material.prepare_index_material_batch` is a pure,
+independent destination consumer of that **versioned source wire format**.
+It takes the exact private carrier and report bytes and their separately held
+SHA-256 identities, source repository mapping and the review/manifest
+binding. Neither digest is inferred from an untrusted material claim.
+It requires the carrier's exact canonical encoding, closed provenance,
+known v2/v4 source schema, exact complete *reviewed selection* and sorted
+unique positions/identities. It verifies every stored column and typed
+cell against the original `auditctl-index-row/v1` source digest and
+corresponding report row. It rejects missing positions, malformed tags,
+type coercion, duplicate or out-of-order rows, unrecognized fields,
+source mismatch, bounds and any asserted authored-line/authority flags.
+An error supplies no partial material batch. This independently verifies
+the source format without importing the Auditctl package into Sprintctl's
+runtime or rereading a source database.
+
+Each result is a distinct `index-only-material` historical representation
+binding the complete typed row, source carrier digest, exact source
+report row, source snapshot, schema, review and mapping input. It preserves
+original stored values including text whitespace, empty string, null,
+blob and real values; **stored index fields are not original authored
+JSON or authored digests**. Original authored event, raw line, record
+and stream class, payload digest and central record digest remain null,
+and all execution/terminal/stream-completeness flags remain false.
+Stored decision/class fields are not promoted to current Decision authority.
+The existing report-only `index-only-gap` remains separately valid and
+is not silently upgraded or overwritten. No original source authority
+is lost or substituted.
+
+The full carrier and report are verified before producing any result.
+The existing `content_digest` now re-derives individual material records,
+including typed row digest, provenance and closed representation, and
+computes the separate destination content binding. Individual re-verification
+does **not** reconstruct or independently authenticate the complete source
+report: retain its bytes, the carrier and independently held digests for
+full batch reconciliation, as well as an independently held destination
+content digest. The operator's review reference and source repository
+mapping are inputs, not authentication.
+
+Both source artifacts retain the owner's 64 MiB bounds; the destination
+caps each canonical material at 20 MiB and the total batch at 128 MiB.
+This is preparation only and is not a new CLI, hosted append path,
+database schema, migration, import transaction or receipt. Keep all actual
+carrier/material bytes private; never commit or publish stored data.
+
+**Synthetic verification:** 35 new destination tests passed and the focused
+history/evaluation/entry suite passed 98 tests. The independent cross-owner
+script `scripts/s4_index_material_crosscheck.py` exercised exact landed
+Auditctl PR37 source: freshly constructed stand-alone v2 and v4 synthetic
+SQLite snapshots, source preflight and private carrier writer/verification,
+then Sprintctl's independent destination batch and per-record verifier.
+Both schema versions preserved current-valid and historical-rejected-current
+typed material, including source-origin position, raw-line absence,
+class distinctions and exact row digest, without changing source/report
+bytes. Run this script with explicit source-pinned Auditctl and Sprintctl
+roots on PYTHONPATH and Auditctl's ordinary package dependencies.
+
+The operator's loss/review decision, source authority reconciliation,
+authenticated execution source, reviewed import-storage constraints,
+idempotent transaction/receipt semantics, full real-manifest isolated
+rehearsal, cutover and soak are still separate open prerequisites.
+The complete reviewed-carrier selection does not establish original
+authored stream completeness.
