@@ -165,6 +165,28 @@ Status-derived tokens cannot detect ABA status changes or description edits.
 No material-currentness claim is made; a stronger owner revision is separately
 required. No request, work or message identifier authorizes an effect.
 
+## Source regression: unsupported receiver and continuation read
+
+The dedicated Gateway Admission PostgreSQL gate includes a paired transport
+case for a resolved owner request whose bound recipient advertises only the
+V1 native wake hint (`start-after-stop`), not a current V2 resolution
+capability. Actual signed private delivery and retry refuse with the opaque
+`delivery-refused` response (the owner independently rejects
+`recipient-unsupported`). A separately authenticated successor can invoke
+the public `work.request.continuation-v1` operation with only `work:read`;
+it obtains the exact current human-attestation event and dependant work
+revision. Missing authentication or read authority refuses. The test
+compares all committed owner-table contents through separate read-only
+connections before and after the refusal and repeated reads, including the
+inbox counter, message and delivery ledgers, and continuation receipts.
+
+The deliberate absence of a supported receiver is not an emulated wake
+service. A read packet is not delivery acknowledgement, native scheduling,
+session consumption, or authority for an effect. These synthetic owner and
+transport gates do not qualify a live gateway issuer, installed native host,
+or real wake/unwake behavior. They do not change this proposal's broader
+acceptance or deployment scope.
+
 ## Required falsifiers and implementation boundary
 
 Qualify actual cross-service admission and owner transactions: legitimate
