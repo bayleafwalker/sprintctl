@@ -174,3 +174,38 @@ complete **real** frozen manifest rehearsal, digest/coverage reconciliation
 including approved index-only loss, remaining authenticated execution-fact
 source gate, coordinated cutover and actual soak. This source candidate
 does not establish those outcomes.
+
+### CI readiness follow-up (6 December 2026)
+
+The complete owner implementation/verification source
+`08fb0b8c10133f901ee7b620f9f4b572418b363a` was independently exercised in
+fresh exact-lock installed environments, without ambient backend/profile,
+credentials, home metadata or sandbox-blocked local kernel probes. These
+runs supersede the earlier broad test observation that used the ambient
+workstation installation and produced unrelated marker/metadata/ptrace
+failures (the earlier receipt remains preserved). No tests were weakened.
+
+- Python 3.11.16 full CI selection: 3,381 passed, 2,134 conditional skips,
+  14 existing perf deselections, exit 0.
+- Python 3.12.14 full CI selection: 3,498 passed, 2,035 conditional skips,
+  14 existing perf deselections, exit 0.
+- Exact ordinary PostgreSQL CI selection on disposable PG16.16 and Python
+  3.11: 2,002 passed, 13 expected separate-gateway deselections, zero
+  skipped; 103 cleanup fixtures checked with zero remaining rows.
+- Exact pinned published gateway verifier 0.1.104: 43 signed tests and
+  exactly 13 recipient-delivery PostgreSQL cases passed, no skipped or
+  deselected gateway cases, two cleanup fixtures with zero remaining rows.
+- The separate isolated schema36 gate on Python 3.12 and PG16.16: nine
+  tests passed with zero skipped/deselected. The new gate requires major16,
+  checks all cases and is invoked by both CI and the release workflow;
+  the existing ordinary PG and gateway gates remain unchanged.
+
+The previous broad failure record contained one own CLI invocation regression
+that was fixed before these exact source runs; the clean runs demonstrate the
+remaining failures were environmental rather than reasons to weaken the
+gates. The CI-only follow-up adds an isolated reusable workflow and makes
+wheel publication depend on it; no product schema or runtime code changed
+after the complete runs. New workflow/static checks and the full isolated
+schema36 harness passed against the final gate change. This is a local
+CI-equivalent qualification, not a remote GitHub Actions run, release,
+deployment or approval to apply the migration.

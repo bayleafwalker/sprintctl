@@ -104,8 +104,11 @@ def test_ci_yaml_parses_with_safe_load():
         [
             uv, "run", "--no-project", "--with", "pyyaml", "python", "-c",
             "import sys, yaml; doc = yaml.safe_load(open(sys.argv[1])); "
-            "assert 'postgres-integration' in doc['jobs'], sorted(doc['jobs'])",
+            "assert 'postgres-integration' in doc['jobs'], sorted(doc['jobs']); "
+            "historical = yaml.safe_load(open(sys.argv[2])); "
+            "assert 'isolated-owner' in historical['jobs'], sorted(historical['jobs'])",
             str(CI),
+            str(ROOT / ".github/workflows/historical-import-integration.yml"),
         ],
         capture_output=True,
         text=True,
@@ -216,3 +219,19 @@ def test_guide_says_to_remove_report_before_manual_run():
     assert _paragraph_with(r"\b(remove|delete|rm)\b", r"report", r"manual|by hand|before"), (
         "guide must tell people to remove the report file before a manual run"
     )
+
+
+def test_ci_historical_import_uses_separate_complete_owner_gate():
+    block = "\n".join(_job_block(CI.read_text(), "historical-import-integration"))
+    assert "uses: ./.github/workflows/historical-import-integration.yml" in block
+    shared = (ROOT / ".github/workflows/historical-import-integration.yml").read_text()
+    assert "workflow_call:" in shared
+    assert 'python-version: "3.12"' in shared
+    assert "uv sync --frozen --extra dev --extra remote" in shared
+    assert "PG_BIN: /usr/lib/postgresql/16/bin" in shared
+    assert "scripts/s4-disposable-pg.sh" in shared
+    assert "SPRINTCTL_TEST_PG_URL" not in shared
+    harness = (ROOT / "scripts/s4-disposable-pg.sh").read_text()
+    assert "tests/test_historical_import_pg.py" in harness
+    assert "zero skips or deselections" in harness
+    assert "PostgreSQL major 16 required" in harness

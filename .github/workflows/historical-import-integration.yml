@@ -1,0 +1,36 @@
+name: Historical import owner integration
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-owner:
+    name: Isolated schema36 historical import (PostgreSQL 16)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - name: Synchronize frozen owner test dependencies
+        run: uv sync --frozen --extra dev --extra remote
+      - name: Ensure PostgreSQL 16 local binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-16
+          fi
+          test -x /usr/lib/postgresql/16/bin/initdb
+          test -x /usr/lib/postgresql/16/bin/pg_ctl
+      - name: Run the entire isolated schema36 owner matrix
+        env:
+          PG_BIN: /usr/lib/postgresql/16/bin
+          PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: scripts/s4-disposable-pg.sh
