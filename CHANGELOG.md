@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.2
+
+- Allow hosted composition to bound the lifetime of transient PostgreSQL read-snapshot connections.
+- Nested snapshots inherit the same scope; standalone stores retain the existing behavior.
+- No migration, operation catalog, or schema compatibility changes (Work35; runtime accepts 32–35).
+
 ## 0.31.1
 
 - Preserve typed owner rejections through PostgreSQL snapshot context managers.
