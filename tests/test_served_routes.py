@@ -163,6 +163,25 @@ def test_unclassified_legacy_store_paths_fail_before_get_store_in_served_mode(
         assert "could not connect to postgres" not in result.output.lower()
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="served mode requires Python 3.12+")
+def test_retired_takeup_sweep_keeps_served_refusal(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired served sweep opened a store or subprocess")
+
+    monkeypatch.setattr(cli_module, "_get_store", forbidden)
+    monkeypatch.setattr(cli_module.subprocess, "run", forbidden)
+    result = runner.invoke(cli, [
+        "takeup", "sweep", "--sprint-id", "1", "--actionctl-bin", "retired-actionctl",
+        "--stale-after", "1", "--json",
+    ])
+    assert result.exit_code == 1, result.output
+    assert "served-operation-unavailable" in result.output
+    assert "retired on all backends" in result.output
+    assert "Do not switch backend to sweep" in result.output
+
+
 @pytest.mark.skipif(
     sys.version_info < (3, 12),
     reason="served mode requires Python 3.12+",

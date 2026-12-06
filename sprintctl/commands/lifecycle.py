@@ -8,7 +8,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 import uuid
@@ -22,7 +21,6 @@ import click
 
 from .. import __version__
 from .. import application as _application
-from .. import application_common as _application_common
 from .. import backend as _backend
 from .. import orientation as _orientation
 from .. import authority as _authority
@@ -139,160 +137,38 @@ def _render_takeup_rows(rows: list[dict], *, released: bool = False) -> None:
         click.echo(f"  {line}")
 
 
-# agentops#2503: re-export the shared parser instead of keeping a private
-# copy. agentops#2499 made application_common._parse_utc_timestamp lenient
-# (accepts whole- and fractional-second ISO-8601 UTC timestamps) and always
-# aware-UTC, matching what this module needs, so there is no reason left to
-# duplicate it here.
-_parse_utc_timestamp = _application_common._parse_utc_timestamp
-
-
-def _load_active_actionq_session_ids(actionctl_bin: str) -> set[str]:
-    result = subprocess.run(
-        [actionctl_bin, "sessions", "--active"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
-        raise click.ClickException(f"actionctl sessions failed: {detail}")
-    try:
-        rows = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError as exc:
-        raise click.ClickException("actionctl sessions returned invalid JSON") from exc
-    if not isinstance(rows, list):
-        raise click.ClickException("actionctl sessions output must be a JSON array")
-
-    active_statuses = {"running", "starting", "claimed", "active"}
-    session_ids: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        status = str(row.get("status") or "running")
-        if status not in active_statuses:
-            continue
-        for key in ("runtime_session_id", "session_id"):
-            value = row.get(key)
-            if value:
-                session_ids.add(str(value))
-    return session_ids
-
-
-def _release_takeup_from_sweep(store, m, row: dict, *, reason: str, detail: str) -> int:
-    return m.create_event(
-        store,
-        int(row["sprint_id"]),
-        "sweep",
-        "sprint-released",
-        payload=_takeup_payload(
-            actor_kind="agent",
-            hostname=_detect_hostname(None),
-            pid=_detect_pid(None),
-            instance_id=row.get("instance_id"),
-            runtime_session_id=row.get("runtime_session_id"),
-            summary="takeup sweep release",
-            detail=detail,
-            reason=reason,
-            matched_takeup_event_id=int(row["taken_up_event_id"]),
-        ),
-    )
+_TAKEUP_SWEEP_RETIRED_MESSAGE = (
+    "takeup sweep is retired: ActionQ absence or takeup age does not establish "
+    "native runtime liveness. Inspect takeup list/show, confirm the specific "
+    "actor and instance with the holder or native runtime, then use an explicit "
+    "takeup release --sprint-id ... --actor ... --instance-id ... --reason ... "
+    "in an authorized local store."
+)
 
 
 @takeup.command("sweep")
-@click.option("--sprint-id", type=int, default=None, help="Limit sweep to one sprint")
-@click.option("--actionctl-bin", default="actionctl", show_default=True, help="actionctl executable")
-@click.option(
-    "--stale-after",
-    type=int,
-    default=None,
-    help="Also release takeups without runtime_session_id older than N seconds",
-)
-@click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON")
-@click.pass_obj
-def takeup_sweep_cmd(obj, sprint_id, actionctl_bin, stale_after, as_json) -> None:
-    """Release takeups whose actionq runtime sessions are no longer active."""
-    store, m = _get_store(obj)
-    if sprint_id is not None and m.get_sprint(store, sprint_id) is None:
-        click.echo(f"Sprint #{sprint_id} not found.", err=True)
-        sys.exit(1)
-
-    active_session_ids = _load_active_actionq_session_ids(actionctl_bin)
-    now = datetime.now(timezone.utc)
-    released: list[dict] = []
-    skipped: list[dict] = []
-
-    for row in m.list_active_takeups(store, sprint_id):
-        runtime_session_id = row.get("runtime_session_id")
-        reason: str | None = None
-        detail: str | None = None
-
-        if runtime_session_id:
-            if runtime_session_id in active_session_ids:
-                skipped.append({
-                    "taken_up_event_id": row["taken_up_event_id"],
-                    "sprint_id": row["sprint_id"],
-                    "actor": row["actor"],
-                    "reason": "session-active",
-                })
-                continue
-            reason = "session-not-active"
-            detail = f"runtime_session_id {runtime_session_id} is not active in actionctl sessions"
-        elif stale_after is not None:
-            age_seconds = (now - _parse_utc_timestamp(row["taken_up_at"])).total_seconds()
-            if age_seconds < stale_after:
-                skipped.append({
-                    "taken_up_event_id": row["taken_up_event_id"],
-                    "sprint_id": row["sprint_id"],
-                    "actor": row["actor"],
-                    "reason": "takeup-not-stale",
-                    "age_seconds": int(age_seconds),
-                })
-                continue
-            reason = "no-session-stale"
-            detail = f"takeup has no runtime_session_id and is older than {stale_after} seconds"
-        else:
-            skipped.append({
-                "taken_up_event_id": row["taken_up_event_id"],
-                "sprint_id": row["sprint_id"],
-                "actor": row["actor"],
-                "reason": "no-runtime-session-id",
-            })
-            continue
-
-        event_id = _release_takeup_from_sweep(
-            store,
-            m,
-            row,
-            reason=reason,
-            detail=detail,
-        )
-        released.append({
-            "released_event_id": event_id,
-            "matched_takeup_event_id": row["taken_up_event_id"],
-            "sprint_id": row["sprint_id"],
-            "actor": row["actor"],
-            "runtime_session_id": runtime_session_id,
-            "reason": reason,
-        })
-
-    payload = {
-        "operation": "takeup_sweep",
-        "sprint_id": sprint_id,
-        "active_session_count": len(active_session_ids),
-        "released_takeups": released,
-        "skipped_takeups": skipped,
-    }
+@click.option("--sprint-id", "_sprint_id", type=int, default=None,
+              help="Retired compatibility option; no store is inspected")
+@click.option("--actionctl-bin", "_actionctl_bin", default="actionctl",
+              help="Retired compatibility option; no executable is invoked")
+@click.option("--stale-after", "_stale_after", type=int, default=None,
+              help="Retired compatibility option; age never authorizes release")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output retired error as JSON")
+def takeup_sweep_cmd(_sprint_id, _actionctl_bin, _stale_after, as_json) -> None:
+    """Retired ActionQ sweep; review native state and release explicitly."""
+    # Refuse before acquiring a store or consulting any liveness provider.
+    # Existing automation must not interpret retirement as a successful sweep.
     if as_json:
-        click.echo(json.dumps(payload, indent=2))
-        return
-
-    click.echo(f"Released {len(released)} takeup(s); skipped {len(skipped)}.")
-    for row in released:
-        click.echo(
-            f"  sprint #{row['sprint_id']} takeup #{row['matched_takeup_event_id']} "
-            f"released as #{row['released_event_id']} ({row['reason']})"
-        )
+        click.echo(json.dumps({
+            "operation": "takeup_sweep",
+            "status": "retired",
+            "error": {
+                "code": "takeup-sweep-retired",
+                "message": _TAKEUP_SWEEP_RETIRED_MESSAGE,
+            },
+        }, indent=2))
+        raise click.exceptions.Exit(1)
+    raise click.ClickException("takeup-sweep-retired: " + _TAKEUP_SWEEP_RETIRED_MESSAGE)
 
 
 @takeup.command("take")

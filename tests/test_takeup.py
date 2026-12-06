@@ -1,6 +1,7 @@
 import json
 import subprocess
-from pathlib import Path
+
+import pytest
 
 from sprintctl import db
 from sprintctl.cli import cli
@@ -387,160 +388,118 @@ def test_takeup_list_cli_text_renders_active_table(runner, conn, active_sprint, 
     assert "devbox" in result.output
 
 
-def _fake_actionctl_sessions(monkeypatch, rows):
+def _takeup_events(conn):
+    return [tuple(row) for row in conn.execute("SELECT * FROM event ORDER BY id")]
+
+
+@pytest.mark.parametrize(
+    "legacy_options",
+    [
+        [],
+        ["--json"],
+        ["--sprint-id", "{sprint-id}", "--json"],
+        ["--stale-after", "1", "--json"],
+        ["--actionctl-bin", "retired-actionctl"],
+        ["--sprint-id", "{sprint-id}", "--actionctl-bin", "retired-actionctl",
+         "--stale-after", "1", "--json"],
+    ],
+)
+def test_retired_takeup_sweep_never_uses_liveness_or_releases_history(
+    runner, conn, active_sprint, db_path, monkeypatch, legacy_options,
+):
     import sprintctl.cli as cli_module
 
-    def fake_run(args, **kwargs):
-        if args[:2] == ["actionctl", "sessions"]:
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(rows), stderr="")
-        if args and args[0] == "auditctl":
-            return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
-        raise AssertionError(f"unexpected subprocess call: {args}")
-
-    monkeypatch.setattr(cli_module.subprocess, "run", fake_run)
-
-
-def test_takeup_sweep_releases_takeup_when_runtime_session_absent(
-    runner,
-    conn,
-    active_sprint,
-    db_path,
-    monkeypatch,
-):
-    _takeup(
-        conn,
-        active_sprint["id"],
-        "agent-a",
-        "inst-a",
-        runtime_session_id="aqs:missing",
-    )
-    _fake_actionctl_sessions(monkeypatch, [])
-
-    result = runner.invoke(cli, ["takeup", "sweep", "--sprint-id", str(active_sprint["id"]), "--json"])
-
-    assert result.exit_code == 0, result.output
-    data = json.loads(result.output)
-    assert data["operation"] == "takeup_sweep"
-    assert data["released_takeups"][0]["reason"] == "session-not-active"
-    history = db.list_takeup_history(conn, active_sprint["id"])
-    assert history["active_takeups"] == []
-    assert history["released_takeups"][0]["actor"] == "agent-a"
-    assert history["released_takeups"][0]["matched_takeup_event_id"] is not None
-
-
-def test_takeup_sweep_keeps_takeup_when_runtime_session_active(
-    runner,
-    conn,
-    active_sprint,
-    db_path,
-    monkeypatch,
-):
-    _takeup(
-        conn,
-        active_sprint["id"],
-        "agent-a",
-        "inst-a",
-        runtime_session_id="aqs:active",
-    )
-    _fake_actionctl_sessions(monkeypatch, [{"session_id": "aqs:active", "status": "running"}])
-
-    result = runner.invoke(cli, ["takeup", "sweep", "--sprint-id", str(active_sprint["id"]), "--json"])
-
-    assert result.exit_code == 0, result.output
-    data = json.loads(result.output)
-    assert data["released_takeups"] == []
-    assert data["skipped_takeups"][0]["reason"] == "session-active"
-    assert len(db.list_active_takeups(conn, active_sprint["id"])) == 1
-
-
-def test_takeup_sweep_stale_after_releases_old_takeup_without_runtime_session(
-    runner,
-    conn,
-    active_sprint,
-    db_path,
-    monkeypatch,
-):
-    event_id = _takeup(conn, active_sprint["id"], "agent-a", "inst-a")
+    sprint_id = active_sprint["id"]
+    _takeup(conn, sprint_id, "native", "native-inst", runtime_session_id="codex:live")
+    _takeup(conn, sprint_id, "legacy", "legacy-inst", runtime_session_id="aqs:missing")
+    old = _takeup(conn, sprint_id, "unknown", "unknown-inst")
+    # Preserve coverage for whole- and fractional-second timestamps: neither
+    # old timestamp nor missing runtime_session_id is release authority.
     conn.execute(
         "UPDATE event SET created_at = ? WHERE id = ?",
-        ("2026-01-01T00:00:00Z", event_id),
+        ("2026-01-01T00:00:00.250294Z", old),
     )
-    conn.commit()
-    _fake_actionctl_sessions(monkeypatch, [])
-
-    result = runner.invoke(
-        cli,
-        ["takeup", "sweep", "--sprint-id", str(active_sprint["id"]), "--stale-after", "1", "--json"],
-    )
-
-    assert result.exit_code == 0, result.output
-    data = json.loads(result.output)
-    assert data["released_takeups"][0]["reason"] == "no-session-stale"
-    assert db.list_active_takeups(conn, active_sprint["id"]) == []
-
-
-def test_takeup_sweep_stale_after_handles_fractional_second_taken_up_at(
-    runner,
-    conn,
-    active_sprint,
-    db_path,
-    monkeypatch,
-):
-    # Regression for agentops#2503: served-backend timestamps (pg.py's
-    # iso_timestamp) preserve microseconds, unlike local SQLite's whole-second
-    # strftime default. A strict %Y-%m-%dT%H:%M:%SZ parser raises ValueError
-    # on this shape instead of computing age_seconds.
-    event_id = _takeup(conn, active_sprint["id"], "agent-a", "inst-a")
+    another = _takeup(conn, sprint_id, "unknown", "unknown-other")
     conn.execute(
         "UPDATE event SET created_at = ? WHERE id = ?",
-        ("2026-01-01T00:00:00.250294Z", event_id),
+        ("2026-01-01T00:00:00Z", another),
     )
+    historical = _takeup(conn, sprint_id, "history", "history-inst",
+                        runtime_session_id="aqs:old")
+    _release(conn, sprint_id, "sweep", "history-inst",
+             reason="session-not-active", matched_takeup_event_id=historical)
     conn.commit()
-    _fake_actionctl_sessions(monkeypatch, [])
+    before_events = _takeup_events(conn)
+    before_history = db.list_takeup_history(conn, sprint_id)
+    assert len(before_history["active_takeups"]) == 4
+    assert before_history["released_takeups"][0]["reason"] == "session-not-active"
 
-    result = runner.invoke(
-        cli,
-        ["takeup", "sweep", "--sprint-id", str(active_sprint["id"]), "--stale-after", "1", "--json"],
-    )
+    calls = []
 
+    def retired_provider_absent(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(cli_module.subprocess, "run", retired_provider_absent)
+    args = ["takeup", "sweep", *[
+        str(sprint_id) if option == "{sprint-id}" else option
+        for option in legacy_options
+    ]]
+    result = runner.invoke(cli, args)
+
+    assert calls == []
+    assert result.exit_code == 1, result.output
+    if "--json" in args:
+        value = json.loads(result.output)
+        assert value["operation"] == "takeup_sweep"
+        assert value["status"] == "retired"
+        assert value["error"]["code"] == "takeup-sweep-retired"
+        assert "takeup release" in value["error"]["message"]
+    else:
+        assert "takeup-sweep-retired" in result.output
+        assert "takeup release" in result.output
+    assert _takeup_events(conn) == before_events
+    assert db.list_takeup_history(conn, sprint_id) == before_history
+
+
+def test_retired_sweep_requires_no_store_or_provider(runner, monkeypatch, tmp_path):
+    import sprintctl.cli as cli_module
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("retired sweep opened a store or subprocess")
+
+    monkeypatch.setattr(cli_module, "_get_store", forbidden)
+    monkeypatch.setattr(cli_module.subprocess, "run", forbidden)
+    db_file = tmp_path / "not-created.db"
+    monkeypatch.setenv("SPRINTCTL_DB", str(db_file))
+    result = runner.invoke(cli, ["takeup", "sweep", "--sprint-id", "999999", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.output)["error"]["code"] == "takeup-sweep-retired"
+    assert not db_file.exists()
+
+
+def test_explicit_release_after_retired_sweep_preserves_history(
+    runner, conn, active_sprint, db_path,
+):
+    sprint_id = active_sprint["id"]
+    selected = _takeup(conn, sprint_id, "native", "reviewed", runtime_session_id="codex:ended")
+    retained = _takeup(conn, sprint_id, "native", "other", runtime_session_id="codex:live")
+    before = _takeup_events(conn)
+    retired = runner.invoke(cli, ["takeup", "sweep", "--sprint-id", str(sprint_id)])
+    assert retired.exit_code == 1
+    assert _takeup_events(conn) == before
+
+    result = runner.invoke(cli, [
+        "takeup", "release", "--sprint-id", str(sprint_id), "--actor", "native",
+        "--instance-id", "reviewed", "--reason", "confirmed-ended", "--json",
+    ])
     assert result.exit_code == 0, result.output
-    data = json.loads(result.output)
-    assert data["released_takeups"][0]["reason"] == "no-session-stale"
-    assert db.list_active_takeups(conn, active_sprint["id"]) == []
-
-
-def test_parse_utc_timestamp_round_trips_fractional_and_whole_seconds():
-    # agentops#2503: lifecycle._parse_utc_timestamp must accept both shapes
-    # and always return an aware UTC datetime, matching
-    # application_common._parse_utc_timestamp's contract.
-    from datetime import timezone
-
-    from sprintctl.commands import lifecycle
-
-    fractional = lifecycle._parse_utc_timestamp("2026-09-19T17:07:01.250294Z")
-    whole = lifecycle._parse_utc_timestamp("2026-09-19T17:07:01Z")
-
-    assert fractional.tzinfo is not None
-    assert fractional.astimezone(timezone.utc) == fractional
-    assert fractional.microsecond == 250294
-
-    assert whole.tzinfo is not None
-    assert whole.astimezone(timezone.utc) == whole
-    assert whole.microsecond == 0
-
-    assert lifecycle._parse_utc_timestamp(None) is None
-    assert lifecycle._parse_utc_timestamp("") is None
-
-
-def test_parse_utc_timestamp_has_exactly_one_definition_in_lifecycle_module():
-    # agentops#2503: the strict duplicate at the old lifecycle.py:609 must
-    # stay gone; a source-level check pins that down even though the
-    # surviving name is now an import alias rather than a `def`.
-    from sprintctl.commands import lifecycle
-
-    source = Path(lifecycle.__file__).read_text()
-    assert source.count("def _parse_utc_timestamp") == 0
-    assert source.count("_parse_utc_timestamp = ") == 1
+    assert json.loads(result.output)["matched_takeup_event_id"] == selected
+    after = _takeup_events(conn)
+    assert after[:-1] == before
+    history = db.list_takeup_history(conn, sprint_id)
+    assert [row["taken_up_event_id"] for row in history["active_takeups"]] == [retained]
+    assert history["released_takeups"][0]["reason"] == "confirmed-ended"
 
 
 def test_render_includes_active_takeup_section(runner, conn, active_sprint, db_path):

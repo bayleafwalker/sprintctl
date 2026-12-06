@@ -96,6 +96,63 @@ class TestTakeup:
         result = pg.list_active_takeups(store, sprint_id)
         assert isinstance(result, list)
 
+    def test_retired_sweep_preserves_committed_pg_history_and_explicit_release(
+        self, store, sprint_id, runner, monkeypatch,
+    ):
+        # A normal served CLI cannot use direct PG. Inject the explicitly
+        # disposable internal store only for the manual callback parity test.
+        import sprintctl.cli as cli_module
+        from tests.pg._shared import _PG_URL, assert_disposable_connection, dict_row, psycopg
+
+        selected = pg.create_event(
+            store, sprint_id, "m5-native", "sprint-taken-up",
+            payload={"instance_id": "reviewed", "runtime_session_id": "codex:ended"},
+        )
+        retained = pg.create_event(
+            store, sprint_id, "m5-native", "sprint-taken-up",
+            payload={"instance_id": "other", "runtime_session_id": "codex:live"},
+        )
+        with psycopg.connect(_PG_URL, row_factory=dict_row) as observer:
+            observer.read_only = True
+            observer.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            assert_disposable_connection(observer)
+            reader = pg.PgStore(observer, store.repo_id)
+
+            def committed():
+                events = sorted(pg.list_events(reader, sprint_id), key=lambda row: row["id"])
+                history = pg.list_takeup_history(reader, sprint_id)
+                observer.rollback()
+                return events, history
+
+            before = committed()
+            with monkeypatch.context() as guard:
+                def forbidden(*args, **kwargs):
+                    pytest.fail("retired sweep opened a store or subprocess")
+                guard.setattr(cli_module, "_get_store", forbidden)
+                guard.setattr(cli_module.subprocess, "run", forbidden)
+                refused = runner.invoke(cli_module.cli, [
+                    "takeup", "sweep", "--sprint-id", str(sprint_id),
+                    "--actionctl-bin", "retired-actionctl", "--stale-after", "1", "--json",
+                ])
+            assert refused.exit_code == 1, refused.output
+            assert json.loads(refused.output)["error"]["code"] == "takeup-sweep-retired"
+            assert committed() == before
+
+            with monkeypatch.context() as recovery:
+                recovery.setattr(cli_module, "_get_store", lambda _obj: (store, pg))
+                released = runner.invoke(cli_module.cli, [
+                    "takeup", "release", "--sprint-id", str(sprint_id), "--actor", "m5-native",
+                    "--instance-id", "reviewed", "--reason", "confirmed-ended", "--json",
+                ])
+            assert released.exit_code == 0, released.output
+            assert json.loads(released.output)["matched_takeup_event_id"] == selected
+            after, history = committed()
+            assert after[:-1] == before[0]
+            assert [row["taken_up_event_id"] for row in history["active_takeups"]
+                    if row["actor"] == "m5-native"] == [retained]
+            assert next(row for row in history["released_takeups"]
+                        if row["matched_takeup_event_id"] == selected)["reason"] == "confirmed-ended"
+
 
 class TestServedEventsCreatedAt:
     def test_read_events_every_event_has_iso_created_at_satisfying_contract(
