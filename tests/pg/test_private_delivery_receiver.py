@@ -1,6 +1,7 @@
 """End-to-end private receiver checks against disposable PostgreSQL only."""
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
@@ -28,8 +29,12 @@ from tests.pg._shared import (
 pytestmark = [*PG_MARKS, pytest.mark.gateway_admission]
 
 
+@pytest.mark.parametrize(
+    "supports_resolution", [True, False],
+    ids=["receiver-supported", "receiver-unsupported-continuation"],
+)
 def test_signed_gateway_delivery_and_private_owner_readback(
-    pg_test_scope, tmp_path: Path,
+    pg_test_scope, tmp_path: Path, supports_resolution: bool, monkeypatch,
 ):
     pytest.importorskip("fastapi")
     jwt = pytest.importorskip("jwt")
@@ -49,6 +54,7 @@ def test_signed_gateway_delivery_and_private_owner_readback(
         _publish_v2,
         _register_v1,
         _signed_delivery_assertion,
+        _v1_declaration,
     )
     from tests.test_operator_request_pg import _packet
     from tests.test_recipient_provenance import provenance
@@ -110,10 +116,15 @@ def test_signed_gateway_delivery_and_private_owner_readback(
             })
 
         instance_id = "ins_" + "A" * 26
-        registered = _register_v1(store, recipient, instance_id)
+        # A V1 native wake hint is not a current V2 resolution receiver.
+        declaration = None if supports_resolution else _v1_declaration(
+            channels=[{"channel": "mcp", "wake_modes": ["start-after-stop"]}],
+        )
+        registered = _register_v1(store, recipient, instance_id, declaration)
         with conn.transaction(), conn.cursor() as cur:
-            _publish_v2(store, recipient, instance_id,
-                        base_revision=registered["declaration_revision"])
+            if supports_resolution:
+                _publish_v2(store, recipient, instance_id,
+                            base_revision=registered["declaration_revision"])
             bound = recipient_binding_pg.bind(
                 cur, store, recipient, request_id=request_id, work_item_id=work_item_id,
                 instance_id=instance_id, idempotency_key="bind-private-receiver",
@@ -199,6 +210,143 @@ def test_signed_gateway_delivery_and_private_owner_readback(
             app.include_router(create_private_delivery_router(config()))
             with TestClient(app) as client:
                 return client.post(ROUTE, json=payload, headers=headers)
+
+        if not supports_resolution:
+            # Compare actual committed owner rows from separate connections,
+            # not just the HTTP result or the transaction under test. Include
+            # the request, dependants, work/effect ledgers, agent directory,
+            # inbox counter and continuation-receipt table.
+            def committed_state():
+                from psycopg import sql
+
+                with psycopg.connect(_PG_URL, row_factory=dict_row) as observer:
+                    observer.read_only = True
+                    observer.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+                    assert_disposable_connection(observer)
+                    tables = observer.execute(
+                        "SELECT tablename FROM pg_tables WHERE schemaname=%s ORDER BY tablename",
+                        (schema_name,),
+                    ).fetchall()
+                    return {
+                        row["tablename"]: observer.execute(
+                            sql.SQL("SELECT to_jsonb(t)::text AS value FROM {}.{} t "
+                                    'ORDER BY to_jsonb(t)::text COLLATE "C"').format(
+                                sql.Identifier(schema_name), sql.Identifier(row["tablename"])
+                            )
+                        ).fetchall()
+                        for row in tables
+                    }
+
+            baseline = committed_state()
+            for table in (
+                "agent_message", "agent_inbox_counter", "operator_request_delivery",
+                "operator_request_delivery_key", "operator_continuation_receipt",
+            ):
+                assert baseline[table] == []
+            from sprintctl.operator_request import RequestRefused
+
+            # Preserve the opaque public refusal while observing the real,
+            # typed owner reason. The tracer delegates unchanged and re-raises.
+            real_deliver = recipient_delivery_pg.deliver
+            refusal_codes = []
+
+            def trace_refusal(*args, **kwargs):
+                try:
+                    return real_deliver(*args, **kwargs)
+                except RequestRefused as exc:
+                    refusal_codes.append(exc.code)
+                    raise
+
+            monkeypatch.setattr(recipient_delivery_pg, "deliver", trace_refusal)
+            for response in (post_once(), post_once()):
+                assert response.status_code == 409, response.text
+                assert response.json() == {"schema": "operator-request-delivery/v1", "error": "delivery-refused"}
+            assert refusal_codes == ["recipient-unsupported", "recipient-unsupported"]
+            assert committed_state() == baseline
+            resolution_event = next(
+                event for row in baseline["operator_request_event"]
+                if (event := json.loads(row["value"]))["revision"] == coords["resolution_event_revision"]
+            )
+            assert resolution_event["action"] == "resolved-human-attestation"
+            assert resolution_event["details"]["completion_basis"] == "human-attestation"
+            assert resolution_event["details"]["protected_effect_authorized"] is False
+            recorded_at = datetime.fromisoformat(resolution_event["recorded_at"]).astimezone(UTC)
+            expected_resolution_time = recorded_at.isoformat().replace("+00:00", "Z")
+
+            # The real owner catalog remains available through the normal
+            # authenticated public invocation. A fresh recipient session only
+            # needs work:read; no continuation receipt, scheduler or wake shim.
+            from sprintctl.application import WorkApplication
+            from sprintctl.vuoro_adapter import register_work_catalog
+            from vuoro_service.app import ServiceSettings, create_app
+            from vuoro_service.catalog import CatalogRegistry
+            from vuoro_service.gateway_identity import GatewayAssertionIdentityResolver
+
+            def sibling():
+                return psycopg.connect(
+                    _PG_URL, row_factory=dict_row,
+                    options=f"-c search_path={schema_name}",
+                )
+
+            store.connection_factory = sibling
+            registry = CatalogRegistry()
+            register_work_catalog(registry, WorkApplication.postgres(store))
+            resolver = GatewayAssertionIdentityResolver(
+                gateway_private.public_key(), issuer="issuer", audience="vuoro-service",
+                environment="receiver-test", expected_workspace_id=workspace,
+                allowed_repo_ids=frozenset({repo_id}), key_id="gateway-test",
+            )
+            public_app = create_app(
+                settings=ServiceSettings(environment_name="receiver-test", compatibility_state="compatible"),
+                registry=registry, identity_resolver=resolver,
+            )
+            with TestClient(public_app) as client:
+                def continuation(*, authenticated=True, authorities=("work:read",)):
+                    read_id = uuid.uuid4().hex
+                    issued = int(datetime.now(UTC).timestamp())
+                    read_claims = {
+                        **gateway_claims, "aud": "vuoro-service", "sub": recipient.subject,
+                        "subject": recipient.subject, "actor": recipient.subject,
+                        "principal_epoch": recipient.epoch, "authorities": list(authorities),
+                        "request_id": read_id, "iat": issued, "nbf": issued - 1,
+                        "exp": issued + 30, "jti": "successor-read-" + read_id,
+                    }
+                    read_headers = {"X-Request-ID": read_id, "X-Vuoro-Client-Protocol": "1"}
+                    if authenticated:
+                        read_headers["X-Vuoro-Identity"] = jwt.encode(
+                            read_claims, private_pem, algorithm="EdDSA",
+                            headers={"typ": "JWT", "kid": "gateway-test"},
+                        )
+                    return client.post("/api/invoke/v1", headers=read_headers, json={
+                        "schema_version": "invocation/v1", "request_id": read_id,
+                        "repo_id": repo_id, "catalog_revision": registry.revision,
+                        "operation": operator_request.OPERATION_CONTINUATION,
+                        "arguments": {"request_id": request_id},
+                    })
+
+                assert continuation(authenticated=False).status_code == 401
+                missing_read = continuation(authorities=("work:evidence",))
+                assert missing_read.status_code == 403
+                for response in (continuation(), continuation()):
+                    assert response.status_code == 200, response.text
+                    packet = response.json()["result"]
+                    assert packet == {
+                        "schema": "operator-request-continuation-ready/v1",
+                        "owner": {"repo_id": repo_id, "read_operation": operator_request.OPERATION_CONTINUATION},
+                        "request_id": request_id, "request_revision": coords["request_revision"],
+                        "resolution": {
+                            "event_revision": coords["resolution_event_revision"],
+                            "basis": "human-attestation",
+                            "event_recorded_at": expected_resolution_time,
+                        },
+                        "dependants": [{
+                            "work_item_id": work_item_id, "session_id": "session-a",
+                            "work_revision": work_revision, "current_work_revision": work_revision,
+                            "state": "continuation-ready",
+                        }],
+                    }
+            assert committed_state() == baseline
+            return
 
         first = post_once()
         second = post_once()  # fresh resolver + separate PG connection

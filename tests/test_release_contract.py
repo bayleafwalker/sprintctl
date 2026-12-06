@@ -60,7 +60,11 @@ def _assert_release_order(workflow: str) -> None:
     assert "test_authority_read_age_is_rechecked_after_waiting_on_jti_uniqueness" in gateway_job
     assert "test_historical_replay_rechecks_gateway_expiry_after_request_lock_wait" in gateway_job
     assert "pg-cleanup-report-check.py" in gateway_job
-    assert "expected exactly 12 passed recipient-delivery cases" in gateway_job
+    # The private receiver node now includes the unsupported-receiver
+    # continuation fallback as a second case. Keep the exact count and the
+    # zero-skip/deselect gate independent of the production workflow script.
+    assert r"\b13 passed\b" in gateway_job
+    assert "expected exactly 13 passed recipient-delivery cases" in gateway_job
     assert "zero skipped or deselected cases" in gateway_job
     assert "-m 'pg and gateway_admission'" not in gateway_job
     recipient_delivery_nodes = re.findall(

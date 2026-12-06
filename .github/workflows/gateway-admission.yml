@@ -88,8 +88,8 @@ jobs:
           from pathlib import Path
 
           output = Path("recipient-delivery-pg-pytest.out").read_text(encoding="utf-8")
-          if not re.search(r"\b12 passed\b", output):
-              raise SystemExit("expected exactly 12 passed recipient-delivery cases")
+          if not re.search(r"\b13 passed\b", output):
+              raise SystemExit("expected exactly 13 passed recipient-delivery cases")
           if re.search(r"\b\d+ (?:skipped|deselected)\b", output):
               raise SystemExit("recipient-delivery gates must have zero skipped or deselected cases")
           PY
