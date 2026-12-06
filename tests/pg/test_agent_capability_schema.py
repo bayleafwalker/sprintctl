@@ -34,7 +34,7 @@ def _v2():
 def test_schema34_catalog_and_append_only_guards_are_exact(store, pg_test_scope):
     repo_id = pg_test_scope("agent-capability-schema")
     scoped = pg.PgStore(conn=store.conn, repo_id=repo_id)
-    pg.init_db(scoped)
+    pg.init_db(scoped, target_version=35)
     instance = "ins_" + "D" * 26
     base = _v1()
     encoded_base = canonical_bytes(base).decode()
@@ -85,14 +85,14 @@ def test_schema34_migration_from_33_installs_only_adjunct_storage(store, pg_test
             cur.execute(f'SET search_path TO "{schema}"')
         conn.commit()
         isolated = pg.PgStore(conn=conn, repo_id=pg_test_scope("agent-capability-migration"))
-        pg_migrations.migrate_schema(isolated)
+        pg_migrations.migrate_schema(isolated, target_version=35)
         with conn.cursor() as cur:
             cur.execute("DROP TABLE agent_capability_revision")
             cur.execute("DROP FUNCTION sprintctl_agent_capability_append_only()")
             cur.execute("UPDATE schema_version SET version=33")
         conn.commit()
         migrated = pg_migrations.migrate_schema(
-            isolated)
+            isolated, target_version=35)
         assert migrated["applied_versions"] == [34, 35]
         assert migrated["to_version"] == 35
         with conn.cursor() as cur:

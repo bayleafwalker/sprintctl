@@ -57,7 +57,7 @@ def attempts_store(pg_test_scope, store):
 
     isolated = pg.PgStore(conn, pg_test_scope("attempt-oracle"), connection_factory=factory)
     try:
-        pg_migrations.migrate_schema(isolated)
+        pg_migrations.migrate_schema(isolated, target_version=35)
         yield isolated
     finally:
         conn.rollback()

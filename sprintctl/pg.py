@@ -1217,9 +1217,9 @@ def _repo_id_from_cwd() -> str:
     return repo_id or "unknown"
 
 
-def init_db(store: PgStore) -> None:
+def init_db(store: PgStore, *, target_version: int | None = None) -> None:
     """Run deployment-owned migrations (legacy explicit-operator alias)."""
-    _pg_migrations.migrate_schema(store)
+    _pg_migrations.migrate_schema(store, target_version=target_version)
 
 
 def _apply_schema_version_2(cur: Any) -> None:
@@ -3265,9 +3265,9 @@ def require_compatible_schema(store: PgStore) -> dict[str, Any]:
     return handshake
 
 
-def migrate_schema(store: PgStore) -> dict[str, Any]:
+def migrate_schema(store: PgStore, *, target_version: int | None = None) -> dict[str, Any]:
     """Run the serialized deployment migration package."""
-    return _pg_migrations.migrate_schema(store)
+    return _pg_migrations.migrate_schema(store, target_version=target_version)
 
 
 
@@ -8872,6 +8872,8 @@ def effect_causal_admission_in_transaction(
     )
     tail = cur.fetchone()
     expected = causal_basis["evidence_tail"]
+    if tail is not None and tail["kind"] == "historical-source/v1":
+        raise EffectRefused("effect-causal-historical-evidence", "historical source material cannot establish a consequential effect prerequisite")
     if (tail is None or tail["item_id"] != expected["item_id"]
         or int(tail["chain_seq"]) != expected["chain_seq"]
         or evidence_entry_digest(tail) != expected["entry_digest"]):

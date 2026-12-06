@@ -22,7 +22,7 @@ def migration_store(pg_test_scope, store):
             cur.execute(f'SET search_path TO "{schema}"')
         conn.commit()
         store = pg.PgStore(conn, pg_test_scope("artifact-upgrade"))
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
         yield store
     finally:
         conn.rollback()
@@ -70,10 +70,10 @@ def test_upgrade_preserves_legacy_acceptance_and_is_idempotent(migration_store):
                     "AND table_name='work_effect_intent' AND column_name IN ('release_digest','verification_binding')")
         assert cur.fetchall() == []  # read-only startup has not migrated
     store.conn.rollback()
-    result = pg_migrations.migrate_schema(store)
+    result = pg_migrations.migrate_schema(store, target_version=35)
     assert result["applied_versions"] == [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
     assert _get(store, intent["intent_id"]) == accepted
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+    assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
     assert _get(store, intent["intent_id"]) == accepted
     # The old schema-20 admission range cannot admit the upgraded database.
     actual = result["compatibility"]["remote_schema"]["actual"]
@@ -91,7 +91,7 @@ def test_foreign_binding_columns_are_refused_atomically(migration_store, column,
         cur.execute(f"ALTER TABLE work_effect_intent ADD COLUMN {column} {sql_type}")
     store.conn.commit()
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="binding column"):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     with store.conn.cursor() as cur:
         cur.execute("SELECT version FROM schema_version")
         assert cur.fetchone()["version"] == 20

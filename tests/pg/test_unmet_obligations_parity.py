@@ -37,7 +37,7 @@ def test_report_keeps_pending_write_uncommitted(obligations_driver):
 def test_other_repository_is_excluded(obligations_driver, pg_test_scope):
     d = obligations_driver
     foreign = replace(d.store, repo_id=pg_test_scope("foreign"), authority_repo_uuid=str(uuid4()))
-    pg.init_db(foreign)
+    pg.init_db(foreign, target_version=35)
     foreign_sprint = pg.create_sprint(foreign, "foreign", status="active")
     foreign_driver = ObligationsDriver(pg, foreign, foreign_sprint)
     digest, row = foreign_driver.accepted()

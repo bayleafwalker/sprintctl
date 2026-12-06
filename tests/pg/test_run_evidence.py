@@ -1154,7 +1154,7 @@ class TestSchema17Migration:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
             with pytest.raises(pg_migrations.RemoteSchemaMigrationError) as excinfo:
-                pg_migrations.migrate_schema(pg.PgStore(conn, f"migration-{label}"))
+                pg_migrations.migrate_schema(pg.PgStore(conn, f"migration-{label}"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute("SELECT version FROM schema_version")
                 assert cur.fetchone()["version"] == 2
@@ -1195,7 +1195,7 @@ class TestSchema17Migration:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
             with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match=r"\brun\b"):
-                pg_migrations.migrate_schema(pg.PgStore(conn, "migration-foreign-run"))
+                pg_migrations.migrate_schema(pg.PgStore(conn, "migration-foreign-run"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute("SELECT version FROM schema_version")
                 assert cur.fetchone()["version"] == 2

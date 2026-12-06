@@ -12,7 +12,7 @@ def ready_driver(pg_test_scope):
     connection = psycopg.connect(_PG_URL, row_factory=dict_row)
     assert_disposable_connection(connection)
     store = pg.PgStore(connection, pg_test_scope('ready-projection'))
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     sprint = pg.create_sprint(store, 'ready projection', status='active')
     @contextmanager
     def independent():

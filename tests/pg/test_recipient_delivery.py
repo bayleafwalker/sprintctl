@@ -20,7 +20,7 @@ def test_schema33_catalog_is_exact_and_append_only_guards_are_installed():
         conn.commit()
         store = pg.PgStore(conn, "recipient-delivery-test")
         # Install every prerequisite and schema33 through the real migrator.
-        pg.init_db(store)
+        pg.init_db(store, target_version=35)
         with conn.cursor() as cur:
             catalog = recipient_delivery_schema.inspect_catalog(cur)
             assert catalog["available"], catalog

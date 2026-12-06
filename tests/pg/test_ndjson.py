@@ -89,7 +89,7 @@ class TestNdjsonRoundTrip:
 
         rt_store = pg.PgStore(conn=psycopg.connect(_PG_URL, row_factory=dict_row),
                               repo_id=rt_repo_id)
-        pg.init_db(rt_store)
+        pg.init_db(rt_store, target_version=35)
         try:
             records = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
             import_counts = pg.import_ndjson(rt_store, records, remap_ids=True)
@@ -137,7 +137,7 @@ class TestNdjsonRoundTrip:
         rt_store = pg.PgStore(
             conn=psycopg.connect(_PG_URL, row_factory=dict_row), repo_id=rt_repo_id
         )
-        pg.init_db(rt_store)
+        pg.init_db(rt_store, target_version=35)
         try:
             records = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
             counts = pg.import_ndjson(rt_store, records, remap_ids=True)
@@ -178,7 +178,7 @@ class TestNdjsonRoundTrip:
 
         repl_store = pg.PgStore(conn=psycopg.connect(_PG_URL, row_factory=dict_row),
                                 repo_id=repl_repo_id)
-        pg.init_db(repl_store)
+        pg.init_db(repl_store, target_version=35)
         try:
             records = [json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
             pg.import_ndjson(repl_store, records, remap_ids=True)

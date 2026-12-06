@@ -115,7 +115,7 @@ def store_factory(request):
             ),
             connection_factory=lambda: psycopg.connect(_PG_URL, row_factory=dict_row),
         )
-        pg.init_db(store)
+        pg.init_db(store, target_version=35)
         return store
 
     try:
@@ -939,14 +939,14 @@ def test_schema_migration_gives_up_on_a_held_ddl_lock(store_factory, monkeypatch
         monkeypatch.setenv("SPRINTCTL_MIGRATION_LOCK_TIMEOUT", "300ms")
         started = time.monotonic()
         with pytest.raises(psycopg.errors.LockNotAvailable):
-            pg_migrations.migrate_schema(store)
+            pg_migrations.migrate_schema(store, target_version=35)
         assert time.monotonic() - started < 10
     finally:
         blocker.rollback()
         blocker.close()
         store.conn.rollback()
         monkeypatch.delenv("SPRINTCTL_MIGRATION_LOCK_TIMEOUT", raising=False)
-        assert pg_migrations.migrate_schema(store)["to_version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+        assert pg_migrations.migrate_schema(store, target_version=35)["to_version"] == 35
 
 
 @pytest.mark.parametrize(

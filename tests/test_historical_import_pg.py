@@ -1,0 +1,699 @@
+"""Opt-in real PostgreSQL owner/role histories in a new local disposable cluster."""
+
+from __future__ import annotations
+
+import os
+import stat
+import threading
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from sprintctl import historical_import_schema as schema
+from sprintctl import pg, pg_migrations
+from sprintctl.historical_import import prepare_manifest
+from sprintctl.historical_source import HistoricalSourceError, content_digest
+from tests.test_historical_source import COMMITTED, REVIEW, prepare
+from tests.test_index_source_material import artifacts
+from tests.test_index_source_material import prepare as prepare_index
+
+ROOT = os.environ.get("SPRINTCTL_S4_DISPOSABLE_ROOT")
+pytestmark = [
+    pytest.mark.pg,
+    pytest.mark.skipif(
+        not ROOT, reason="requires scripts/s4-disposable-pg.sh isolated cluster"
+    ),
+]
+
+
+@pytest.fixture
+def estate(monkeypatch):
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import dict_row
+
+    root = Path(ROOT).resolve()
+    assert root.is_relative_to(Path("/tmp")) and (root / "data").is_dir()
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    base = {"host": str(root / "sock"), "port": 55483, "row_factory": dict_row}
+    admin = psycopg.connect(dbname="postgres", autocommit=True, **base)
+    identity = admin.execute(
+        "SELECT current_setting('data_directory') AS path,inet_server_addr() AS addr"
+    ).fetchone()
+    assert (
+        Path(identity["path"]).resolve() == root / "data" and identity["addr"] is None
+    )
+    suffix = uuid.uuid4().hex[:12]
+    names = {
+        p: f"sprintctl_test_s4_{p}_{suffix}"
+        for p in ("migration", "runtime", "importer")
+    }
+    database = "sprintctl_test_s4_" + suffix
+    for purpose, role in names.items():
+        admin.execute(
+            sql.SQL(
+                "CREATE ROLE {} {} NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+            ).format(
+                sql.Identifier(role),
+                sql.SQL("NOLOGIN" if purpose == "importer" else "LOGIN"),
+            )
+        )
+    admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+    admin.execute(
+        sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+            sql.Identifier(database), sql.Identifier(names["migration"])
+        )
+    )
+
+    def connect(purpose):
+        return psycopg.connect(
+            dbname=database, user=names[purpose], options="-c search_path=work", **base
+        )
+
+    with psycopg.connect(dbname=database, **base) as provision:
+        for namespace in ("work", "work_evidence"):
+            provision.execute(
+                sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
+                    sql.Identifier(namespace), sql.Identifier(names["migration"])
+                )
+            )
+            provision.execute(
+                sql.SQL("REVOKE ALL ON SCHEMA {} FROM PUBLIC").format(
+                    sql.Identifier(namespace)
+                )
+            )
+        provision.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA work TO {}").format(
+                sql.Identifier(names["runtime"])
+            )
+        )
+        provision.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA work GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO {}"
+            ).format(
+                sql.Identifier(names["migration"]), sql.Identifier(names["runtime"])
+            )
+        )
+        provision.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA work GRANT USAGE,SELECT,UPDATE ON SEQUENCES TO {}"
+            ).format(
+                sql.Identifier(names["migration"]), sql.Identifier(names["runtime"])
+            )
+        )
+    monkeypatch.setenv(schema.IMPORT_ROLE_ENV, names["importer"])
+    monkeypatch.setenv(schema.RUNTIME_ROLE_ENV, names["runtime"])
+
+    def role_login(enabled):
+        admin.execute(
+            sql.SQL("ALTER ROLE {} {}").format(
+                sql.Identifier(names["importer"]),
+                sql.SQL("LOGIN" if enabled else "NOLOGIN"),
+            )
+        )
+
+    try:
+        yield names, connect, role_login
+    finally:
+        role_login(False)
+        admin.execute(
+            sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database))
+        )
+        for role in names.values():
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+        admin.close()
+
+
+def migrate(estate, target=None):
+    _, connect, _ = estate
+    with connect("migration") as conn:
+        return pg_migrations.migrate_schema(
+            pg.PgStore(conn, "fixture-target"), target_version=target
+        )
+
+
+def version(estate):
+    _, connect, _ = estate
+    with connect("migration") as conn:
+        return conn.execute("SELECT version FROM work.schema_version").fetchone()[
+            "version"
+        ]
+
+
+def registered_run(
+    estate,
+    *,
+    repo="fixture-target",
+    workspace="fixture-workspace",
+    principal="fixture-operator",
+):
+    _, connect, _ = estate
+    with connect("runtime") as conn:
+        return pg.register_run(
+            pg.PgStore(conn, repo),
+            principal_id=principal,
+            workspace_id=workspace,
+            client_id=None,
+            grant_id=None,
+            idempotency_key="run-" + uuid.uuid4().hex,
+            request_digest=uuid.uuid4().hex * 2,
+            harness_id="fixture",
+            harness_build="fixture",
+            model_id="fixture",
+            recipe_id="fixture",
+            observed_profile={},
+        )["run_id"]
+
+
+def materials():
+    # Historical stored decision/class fields remain non-authoritative. The
+    # explicit target repo mapping is independent from source inventory labels.
+    original = {
+        "id": "ad:" + "C" * 26,
+        "ts": "2026-01-01T00:00:00Z",
+        "type": "fixture",
+        "metadata": {"message": "synthetic café"},
+    }
+    raw = prepare(original)
+    report, carrier = artifacts(4)
+    index = prepare_index(report, carrier)
+    return [raw, *index]
+
+
+def manifest(
+    estate,
+    run,
+    rows,
+    *,
+    workspace="fixture-workspace",
+    principal="fixture-operator",
+    expiry=None,
+    repo="fixture-target",
+):
+    roles, _, _ = estate
+    basis = {
+        "target_repo_id": repo,
+        "target_workspace_id": workspace,
+        "import_run_id": run,
+        "import_run_principal_id": principal,
+        "importer_role": roles["importer"],
+        "source_manifest_sha256": REVIEW["manifest_sha256"],
+        "mapping_revision": REVIEW["mapping_revision"],
+        "importer_build_sha256": "a" * 64,
+        "review_ref": "fixture-review",
+        "expires_at": (expiry or datetime.now(UTC) + timedelta(minutes=20)).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ"
+        ),
+    }
+    return prepare_manifest(basis=basis, materials=rows)
+
+
+def approve(estate, raw, digest):
+    _, connect, _ = estate
+    with connect("migration") as conn:
+        return conn.execute(
+            "SELECT work_evidence.approve_historical_manifest(%s,%s) AS result",
+            (raw, digest),
+        ).fetchone()["result"]
+
+
+def import_row(estate, digest, ordinal, raw):
+    _, connect, _ = estate
+    with connect("importer") as conn:
+        return conn.execute(
+            "SELECT work_evidence.import_historical_material(%s,%s,%s,%s) AS result",
+            (digest, ordinal, content_digest(raw), raw),
+        ).fetchone()["result"]
+
+
+def deny(estate, purpose, sql, params=(), code=None):
+    import psycopg
+
+    _, connect, _ = estate
+    with pytest.raises(psycopg.Error) as refused, connect(purpose) as conn:
+        conn.execute(sql, params)
+    if code:
+        assert refused.value.sqlstate == code
+
+
+def counts(estate):
+    _, connect, _ = estate
+    with connect("migration") as conn:
+        return tuple(
+            conn.execute(f"SELECT count(*) AS n FROM work_evidence.{table}").fetchone()[
+                "n"
+            ]
+            for table in (
+                "historical_manifest",
+                "historical_expected",
+                "historical_identity",
+                "historical_material",
+                "historical_receipt",
+            )
+        )
+
+
+def test_canonical_preconditions_rollback_and_exact_catalog(estate, monkeypatch):
+    roles, connect, login = estate
+    assert migrate(estate, 35)["to_version"] == 35
+    monkeypatch.delenv(schema.IMPORT_ROLE_ENV)
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate)
+    assert version(estate) == 35
+    monkeypatch.setenv(schema.IMPORT_ROLE_ENV, roles["importer"])
+    login(True)
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate)
+    login(False)
+    assert version(estate) == 35
+    from psycopg import sql
+
+    with connect("migration") as conn:
+        conn.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA work_evidence TO {}").format(
+                sql.Identifier(roles["runtime"])
+            )
+        )
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate)
+    assert version(estate) == 35
+    with connect("migration") as conn:
+        conn.execute(
+            sql.SQL("REVOKE USAGE ON SCHEMA work_evidence FROM {}").format(
+                sql.Identifier(roles["runtime"])
+            )
+        )
+    old_run = registered_run(estate)
+    with connect("runtime") as conn:
+        conn.execute(
+            "INSERT INTO work.evidence_item(repo_id,run_id,item_id,idempotency_key,request_digest,chain_seq,kind,ref,digest,collector,validity) VALUES('fixture-target',%s,'reserved-old','reserved-old',repeat('a',64),0,'historical-source/v1','local:old','sha256:'||repeat('a',64),'fixture','{}')",
+            (old_run,),
+        )
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate)
+    assert version(estate) == 35
+    with connect("runtime") as conn:
+        conn.execute("DELETE FROM work.evidence_item WHERE run_id=%s", (old_run,))
+    with connect("migration") as conn:
+        conn.execute("CREATE TABLE work_evidence.foreign_fixture(id int)")
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate)
+    assert version(estate) == 35
+    with connect("migration") as conn:
+        conn.execute("DROP TABLE work_evidence.foreign_fixture")
+    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == []
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate, 35)
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+        assert (
+            h["compatible"]
+            and h["capabilities"]["historical_import_storage"]["catalog_fingerprint"]
+            == schema.EXPECTED_CATALOG_FINGERPRINT
+        )
+    with connect("migration") as conn:
+        conn.execute(
+            sql.SQL(
+                "GRANT SELECT (material_bytes) ON work_evidence.historical_material TO {}"
+            ).format(sql.Identifier(roles["importer"]))
+        )
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+        assert (
+            not h["compatible"] and h["reason"] == "historical-import-storage-invalid"
+        )
+
+
+def test_manifest_owned_transaction_chain_replay_and_runtime_denials(estate):
+    roles, connect, login = estate
+    assert migrate(estate)["to_version"] == 36
+    rows = materials()
+    run = registered_run(estate)
+    ordinary = registered_run(estate)
+    raw, digest = manifest(estate, run, rows)
+    wrong, wrong_digest = manifest(estate, run, rows, workspace="wrong-workspace")
+    deny(
+        estate,
+        "migration",
+        "SELECT work_evidence.approve_historical_manifest(%s,%s)",
+        (wrong, wrong_digest),
+        "42501",
+    )
+    deny(
+        estate,
+        "runtime",
+        "SELECT work_evidence.approve_historical_manifest(%s,%s)",
+        (raw, digest),
+        "42501",
+    )
+    receipt = approve(estate, raw, digest)
+    assert receipt == approve(estate, raw, digest)
+    assert counts(estate) == (1, 3, 0, 0, 0)
+    login(True)
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.approve_historical_manifest(%s,%s)",
+        (raw, digest),
+        "42501",
+    )
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,2,%s,%s)",
+        (digest, content_digest(rows[2]), rows[2]),
+        "22023",
+    )
+    assert counts(estate) == (1, 3, 0, 0, 0)
+    # A committed call with its reply discarded: independently retry exact
+    # ordinal/digest/material through a fresh authenticated importer connection.
+    with connect("importer") as conn:
+        conn.execute(
+            "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+            (digest, content_digest(rows[0]), rows[0]),
+        )
+    first = import_row(estate, digest, 0, rows[0])
+    assert counts(estate) == (1, 3, 1, 1, 1)
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+        (digest, content_digest(rows[1]), rows[1]),
+        "22023",
+    )
+    second = import_row(estate, digest, 1, rows[1])
+    third = import_row(estate, digest, 2, rows[2])
+    assert counts(estate) == (1, 3, 3, 3, 3)
+    with connect("importer") as conn:
+        assert (
+            conn.execute(
+                "SELECT work_evidence.historical_import_receipt(%s,0) AS result",
+                (digest,),
+            ).fetchone()["result"]
+            == first
+        )
+    with connect("runtime") as conn:
+        chain = conn.execute(
+            "SELECT * FROM work.evidence_item WHERE repo_id='fixture-target' AND run_id=%s ORDER BY chain_seq",
+            (run,),
+        ).fetchall()
+        assert len(chain) == 3
+        prior = None
+        for i, (item, reply) in enumerate(
+            zip(chain, (first, second, third), strict=True)
+        ):
+            assert item["chain_seq"] == i and item["chain_prev_digest"] == prior
+            assert item["kind"] == "historical-source/v1" and item["claims"] == []
+            assert reply["entry_digest"] == pg.evidence_entry_digest(item)
+            assert (
+                not reply["establishes_execution_fact"]
+                and not reply["establishes_terminal_decision"]
+                and not reply["establishes_stream_completeness"]
+            )
+            prior = reply["entry_digest"]
+        store = pg.PgStore(conn, "fixture-target")
+        assert (
+            pg.append_evidence(
+                store,
+                ordinary,
+                idempotency_key="ordinary-fixture",
+                request_digest="b" * 64,
+                item_id="ordinary-item",
+                kind="fixture",
+                ref="local:fixture",
+                digest="sha256:" + "c" * 64,
+                collector="fixture",
+                validity={},
+                claims=[],
+                provenance={},
+                chain_seq=0,
+                chain_prev_digest=None,
+            )["item_id"]
+            == "ordinary-item"
+        )
+    for purpose in ("runtime", "importer"):
+        deny(
+            estate,
+            purpose,
+            "SELECT material_bytes FROM work_evidence.historical_material",
+            code="42501",
+        )
+        deny(
+            estate,
+            purpose,
+            "INSERT INTO work_evidence.historical_material VALUES('sha256:'||repeat('a',64),'ad:'||repeat('A',26),'x'::bytea)",
+            code="42501",
+        )
+    deny(
+        estate,
+        "runtime",
+        "UPDATE work.evidence_item SET claims='[]' WHERE run_id=%s",
+        (run,),
+        "23514",
+    )
+    deny(
+        estate,
+        "runtime",
+        "DELETE FROM work.evidence_item WHERE run_id=%s",
+        (run,),
+        "23514",
+    )
+    deny(estate, "runtime", "DELETE FROM work.run WHERE run_id=%s", (run,))
+    deny(
+        estate,
+        "runtime",
+        "SELECT work_evidence.historical_import_receipt(%s,0)",
+        (digest,),
+        "42501",
+    )
+
+    def insert_to(which, kind, ref):
+        return (
+            "INSERT INTO work.evidence_item(repo_id,run_id,item_id,idempotency_key,request_digest,chain_seq,kind,ref,digest,collector,validity) VALUES('fixture-target',%s,'forged','forged-key',repeat('a',64),99,%s,%s,'sha256:'||repeat('a',64),'fixture','{}')",
+            (which, kind, ref),
+        )
+
+    for target, kind, ref in (
+        (run, "fixture", "local:test"),
+        (ordinary, "historical-source/v1", "local:test"),
+        (ordinary, "fixture", "historical-material:forged"),
+    ):
+        sql, params = insert_to(target, kind, ref)
+        deny(estate, "runtime", sql, params, "42501")
+    # Cloud reprovision's ordinary Work grants do not touch the isolated schema.
+    with connect("migration") as conn:
+        from psycopg import sql
+
+        conn.execute(
+            sql.SQL(
+                "GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA work TO {}"
+            ).format(sql.Identifier(roles["runtime"]))
+        )
+    deny(
+        estate,
+        "runtime",
+        "SELECT material_bytes FROM work_evidence.historical_material",
+        code="42501",
+    )
+    with connect("runtime") as conn:
+        assert pg_migrations.compatibility_handshake(
+            pg.PgStore(conn, "fixture-target")
+        )["compatible"]
+    assert counts(estate) == (1, 3, 3, 3, 3)
+
+
+def test_duplicate_source_copy_and_conflict_atomicity(estate):
+    _, connect, login = estate
+    migrate(estate)
+    original = {
+        "id": "ad:" + "D" * 26,
+        "ts": "2026-01-01T00:00:00Z",
+        "type": "fixture",
+        "metadata": {"message": "synthetic"},
+    }
+    first = prepare(original)
+    copy_material = prepare(original, binding={**COMMITTED, "git_blob": "9" * 40})
+    run = registered_run(estate)
+    with pytest.raises(HistoricalSourceError):
+        manifest(estate, run, [first, first])
+    raw, digest = manifest(estate, run, [first, copy_material])
+    approve(estate, raw, digest)
+    login(True)
+    import_row(estate, digest, 0, first)
+    import_row(estate, digest, 1, copy_material)
+    assert counts(estate) == (1, 2, 1, 2, 2)
+    # New reviewed provenance with conflicting raw bytes for same stable ID.
+    changed = prepare({**original, "metadata": {"message": "conflicting synthetic"}})
+    other = registered_run(estate)
+    raw2, digest2 = manifest(estate, other, [changed])
+    approve(estate, raw2, digest2)
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+        (digest2, content_digest(changed), changed),
+        "23505",
+    )
+    assert counts(estate) == (2, 3, 1, 2, 2)
+    with connect("runtime") as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM work.evidence_item WHERE run_id=%s", (other,)
+            ).fetchone()["n"]
+            == 0
+        )
+
+
+def test_close_and_expiry_with_exact_replay(estate):
+    _, connect, login = estate
+    migrate(estate)
+    rows = materials()
+    run = registered_run(estate)
+    raw, digest = manifest(estate, run, rows)
+    approve(estate, raw, digest)
+    login(True)
+    first = import_row(estate, digest, 0, rows[0])
+    with connect("migration") as conn:
+        closed = conn.execute(
+            "SELECT work_evidence.close_historical_manifest(%s,'fixture-close') AS v",
+            (digest,),
+        ).fetchone()["v"]
+        assert (
+            conn.execute(
+                "SELECT work_evidence.close_historical_manifest(%s,'fixture-close') AS v",
+                (digest,),
+            ).fetchone()["v"]
+            == closed
+        )
+    assert import_row(estate, digest, 0, rows[0]) == first
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,1,%s,%s)",
+        (digest, content_digest(rows[1]), rows[1]),
+        "42501",
+    )
+    run2 = registered_run(estate)
+    raw2, digest2 = manifest(
+        estate, run2, [rows[1]], expiry=datetime.now(UTC) + timedelta(seconds=1.5)
+    )
+    approve(estate, raw2, digest2)
+    time.sleep(1.7)
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+        (digest2, content_digest(rows[1]), rows[1]),
+        "42501",
+    )
+    assert counts(estate) == (2, 4, 1, 1, 1)
+
+
+def test_concurrent_exact_ordinal_replay(estate):
+    _, _, login = estate
+    migrate(estate)
+    run = registered_run(estate)
+    row = materials()[0]
+    raw, digest = manifest(estate, run, [row])
+    approve(estate, raw, digest)
+    login(True)
+    result = []
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        try:
+            barrier.wait(timeout=10)
+            result.append(import_row(estate, digest, 0, row))
+        except Exception as exc:  # noqa: BLE001 - preserve worker failures for the oracle
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for job in threads:
+        job.start()
+    for job in threads:
+        job.join(timeout=15)
+    assert not errors and len(result) == 2 and result[0] == result[1]
+    assert counts(estate) == (1, 1, 1, 1, 1)
+
+
+def test_historical_chain_not_a_bound_effect_prerequisite(estate):
+    from copy import deepcopy
+
+    from sprintctl.application import ApplicationRejection, WorkApplication
+    from sprintctl.effect_intent import OPERATION_BOUND_PROPOSE
+    from tests.pg.test_effect_intent import PROPOSER, _items, _propose_args, _run
+
+    _, connect, login = estate
+    migrate(estate)
+    context = deepcopy(PROPOSER)
+    context.identity.authorities |= {"work:write"}
+    context.idempotency_key = "historical-bound-reserve-fixture"
+    with connect("runtime") as conn:
+        store = pg.PgStore(conn, "fixture-target")
+        pg.require_compatible_schema(store)
+        (item,) = _items(store)
+        run = _run(store, context)
+        app = WorkApplication.postgres(store)
+        revision = pg.item_release_revision(store, item)
+        reserve = app.invoke(
+            "work.reservation.reserve-v1",
+            {
+                "item_id": item,
+                "actor": context.identity.actor,
+                "session_id": "fixture-bound",
+                "expected_revision": revision,
+            },
+            context,
+        )["reservation"]
+        release_digest = reserve["release_digest"]
+        conn.execute(
+            "INSERT INTO release_commit(repo_id,release_digest,commit_sha) VALUES (%s,%s,%s)",
+            (store.repo_id, release_digest, "c" * 40),
+        )
+    source = materials()[0]
+    raw, digest = manifest(
+        estate,
+        run,
+        [source],
+        workspace=context.identity.workspace_id,
+        principal=context.identity.principal_id,
+    )
+    approve(estate, raw, digest)
+    login(True)
+    accepted = import_row(estate, digest, 0, source)
+    args = _propose_args(
+        item,
+        run,
+        "historical-bound-proposal",
+        causal_basis={
+            "expected_revision": revision,
+            "release_digest": release_digest,
+            "reserve_idempotency_key": context.idempotency_key,
+            "commit_sha": "c" * 40,
+            "evidence_tail": {
+                "item_id": accepted["item_id"],
+                "chain_seq": accepted["chain_seq"],
+                "entry_digest": accepted["entry_digest"],
+            },
+        },
+    )
+    with connect("runtime") as conn:
+        store = pg.PgStore(conn, "fixture-target")
+        pg.require_compatible_schema(store)
+        with pytest.raises(ApplicationRejection) as refused:
+            WorkApplication.postgres(store).invoke(
+                OPERATION_BOUND_PROPOSE, args, context
+            )
+        assert refused.value.code == "effect-causal-historical-evidence"
+        conn.rollback()
+        assert (
+            conn.execute(
+                "SELECT count(*) AS n FROM work.work_effect_intent"
+            ).fetchone()["n"]
+            == 0
+        )
