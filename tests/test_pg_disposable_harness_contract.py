@@ -231,7 +231,9 @@ def test_ci_historical_import_uses_separate_complete_owner_gate():
     assert "PG_BIN: /usr/lib/postgresql/16/bin" in shared
     assert "scripts/s4-disposable-pg.sh" in shared
     assert "SPRINTCTL_TEST_PG_URL" not in shared
-    harness = (ROOT / "scripts/s4-disposable-pg.sh").read_text()
+    harness_path = ROOT / "scripts/s4-disposable-pg.sh"
+    assert harness_path.stat().st_mode & 0o111, "CI invokes this script directly"
+    harness = harness_path.read_text()
     assert "tests/test_historical_import_pg.py" in harness
     assert "zero skips or deselections" in harness
     assert "PostgreSQL major 16 required" in harness
