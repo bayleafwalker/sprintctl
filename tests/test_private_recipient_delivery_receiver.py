@@ -204,16 +204,17 @@ def test_real_gateway_signed_identity_builds_owner_context_and_replay_is_refused
 
     monkeypatch.setattr("sprintctl.recipient_delivery_pg.deliver", fake_deliver)
     payload = _payload()
+    config = _config(tmp_path, private, guard=lambda: True, store=store)
     token = _signed_identity(private, payload["invocation_id"])
     headers = {"X-Vuoro-Identity": token, "X-Request-ID": payload["invocation_id"]}
 
-    with _client(_config(tmp_path, private, guard=lambda: True, store=store)) as client:
+    with _client(config) as client:
         first = client.post(ROUTE, content=json.dumps(payload), headers=headers)
         replay = client.post(ROUTE, content=json.dumps(payload), headers=headers)
-    # A second receiver replica has a separate in-memory gateway replay cache.
+    # A second receiver replica has its own replay cache and the same configured cutoff.
     # The durable owner idempotency key is still derived from the signed request
     # id, so the owner ledger can converge the duplicate before another insert.
-    with _client(_config(tmp_path, private, guard=lambda: True, store=store)) as replica:
+    with _client(config) as replica:
         replica_replay = replica.post(ROUTE, content=json.dumps(payload), headers=headers)
 
     assert first.status_code == 200
