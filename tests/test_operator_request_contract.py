@@ -204,7 +204,7 @@ def test_continuation_receipt_input_bounds_and_handler_refusal():
             'expected_work_revision': 'item:fixture@status:pending', 'idempotency_key': 'receipt-key'}
     jsonschema.validate(args, contract.input_schema)
     for change in ({'request_id': args['request_id'] + '\n'}, {'expected_work_revision': ' \t'},
-                   {'expected_work_revision': 'x\x00y'}):
+                   {'expected_work_revision': 'x\x00y'}, {'idempotency_key': args['idempotency_key'] + '\n'}):
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(args | change, contract.input_schema)
         with pytest.raises(request.RequestRefused):
