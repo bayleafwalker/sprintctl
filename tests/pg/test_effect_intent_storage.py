@@ -73,10 +73,10 @@ class TestSchema19Migration:
                 observed.append(True)
                 real_21(cur)
             monkeypatch.setattr(pg, "_apply_schema_version_21", verify_19_then_extend)
-            applied = pg_migrations.migrate_schema(pg.PgStore(conn, "migration-19"))
+            applied = pg_migrations.migrate_schema(pg.PgStore(conn, "migration-19"), target_version=35)
             assert observed == [True]
             assert 19 in applied["applied_versions"]
-            assert applied["to_version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+            assert applied["to_version"] == 35
             conn.rollback()
         finally:
             conn.close()
@@ -104,7 +104,7 @@ class TestSchema19Migration:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
             with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match=table):
-                pg_migrations.migrate_schema(pg.PgStore(conn, f"migration-19-{table}"))
+                pg_migrations.migrate_schema(pg.PgStore(conn, f"migration-19-{table}"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute("SELECT version FROM schema_version")
                 assert cur.fetchone()["version"] == 2

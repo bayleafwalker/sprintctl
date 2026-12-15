@@ -47,7 +47,7 @@ def test_populated_upgrade_preserves_acceptance_and_runtime_probe_does_not_migra
         pg_migrations.require_compatible_schema(store)
     store.conn.rollback()
     assert_no_attempt_storage(store)
-    result = pg_migrations.migrate_schema(store)
+    result = pg_migrations.migrate_schema(store, target_version=35)
     assert result["applied_versions"] == [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
     assert result["compatibility"]["remote_schema"]["actual"] == 35
     assert _get(store, intent["intent_id"]) == accepted
@@ -57,7 +57,7 @@ def test_populated_upgrade_preserves_acceptance_and_runtime_probe_does_not_migra
                     "AND p.proname=ANY(%s) ORDER BY p.proname", (list(schema.FUNCTIONS),))
         definitions = cur.fetchall()
     store.conn.rollback()
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+    assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
     with store.conn.cursor() as cur:
         cur.execute("SELECT p.proname,pg_get_functiondef(p.oid) AS body FROM pg_proc p "
                     "JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() "
@@ -75,7 +75,7 @@ def test_foreign_relation_or_index_name_refuses_atomically(migration_store, name
         cur.execute(f'CREATE VIEW "{name}" AS SELECT 42 AS foreign_value')
     store.conn.commit()
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="pre-existing attempt relation"):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     with store.conn.cursor() as cur:
         cur.execute("SELECT version FROM schema_version")
         assert cur.fetchone()["version"] == 21
@@ -95,7 +95,7 @@ def test_foreign_guard_overload_refuses_atomically(migration_store, name):
         cur.execute(f'CREATE FUNCTION "{name}"(integer) RETURNS integer LANGUAGE sql AS $$SELECT $1$$')
     store.conn.commit()
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="pre-existing attempt guard"):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     assert_no_attempt_storage(store)
     with store.conn.cursor() as cur:
         cur.execute(f'SELECT "{name}"(42) AS value')
@@ -109,10 +109,10 @@ def test_injected_mid_ddl_failure_rolls_back_objects_and_version(migration_store
     ddl = schema.DDL
     monkeypatch.setattr(schema, "DDL", ddl + "\nSELECT 1/0;")
     with pytest.raises(psycopg.errors.DivisionByZero):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     assert_no_attempt_storage(store)
     monkeypatch.setattr(schema, "DDL", ddl)
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+    assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
 
 
 def test_catalog_has_restrictive_parent_links_unique_authorizations_and_exact_guard_definitions(migration_store):

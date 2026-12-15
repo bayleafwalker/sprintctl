@@ -32,7 +32,7 @@ def store(pg_test_scope):
     assert_disposable_connection(conn)
     repo_id=pg_test_scope('restart-sync',canonical_uuid=True)
     value=pg.PgStore(conn,repo_id,authority_repo_uuid=repo_id)
-    pg.init_db(value)
+    pg.init_db(value, target_version=35)
     try:yield value
     finally:conn.close()
 

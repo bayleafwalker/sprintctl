@@ -19,7 +19,7 @@ def isolated():
         cur.execute(f'SET search_path TO "{schema}"')
     conn.commit()
     store = pg.PgStore(conn, "itest-q4-index")
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     try:
         yield store
     finally:
@@ -45,12 +45,12 @@ def test_exact_index_explicit_upgrade_readonly_admission_and_idempotent_migratio
     with store.conn.cursor() as cur:
         assert inspect_catalog(cur) == {"available": False, "complete": True}
     store.conn.rollback()
-    result = pg_migrations.migrate_schema(store)
+    result = pg_migrations.migrate_schema(store, target_version=35)
     assert result["applied_versions"] == [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35] and result["to_version"] == 35
     with store.conn.cursor() as cur:
         assert inspect_catalog(cur) == {"available": True, "complete": True}
     store.conn.rollback()
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+    assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
     assert pg_migrations.compatibility_handshake(store)["compatible"] is True
 
 
@@ -66,7 +66,7 @@ def test_existing_wrong_index_refuses_without_schema_or_index_repair(isolated, d
     with store.conn.cursor() as cur: cur.execute(ddl.format(name=INDEX_NAME))
     store.conn.commit()
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="collision"):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     with store.conn.cursor() as cur:
         cur.execute("SELECT version FROM schema_version")
         assert cur.fetchone()["version"] == 23
@@ -89,7 +89,7 @@ def test_same_named_nonindex_relation_refuses_atomically(isolated):
         cur.execute("CREATE VIEW " + INDEX_NAME + " AS SELECT 42 AS foreign_value")
     isolated.conn.commit()
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="collision"):
-        pg_migrations.migrate_schema(isolated)
+        pg_migrations.migrate_schema(isolated, target_version=35)
     with isolated.conn.cursor() as cur:
         cur.execute("SELECT version FROM schema_version")
         assert cur.fetchone()["version"] == 23
@@ -104,14 +104,14 @@ def test_index_ddl_failure_rolls_back_index_and_ledger(isolated, monkeypatch):
     original = index.DDL
     monkeypatch.setattr(index, "DDL", original + "; SELECT 1/0")
     with pytest.raises(psycopg.errors.DivisionByZero):
-        pg_migrations.migrate_schema(isolated)
+        pg_migrations.migrate_schema(isolated, target_version=35)
     with isolated.conn.cursor() as cur:
         cur.execute("SELECT version FROM schema_version")
         assert cur.fetchone()["version"] == 23
         assert inspect_catalog(cur) == {"available": False, "complete": True}
     isolated.conn.rollback()
     monkeypatch.setattr(index, "DDL", original)
-    assert pg_migrations.migrate_schema(isolated)["applied_versions"] == [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+    assert pg_migrations.migrate_schema(isolated, target_version=35)["applied_versions"] == [24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
 
 
 @pytest.mark.parametrize("flag", ["indisvalid", "indisready"])
@@ -190,7 +190,7 @@ def test_actual_interrupted_concurrent_index_is_not_admitted(isolated, phase):
             assert inspect_catalog(cur) == {"available": True, "complete": False}
         isolated.conn.rollback()
         with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="collision"):
-            pg_migrations.migrate_schema(isolated)
+            pg_migrations.migrate_schema(isolated, target_version=35)
     finally:
         worker.cancel()
         blocker.rollback()

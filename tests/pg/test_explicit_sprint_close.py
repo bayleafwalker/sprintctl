@@ -173,7 +173,7 @@ def test_two_phase_error_leaves_close_pending_until_tpc_rollback(close_driver, r
 def test_foreign_repository_sprint_is_missing(close_driver, pg_test_scope):
     d = close_driver
     foreign = replace(d.store, repo_id=pg_test_scope("close-foreign"), authority_repo_uuid=str(uuid4()))
-    pg.init_db(foreign)
+    pg.init_db(foreign, target_version=35)
     sprint = pg.create_sprint(foreign, "foreign close", status="active")
     with pytest.raises(ValueError, match=f"Sprint #{sprint} not found"):
         d.close(sprint=sprint)

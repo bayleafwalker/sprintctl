@@ -354,7 +354,7 @@ class TestSchema14Fold:
                 patch.setattr(delegation_schema, "install", lambda cur: None)
                 patch.setattr(work_currentness_schema, "install", lambda cur: None)
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
-                pg_migrations.migrate_schema(store)
+                pg_migrations.migrate_schema(store, target_version=35)
             with conn.cursor() as cur:
                 cur.execute("UPDATE schema_version SET version = 13")
                 cur.execute("SELECT to_regclass('work_decision') AS relation")
@@ -367,8 +367,8 @@ class TestSchema14Fold:
                 patch.setattr(delegation_schema, "install", lambda cur: None)
                 patch.setattr(work_currentness_schema, "install", lambda cur: None)
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
-                migrated = pg_migrations.migrate_schema(store)
-            assert migrated["applied_versions"] == list(range(14, pg_migrations.CURRENT_SCHEMA_VERSION + 1))
+                migrated = pg_migrations.migrate_schema(store, target_version=35)
+            assert migrated["applied_versions"] == list(range(14, 35 + 1))
             with conn.cursor() as cur:
                 assert recipient_binding_schema.inspect_catalog(cur)["complete"]
                 assert recipient_binding_schema.inspect_catalog(cur)["available"]
@@ -411,7 +411,7 @@ class TestSchema14Fold:
             conn.commit()
             with monkeypatch.context() as patch:
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
-                assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+                assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
 
             # A new item in the migrated schema is not legacy.
             with conn.cursor() as cur:
@@ -542,7 +542,7 @@ class TestCopies:
                 cur.execute(f'SET search_path TO "{schema}"')
             source_conn.commit()
             source = pg.PgStore(source_conn, repo_id)
-            pg_migrations.migrate_schema(source)
+            pg_migrations.migrate_schema(source, target_version=35)
             sprint_id, track_id, legacy_open = _legacy_item(source, "active")
             _s, _t, legacy_done = _legacy_item(source, "done")
             pg.set_work_item_status(source, legacy_open, "done", actor="closer")
@@ -655,7 +655,7 @@ class TestRefold:
         repo_id = pg_test_scope("decision-refold")
         store = pg.PgStore(conn, repo_id)
         try:
-            pg_migrations.migrate_schema(store)
+            pg_migrations.migrate_schema(store, target_version=35)
             with conn.cursor() as cur:
                 # What a 0.3.7 pod writes during the rolling window.
                 sprint_ids = _seed_v13_fixture(cur, repo_id, with_items=False)
@@ -664,7 +664,7 @@ class TestRefold:
                 assert _fold_counts(cur, repo_id)[:2] == ([], {})
             conn.rollback()
 
-            result = pg_migrations.migrate_schema(store)
+            result = pg_migrations.migrate_schema(store, target_version=35)
             assert result["applied_versions"] == []
             assert result["capability_receipts_refolded"]["accept_decisions"] >= 2
             with conn.cursor() as cur:

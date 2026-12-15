@@ -1,0 +1,87 @@
+{
+  "schema_version": "verification-result/v1",
+  "context_id": "sprintctl.s4.historical-import-schema36",
+  "contract_ref": {
+    "doc_id": "sprintctl-postgres-schema-compatibility",
+    "revision": "git:6fffc61d4adf85a290a74b79cc653542a7a44356"
+  },
+  "implementation_sha": "18c5b0d4b415757254578178d66afd75de6b5c3c",
+  "depth": 2,
+  "environment": {
+    "backend": "PostgreSQL 16.16 and Sprintctl owner",
+    "isolation": "fresh local Unix-socket-only cluster, explicit disposable administrator, separate synthetic per-test database and roles, empty process environment for PostgreSQL tests",
+    "tool_versions": {"postgresql": "16.16", "python": "3.12.14", "psycopg": "3.3.3", "pytest": "9.0.2"}
+  },
+  "execution": {
+    "histories": 9,
+    "bounds": {"schema36_pg_cases":9,"predecessor_pg_cases":58,"focused_unit_cases":156,"competing_importer_connections":2},
+    "faults_exercised": [
+      "missing role coordinates, active importer LOGIN, unexpected namespace grant, foreign historical object, reserved kind collision and old ledger with populated namespace",
+      "composed owner compatibility refusal inside migration before commit; exact previous approval and new run-trigger drift; raw column grant",
+      "wrong independent target scope, future ordinal, conflicting material digest and source identity",
+      "committed response discarded then retry, concurrent duplicate exact ordinal, cross-manifest duplicate content before/after first commit",
+      "manifest expiry and immutable administrative closure",
+      "runtime direct material read/write, reserved kind/ref, import run append, chain update/delete, run update and cascade delete; ordinary Work reprovision grants",
+      "actual bound-effect causal proposal with historical source tail, raw historical Decision and report-only index gap"
+    ]
+  },
+  "claims": [
+    {
+      "property": "canonical latest migration requires preprovisioned isolated role and namespace, qualifies exact full composed guard catalog before ledger commit and refuses downgrade or partial history",
+      "result": "example-tested",
+      "evidence": [
+        "tests/test_historical_import_pg.py:test_canonical_preconditions_rollback_and_exact_catalog",
+        "tests/test_historical_import_pg.py:test_full_composed_compatibility_failure_rolls_back_ddl_and_ledger",
+        "actual historical catalog fingerprint d9cd70203d402194ca9cdcbdfd678093915483d329e69d9c4ac2d9e94d11eeb8"
+      ]
+    },
+    {
+      "property": "exact approved ordinal persistence preserves original material bytes and owner chain entry digest; runtime and importer cannot read or mutate private tables and ordinary runtime cannot manufacture or change historical chain/import-run authority",
+      "result": "example-tested",
+      "evidence": ["tests/test_historical_import_pg.py:test_manifest_owned_transaction_chain_replay_and_runtime_denials"]
+    },
+    {
+      "property": "same manifest ordinal/content exact retry after committed response discard and competing independent importer connections replays one immutable receipt, while another manifest cannot duplicate the exact committed material",
+      "result": "concurrency-tested",
+      "evidence": [
+        "tests/test_historical_import_pg.py:test_concurrent_exact_ordinal_replay",
+        "tests/test_historical_import_pg.py:test_exact_material_cannot_mint_a_second_chain_item_across_manifests",
+        "tests/test_historical_import_pg.py:test_manifest_owned_transaction_chain_replay_and_runtime_denials"
+      ]
+    },
+    {
+      "property": "distinct reviewed source locations preserve independent binding; conflicting source identity/content refuses attempted ordinal without partial material/chain receipt, and expired or closed manifests cannot create new rows",
+      "result": "example-tested",
+      "evidence": ["tests/test_historical_import_pg.py:test_duplicate_source_copy_and_conflict_atomicity", "tests/test_historical_import_pg.py:test_close_and_expiry_with_exact_replay"]
+    },
+    {
+      "property": "historical Decision and index-only gap remain exact non-authority source material and actual bound-effect admission refuses historical evidence",
+      "result": "example-tested",
+      "evidence": ["tests/test_historical_import_pg.py:test_raw_historical_decision_and_report_only_gap_preserve_no_authored_authority", "tests/test_historical_import_pg.py:test_historical_chain_not_a_bound_effect_prerequisite"]
+    },
+    {
+      "property": "existing explicitly staged schema35 ordinary owner regressions and focused source/CLI/schema compatibility tests pass",
+      "result": "example-tested",
+      "evidence": [
+        "58 actual PostgreSQL tests: test_schema.py, test_evidence_entry.py, test_bound_proposal_owner.py, test_work_currentness_migration.py; rerun log SHA-256 026dbf93c1cf87234c7fd64ba3107b4d2698af63a9fb31ca9593c98d71eb14de",
+        "156 focused unit tests: test_remote_schema_cli.py, test_pg_bootstrap.py, test_release_integrity.py, test_run_resolution_contract.py, test_historical_source.py, test_index_source_material.py"
+      ]
+    }
+  ],
+  "counterexamples": [
+    {
+      "summary": "Adding the dedicated import-run immutability trigger initially collided with the prior exact approval fingerprint, and the preexisting post-commit-only compatibility probe reported incompatible after ledger commit in the disposable test. Repair accounts only for the exact new guard in schema36 historical fingerprint and independently preserves all old approval triggers; full composed compatibility now verifies before commit, and real failure injection demonstrates DDL and ledger rollback.",
+      "trace_ref": "tests/test_historical_import_pg.py:test_full_composed_compatibility_failure_rolls_back_ddl_and_ledger"
+    },
+    {
+      "summary": "The initial broader non-PG run had a default CLI mock invocation regression when a new target-version=None keyword was forwarded. Fixed by preserving the default positional owner call, and both default and explicit target CLI tests pass.",
+      "trace_ref": "tests/test_remote_schema_cli.py:test_remote_schema_migrate_command_returns_bounded_result"
+    }
+  ],
+  "notes": [
+    "Final actual schema36 suite: 9 passed using scripts/s4-disposable-pg.sh on PG16.16. Predecessor rerun cleanup report SHA-256 1d2de03a1626fc674b810ed848db8947f2cffca3f13bce8a44af080e2dcdfbec.",
+    "Initial broad non-PG unit run on the first candidate: 3426 passed, 74 failed, 8 skipped, 2035 deselected; one own remote-schema CLI regression subsequently fixed. Representative remaining failures reproduced on preceding PR241 source (markerless served CLI, installed package metadata mismatch, sandbox uv cache, reservation scope and kernel SIGSTOP probe). Full broader suite was not rerun to green; do not infer full qualification.",
+    "Committed-reply loss is simulated by discarding an actual committed DB function response and opening an independent retry connection; not a network failure or storage power-loss proof.",
+    "Role provisioning, Cloud/Appservice restore/reprovision qualification and released service composition/schema coordinate remain separate owner gates. No actual source records, production role/DB access, import activation, deployment, cutover or soak."
+  ]
+}

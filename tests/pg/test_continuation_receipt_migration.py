@@ -20,7 +20,7 @@ def isolated():
         cur.execute(f'SET search_path TO "{name}"')
     conn.commit()
     store = pg.PgStore(conn, 'itest-receipt-migration')
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     try:
         yield store
     finally:
@@ -55,8 +55,8 @@ def test_upgrade_preserves_request_and_is_repeatable(isolated):
     store.conn.commit()
     reconstruct29(store)
     assert pg_migrations.compatibility_handshake(store)['reason'] == 'schema-too-old'
-    assert pg_migrations.migrate_schema(store)['applied_versions'] == [30,31,32,33,34,35]
-    assert pg_migrations.migrate_schema(store)['applied_versions'] == []
+    assert pg_migrations.migrate_schema(store, target_version=35)['applied_versions'] == [30,31,32,33,34,35]
+    assert pg_migrations.migrate_schema(store, target_version=35)['applied_versions'] == []
     with store.conn.cursor() as cur:
         after = storage.get(cur, store, 'workspace-a', identity)
         assert schema.inspect_catalog(cur)['available'] is True
@@ -72,7 +72,7 @@ def test_preexisting_collision_refuses_repeatedly_without_repair(isolated):
     isolated.conn.commit()
     for _ in range(2):
         with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
-            pg_migrations.migrate_schema(isolated)
+            pg_migrations.migrate_schema(isolated, target_version=35)
         with isolated.conn.cursor() as cur:
             cur.execute('SELECT version FROM schema_version'); assert cur.fetchone()['version'] == 29
             cur.execute('SELECT foreign_value FROM operator_continuation_receipt'); assert cur.fetchone()['foreign_value'] == 42
@@ -87,7 +87,7 @@ def test_failed_migration_rolls_back_schema_and_version(isolated, monkeypatch):
         raise RuntimeError('injected failure after receipt DDL')
     monkeypatch.setattr(schema, 'install', fail_after_ddl)
     with pytest.raises(RuntimeError, match='injected failure'):
-        pg_migrations.migrate_schema(isolated)
+        pg_migrations.migrate_schema(isolated, target_version=35)
     with isolated.conn.cursor() as cur:
         cur.execute('SELECT version FROM schema_version'); assert cur.fetchone()['version'] == 29
         cur.execute("SELECT to_regclass('operator_continuation_receipt') AS name"); assert cur.fetchone()['name'] is None

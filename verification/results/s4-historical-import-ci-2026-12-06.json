@@ -1,0 +1,86 @@
+{
+  "schema_version": "verification-result/v1",
+  "context_id": "sprintctl.s4.historical-import-schema36",
+  "contract_ref": {
+    "doc_id": "sprintctl-postgres-schema-compatibility",
+    "revision": "git:6fffc61d4adf85a290a74b79cc653542a7a44356"
+  },
+  "implementation_sha": "1154ff73deea4e93a18d7782ef4df98f26f9bc1b",
+  "depth": 2,
+  "environment": {
+    "backend": "exact installed owner package; PostgreSQL 16.16; published gateway verifier 0.1.104",
+    "isolation": "separate frozen uv environments for each CI matrix/job, empty environment and isolated HOME/cache, local disposable PostgreSQL role/database guards, synthetic kernel and gateway probes",
+    "tool_versions": {"python_matrix":"3.11.16, 3.12.14","pytest":"9.0.2","psycopg":"3.3.3","postgresql":"16.16"}
+  },
+  "execution": {
+    "histories": 9,
+    "bounds": {
+      "python311_passed":3381,
+      "python311_conditional_skipped":2134,
+      "python312_passed":3498,
+      "python312_conditional_skipped":2035,
+      "existing_perf_deselected_each":14,
+      "ordinary_postgres_passed":2002,
+      "ordinary_postgres_gateway_deselected":13,
+      "ordinary_postgres_skipped":0,
+      "ordinary_postgres_cleanup_fixtures":103,
+      "signed_gateway_passed":43,
+      "recipient_delivery_postgres_passed":13,
+      "gateway_cleanup_fixtures":2,
+      "schema36_isolated_passed":9,
+      "schema36_skipped":0,
+      "kctl_contract_passed":91,
+      "ci_static_passed":27
+    },
+    "faults_exercised": [
+      "previously observed markerless served CLI, owner package metadata, uv cache and kernel tracing conditions rerun with clean owner environment",
+      "complete predecessor PostgreSQL and signed gateway existing test gates",
+      "full isolated historical import owner role, manifest, chain, expiry, duplicate and rollback test file",
+      "static release dependency regression tests require both gateway and historical owner CI gates"
+    ]
+  },
+  "claims": [
+    {
+      "property": "both exact existing CI unit matrices pass without weakening their marker or conditional-test selection",
+      "result": "example-tested",
+      "evidence": [
+        "Python3.11.16: 3381 passed, 2134 conditional skipped, 14 perf deselected, exit0; log SHA-256 f332f2e366070892de6ea4d834ce996091772cbea18638b3d1b6533f351f2e60",
+        "Python3.12.14: 3498 passed, 2035 conditional skipped, 14 perf deselected, exit0; log SHA-256 09c81676ac36df12efd23453176f9f27c965ddabe4d1068458a1cac9deb7dfcb",
+        "separate exact Kctl producer contract selection: 91 passed; log SHA d44997e65aeae4f63fdf1872528d22baa78abd48fe5162bc5405c2e11df3493e"
+      ]
+    },
+    {
+      "property": "entire existing ordinary PostgreSQL CI owner test selection passes with zero skipped cases and shared fixture cleanup checker confirms zero residual rows",
+      "result": "example-tested",
+      "evidence": [
+        "2002 passed, 13 expected gateway deselected; log SHA-256 e0e48897515a69bffe58b7502120e16134556a61f3f75a6d8b7b3f90c23588fd",
+        "103 fixture cleanup(s) across 5 fixture kinds, zero remaining; cleanup SHA-256 c95acd52ee3867bf30894af84aba4e9d170ba624fbd2c48cd68e95504d22f54a"
+      ]
+    },
+    {
+      "property": "exact existing reusable gateway release gate passes with the pinned published verifier and no skipped or deselected gateway cases",
+      "result": "example-tested",
+      "evidence": [
+        "43 signed tests; log SHA-256 e9cd7e623d470bce65c18711ba210891cd4953ad369edc2b4cc96f10899bf167",
+        "13 expected recipient-delivery PostgreSQL tests; log SHA-256 8fe2e90b0d54db6ce7389b151c349baf86757336bb5e1f8856c9da89e21df2c5",
+        "2 cleanup fixture scopes zero remaining, SHA-256 f3c6eca86ce7801f348c6dd116aa2a94240947012a1359ce457508c7b7eec12f"
+      ]
+    },
+    {
+      "property": "schema36 dedicated historical owner gate is an additional required reusable workflow in CI and release without weakening existing gates; complete isolated harness requires PostgreSQL16 and zero skips/deselections",
+      "result": "example-tested",
+      "evidence": [
+        "27 static workflow/harness/release tests passed; one existing built-wheel-conditional skip; log SHA-256 e198ad6afeaaa22b9677a2d3687fa9664ce02d80eac7e14c3fb1b8f1c5cdf48b",
+        "9 actual schema36 PostgreSQL tests passed, zero skips/deselections; log SHA-256 01c4ca8f0807fcc7351a02c6b9d38e5ba6b954c04ea2e4b7953611864812a6d1",
+        "an isolated unpublished candidate wheel passed existing local release contract and includes all four historical modules, wheel SHA-256 39aa96f0becb864292fe132f9a4a22ec88a40481fbc717d2bf9e0dd8fb00a3d9"
+      ]
+    }
+  ],
+  "counterexamples": [],
+  "notes": [
+    "The complete CI-equivalent unit, ordinary PG and gateway runs used exact product source 08fb0b8c10133f901ee7b620f9f4b572418b363a (implementation18c5b0d plus prior verification result). Frozen uv.lock SHA-256 07f283b29bdd630dac2d1274145000e49c1a4a8a4cb903d1d2348da59a302794. The subsequent 1154ff7 commit changes only CI/release workflow, harness, static contract tests and docs; the new static/historical gate was separately rerun on that source. No product code changed after the complete runs.",
+    "The earlier broad non-PG observation is preserved in s4-historical-import-schema36-2026-12-06.json. Its one own CLI regression was already repaired. With clean owner metadata/home/backend and permitted synthetic kernel probes, the representative 29 failures all pass and both complete unit matrices exit0. No existing tests were excluded other than the existing CI marker/conditional policies.",
+    "Unit skips include the deliberately separate PostgreSQL/gateway/schema36 integration cases and existing optional interpreter/platform/artifact conditions, not failures. Dedicated ordinary PG, gateway and historical owner gates each passed with zero skips.",
+    "These are actual local CI-equivalent runs, not a remote Actions result. Candidate wheel is a local packaging witness, not a published release or pin. Separate Cloud/Appservice provisioning, restore, actual real manifest rehearsal, activation and released composition/coordinate remain required."
+  ]
+}

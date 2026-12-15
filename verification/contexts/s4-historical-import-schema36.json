@@ -1,0 +1,60 @@
+{
+  "schema_version": "test-context/v1",
+  "id": "sprintctl.s4.historical-import-schema36",
+  "owner_repo": "sprintctl",
+  "subject": "canonical isolated historical import, manifest-bound role and ordinary chain protection",
+  "contract_ref": {
+    "doc_id": "sprintctl-postgres-schema-compatibility",
+    "revision": "git:6fffc61d4adf85a290a74b79cc653542a7a44356"
+  },
+  "source_of_truth": "reviewed manifest bytes and owner-approved exact ordinal bindings; existing Work chain and immutable historical material/receipt",
+  "depth": 2,
+  "backends": ["postgresql16", "work-owner"],
+  "actors": ["migration owner", "ordinary Work runtime", "dedicated importer", "competing importer connection"],
+  "initial_state": ["new Unix-socket-only disposable pg cluster; separate role attributes; work migration namespace and empty work_evidence namespace; synthetic owner run and material"],
+  "operations": [
+    {"name":"migrate_schema","actors":["migration owner"]},
+    {"name":"approve_historical_manifest","actors":["migration owner"]},
+    {"name":"import_historical_material","actors":["dedicated importer","competing importer connection"]},
+    {"name":"historical_import_receipt","actors":["dedicated importer","competing importer connection"]},
+    {"name":"close_historical_manifest","actors":["migration owner"]},
+    {"name":"append_evidence","actors":["ordinary Work runtime"]}
+  ],
+  "consistency": {"target":"application-invariant","object":"manifest-ordinal/source identity/material and same existing Work chain receipt"},
+  "assumptions": {"isolation":"separate synthetic databases and actual SQL roles; manifest row lock and existing Work chain advisory lock in one owner transaction","clock":"server UTC; controlled bounded expiry fixture","fairness":"none"},
+  "bounds": {"competing_import_connections":2,"source_material_max_mib":20,"manifest_max_mib":32,"manifest_max_entries":100000},
+  "invariants": [
+    "schema36 migration refuses invalid provision and rolls back DDL/ledger if full compatibility fails",
+    "one exact immutable receipt for a manifest ordinal; exact retry returns same receipt without new chain item",
+    "source conflict refuses entire attempted ordinal and cannot skip it",
+    "historical typed values and authored bytes stay exact, distinct digest/authority domains; index-only gap remains non-authored",
+    "ordinary runtime cannot read or mutate raw historical material, insert forged historical evidence, append to import run, modify/delete historical chain or import run",
+    "historical source never supplies execution or terminal authority; ordinary Work run append remains functional"
+  ],
+  "faults": [
+    "missing role, active LOGIN, unexpected grant, reserved kind collision, foreign namespace object",
+    "full composed compatibility refusal after DDL before ledger commit",
+    "catalog/column ACL and old/new trigger drift",
+    "wrong scope, ordinal, digest and duplicate/conflicting source identity",
+    "committed caller reply discarded, concurrent same-ordinal attempts, closure/expiry",
+    "direct runtime SQL read/update/delete/cascade/forged kind and ordinary append to historical run",
+    "ordinary Work reprovision all-table grants and actual bound effect admission with historical tail"
+  ],
+  "oracles": [
+    "actual schema ledger and owner structural fingerprint before/after isolated migration",
+    "exact stored bytes and original domain digest comparison",
+    "existing Work chain entry digest and receipt equality; independent counts and immutability",
+    "actual PostgreSQL privilege and trigger refusal SQLSTATEs",
+    "actual bound effect proposal owner refusal with no effect intent"
+  ],
+  "implementation_anchors": [
+    "sprintctl/historical_import_schema.py:install",
+    "sprintctl/historical_import_schema.py:inspect_catalog",
+    "sprintctl/historical_import.py:prepare_manifest",
+    "sprintctl/pg_migrations.py:migrate_schema",
+    "sprintctl/pg.py:effect_causal_admission_in_transaction",
+    "tests/test_historical_import_pg.py:test_manifest_owned_transaction_chain_replay_and_runtime_denials",
+    "tests/test_historical_import_pg.py:test_concurrent_exact_ordinal_replay"
+  ],
+  "expansions":["stateful-test","concurrent-history","fault-scenario"]
+}

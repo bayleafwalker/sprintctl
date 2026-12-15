@@ -23,7 +23,7 @@ def isolated():
     conn.commit()
     def connect(): return psycopg.connect(_PG_URL,row_factory=dict_row,options=f'-c search_path={name}')
     store=pg.PgStore(conn,'itest-currentness-migration',connection_factory=connect)
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     try: yield store
     finally:
         conn.rollback()
@@ -61,9 +61,9 @@ def test_upgrade_preserves_existing_delegation_and_enables_only_new_read(isolate
             'ttl_seconds':300,'idempotency_key':uuid.uuid4().hex},A)
     assert unavailable.value.code=='owner-capability-unavailable'
     assert raw_delegate(store,minted['delegation_id'])==before
-    result=pg_migrations.migrate_schema(store)
+    result=pg_migrations.migrate_schema(store, target_version=35)
     assert result['applied_versions']==[31,32,33,34,35] and result['to_version']==35
-    assert pg_migrations.migrate_schema(store)['applied_versions']==[]
+    assert pg_migrations.migrate_schema(store, target_version=35)['applied_versions']==[]
     assert raw_delegate(store,minted['delegation_id'])==before
     assert delegation_pg.resolve_token(store,minted['token']).delegation.operations==('work.run.resolve-v1',)
     with pytest.raises(ApplicationRejection) as denied: invoke(store,body,old)
@@ -81,7 +81,7 @@ def test_failure_after_constraint_ddl_rolls_back_ledger_and_exact_old_policy(iso
         original(cur)
         raise RuntimeError('injected failure after exact CHECK change')
     monkeypatch.setattr(work_currentness_schema,'install',fail)
-    with pytest.raises(RuntimeError,match='injected failure'): pg_migrations.migrate_schema(isolated)
+    with pytest.raises(RuntimeError,match='injected failure'): pg_migrations.migrate_schema(isolated, target_version=35)
     with isolated.conn.cursor() as cur:
         cur.execute('SELECT version FROM schema_version');assert cur.fetchone()['version']==30
         assert delegation_schema.inspect_catalog(cur)['available'] is True
@@ -95,7 +95,7 @@ def test_foreign_delegation_constraint_refuses_without_repair_or_stamp(isolated)
         cur.execute("ALTER TABLE work_run_delegation ADD CONSTRAINT work_run_delegation_operations_check CHECK(jsonb_typeof(operations)='array')")
     isolated.conn.commit()
     for _ in range(2):
-        with pytest.raises(pg_migrations.RemoteSchemaMigrationError): pg_migrations.migrate_schema(isolated)
+        with pytest.raises(pg_migrations.RemoteSchemaMigrationError): pg_migrations.migrate_schema(isolated, target_version=35)
         with isolated.conn.cursor() as cur:
             cur.execute('SELECT version FROM schema_version');assert cur.fetchone()['version']==30
             cur.execute("SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='work_run_delegation'::regclass AND conname='work_run_delegation_operations_check'")

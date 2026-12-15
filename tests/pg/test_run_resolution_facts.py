@@ -534,7 +534,7 @@ def isolated():
         cur.execute(f'SET search_path TO "{schema}"')
     conn.commit()
     store = pg.PgStore(conn, "itest-schema26")
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     try:
         yield store
     finally:
@@ -576,11 +576,11 @@ def test_upgrade_25_to_29_is_explicit_idempotent_and_the_runtime_never_migrates(
     with pytest.raises(pg_migrations.RemoteSchemaCompatibilityError, match="actual=25"):
         pg_migrations.startup_schema_handshake(store, {})
     assert _version(store) == 25 and _approval_catalog(store)["table_count"] == 0
-    result = pg_migrations.migrate_schema(store)
+    result = pg_migrations.migrate_schema(store, target_version=35)
     assert result["applied_versions"] == [26, 27, 28, 29, 30, 31, 32, 33, 34, 35] and result["to_version"] == 35
     assert result["compatibility"]["compatible"] is True
     assert _approval_catalog(store)["available"] is True
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+    assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
     assert pg_migrations.startup_schema_handshake(store, {})["remote_schema"]["actual"] == 35
 
 
@@ -592,7 +592,7 @@ def test_a_pre_existing_lookalike_is_refused_without_advancing(isolated):
     store.conn.commit()
     assert pg_migrations.compatibility_handshake(store)["reason"] == "schema-too-old"
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="schema26 refuses"):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     assert _version(store) == 25
     assert _approval_catalog(store)["complete"] is False
 
@@ -614,7 +614,7 @@ def test_an_injected_ddl_failure_rolls_back_storage_and_version(isolated, monkey
     original = approval_schema.DDL
     monkeypatch.setattr(approval_schema, "DDL", original + "; SELECT 1/0")
     with pytest.raises(psycopg.errors.DivisionByZero):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     assert _version(store) == 25
     assert _approval_catalog(store) | {"catalog_fingerprint": None} == {
         "table_count": 0, "catalog_fingerprint": None,
@@ -622,4 +622,4 @@ def test_an_injected_ddl_failure_rolls_back_storage_and_version(isolated, monkey
         "available": False, "complete": True,
     }
     monkeypatch.setattr(approval_schema, "DDL", original)
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == [26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+    assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == [26, 27, 28, 29, 30, 31, 32, 33, 34, 35]

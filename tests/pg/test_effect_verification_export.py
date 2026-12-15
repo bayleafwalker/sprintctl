@@ -233,5 +233,5 @@ def test_v3_refuses_unsupported_schema_even_when_exact_index_is_present(store, v
         refused(lambda: export(store, intent), "proposal-verification-index-unavailable")
     finally:
         with store.conn.cursor() as cur:
-            cur.execute("UPDATE schema_version SET version=%s", (pg_migrations.CURRENT_SCHEMA_VERSION,))
+            cur.execute("UPDATE schema_version SET version=%s", (35,))
         store.conn.commit()

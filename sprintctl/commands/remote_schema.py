@@ -67,13 +67,15 @@ def remote_schema_check_cmd(pg_url: str | None, as_json: bool) -> None:
 @remote_schema.command("migrate")
 @click.option("--url", "pg_url", default=None, help="Migration-role Postgres URL (default: $SPRINTCTL_URL)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the migration result as JSON")
-def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool) -> None:
+@click.option("--target-version", type=click.Choice(["35", "36"]), default=None, help="Explicit compatible target; default latest 36")
+def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool, target_version: str | None) -> None:
     """Apply serialized idempotent migrations with a migration-role credential."""
     from .. import pg_migrations as _pg_migrations
 
     store = _remote_schema_store(pg_url)
     try:
-        result = _pg_migrations.migrate_schema(store)
+        result = (_pg_migrations.migrate_schema(store) if target_version is None
+                  else _pg_migrations.migrate_schema(store, target_version=int(target_version)))
     finally:
         store.conn.close()
     if as_json:

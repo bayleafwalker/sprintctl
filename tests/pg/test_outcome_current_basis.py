@@ -26,7 +26,7 @@ def store(pg_test_scope):
     conn = connect()
     owner = pg.PgStore(conn=conn, repo_id=pg_test_scope('outcome-basis'),
                        authority_repo_uuid=str(uuid.uuid4()), connection_factory=connect)
-    pg.init_db(owner)
+    pg.init_db(owner, target_version=35)
     try:
         yield owner
     finally:

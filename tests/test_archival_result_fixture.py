@@ -436,7 +436,7 @@ def test_actual_native_source_archive_target_and_refusals(monkeypatch):
                 f"dbname={name} user=demo_migration host={root / 'socket'}"
             )
             target.repo_id = REPO
-            pg.init_db(target)
+            pg.init_db(target, target_version=35)
             args = {
                 "workspace_id": "demo",
                 "item_id": item,
@@ -963,7 +963,7 @@ def test_browser_review_receipt_survives_archival_restore():
             target = pg.get_connection(f"dbname={name} user=demo_migration host={socket}")
             target.repo_id = REPO
             try:
-                pg.init_db(target)
+                pg.init_db(target, target_version=35)
                 args = {"workspace_id": "demo", "item_id": item}
                 tampered = copy.deepcopy(bundle)
                 event = next(

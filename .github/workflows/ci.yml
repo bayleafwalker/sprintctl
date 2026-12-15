@@ -142,6 +142,12 @@ jobs:
           path: pg-cleanup-report.json
           if-no-files-found: error
 
+  historical-import-integration:
+    name: Historical Import Integration
+    uses: ./.github/workflows/historical-import-integration.yml
+    permissions:
+      contents: read
+
   gateway-admission:
     name: Gateway Admission
     uses: ./.github/workflows/gateway-admission.yml

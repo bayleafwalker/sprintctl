@@ -109,7 +109,7 @@ def case(pg_test_scope):
         cur.execute(f'SET search_path TO "{name}"')
     conn.commit()
     store = pg.PgStore(conn, pg_test_scope("recipient-binding"))
-    pg.init_db(store)
+    pg.init_db(store, target_version=35)
     sprint = pg.create_sprint(store, 'test', status='active')
     track = pg.get_or_create_track(store, sprint, 'test')
     item = pg.create_work_item(store, sprint, track, 'test')
@@ -1273,14 +1273,14 @@ def test_migration_fingerprint_and_rollback(case, monkeypatch):
         raise RuntimeError('failure after DDL')
     monkeypatch.setattr(schema, 'install', fail)
     with pytest.raises(RuntimeError):
-        pg_migrations.migrate_schema(store)
+        pg_migrations.migrate_schema(store, target_version=35)
     with store.conn.cursor() as cur:
         cur.execute("SELECT version, to_regclass('operator_request_recipient_binding') AS relation FROM schema_version")
         assert cur.fetchone() == {'version': 31, 'relation': None}
     store.conn.rollback()
     monkeypatch.setattr(schema, 'install', original)
-    assert pg_migrations.migrate_schema(store)['applied_versions'] == [32, 33, 34, 35]
-    assert pg_migrations.migrate_schema(store)['applied_versions'] == []
+    assert pg_migrations.migrate_schema(store, target_version=35)['applied_versions'] == [32, 33, 34, 35]
+    assert pg_migrations.migrate_schema(store, target_version=35)['applied_versions'] == []
     with store.conn.transaction(), store.conn.cursor() as cur:
         cur.execute('ALTER TABLE operator_request_recipient_binding ADD COLUMN drift integer')
         assert not schema.inspect_catalog(cur)['complete']
@@ -1512,7 +1512,7 @@ def test_collision_preserves_foreign_relation(case):
         cur.execute('UPDATE schema_version SET version=31')
     for _ in range(2):
         with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
-            pg_migrations.migrate_schema(store)
+            pg_migrations.migrate_schema(store, target_version=35)
         with store.conn.cursor() as cur:
             cur.execute('SELECT foreign_value FROM operator_request_recipient_binding')
             assert cur.fetchone()['foreign_value'] == 42

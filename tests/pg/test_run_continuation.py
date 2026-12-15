@@ -522,9 +522,9 @@ class TestSchema20Migration:
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
-            applied = pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20"))
+            applied = pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20"), target_version=35)
             assert 20 in applied["applied_versions"]
-            assert applied["to_version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+            assert applied["to_version"] == 35
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
                 assert pg._foreign_relations(
@@ -564,7 +564,7 @@ class TestSchema20Migration:
                 cur.execute(f'SET search_path TO "{schema}"')
             conn.commit()
             with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="run_predecessor"):
-                pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20-foreign"))
+                pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20-foreign"), target_version=35)
             conn.rollback()
         finally:
             conn.close()
@@ -586,7 +586,7 @@ class TestSchema20Migration:
                 cur.execute(pg.PG_DDL)
                 cur.execute("UPDATE schema_version SET version = 2")
             conn.commit()
-            pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20-cascade"))
+            pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20-cascade"), target_version=35)
             with conn.cursor() as cur:
                 cur.execute(f'SET search_path TO "{schema}"')
                 cur.execute("DROP TABLE run_predecessor")
@@ -610,7 +610,7 @@ class TestSchema20Migration:
                 cur.execute("UPDATE schema_version SET version = 19")
             conn.commit()
             with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="run_predecessor"):
-                pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20-cascade"))
+                pg_migrations.migrate_schema(pg.PgStore(conn, "migration-20-cascade"), target_version=35)
             conn.rollback()
         finally:
             conn.close()

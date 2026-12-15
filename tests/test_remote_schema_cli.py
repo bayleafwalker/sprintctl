@@ -125,3 +125,21 @@ def test_remote_schema_connection_error_redacts_credentials(
     assert result.exit_code != 0
     assert "do-not-print" not in result.output
     assert "<redacted SPRINTCTL_URL>" in result.output
+
+
+def test_remote_schema_migrate_explicit_predecessor_target(tmp_path, monkeypatch, runner):
+    _remote_repo(tmp_path, monkeypatch)
+    conn = _Connection()
+    store = pg.PgStore(conn=conn, repo_id=tmp_path.name)
+    monkeypatch.setattr(pg, "get_connection", lambda _url: store)
+    targets = []
+
+    def migrate(_store, *, target_version):
+        targets.append(target_version)
+        return {"from_version": 35, "to_version": 35, "applied_versions": [], "compatibility": {"compatible": True}}
+
+    monkeypatch.setattr(pg_migrations, "migrate_schema", migrate)
+    result = runner.invoke(cli, ["remote-schema", "migrate", "--target-version", "35", "--json"])
+    assert result.exit_code == 0, result.output
+    assert targets == [35] and json.loads(result.output)["to_version"] == 35
+    assert conn.closed is True

@@ -153,7 +153,7 @@ class TestSchema16Migration:
                 patch.setattr(delegation_schema, "install", lambda cur: None)
                 patch.setattr(work_currentness_schema, "install", lambda cur: None)
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
-                pg_migrations.migrate_schema(store)
+                pg_migrations.migrate_schema(store, target_version=35)
             with conn.cursor() as cur:
                 cur.execute("UPDATE schema_version SET version = 15")
             conn.commit()
@@ -162,13 +162,13 @@ class TestSchema16Migration:
                 _remark_sql(store, item_id)
             conn.rollback()
 
-            migrated = pg_migrations.migrate_schema(store)
-            assert migrated["applied_versions"] == list(range(16, pg_migrations.CURRENT_SCHEMA_VERSION + 1))
-            assert migrated["to_version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+            migrated = pg_migrations.migrate_schema(store, target_version=35)
+            assert migrated["applied_versions"] == list(range(16, 35 + 1))
+            assert migrated["to_version"] == 35
             with conn.cursor() as cur:
                 assert recipient_binding_schema.inspect_catalog(cur)["complete"]
                 assert recipient_binding_schema.inspect_catalog(cur)["available"]
-            assert pg_migrations.migrate_schema(store)["applied_versions"] == []
+            assert pg_migrations.migrate_schema(store, target_version=35)["applied_versions"] == []
             decision_id = _remark_sql(store, item_id)
             assert pg.get_work_item(store, item_id)["terminal_decision_id"] == decision_id
         finally:
@@ -320,7 +320,7 @@ def test_list_unbound_is_scoped_to_the_repository(store, pg_test_scope):
     _legacy_item(store, "done")
     other = _import_store(pg_test_scope, "unbound-scope")
     try:
-        pg.init_db(other)
+        pg.init_db(other, target_version=35)
         result = pg.list_unbound(other)
         assert all(section["count"] == 0 for section in result["categories"].values())
         assert result["resolutions"]["done"] == 0

@@ -42,7 +42,7 @@ def _migrations_from(first: int) -> list[int]:
     literal here goes unnoticed until a rehearsal runs.
     """
 
-    return list(range(first, pg_migrations.CURRENT_SCHEMA_VERSION + 1))
+    return list(range(first, 35 + 1))
 
 pytestmark = PG_MARKS
 
@@ -327,8 +327,8 @@ class TestRemoteSafety:
 
 class TestInitDb:
     def test_idempotent(self, store):
-        pg.init_db(store)
-        pg.init_db(store)
+        pg.init_db(store, target_version=35)
+        pg.init_db(store, target_version=35)
         sprint_id = pg.create_sprint(store, f"Init-{_uid()}", "G", status="active")
         assert pg.get_sprint(store, sprint_id) is not None
 
@@ -354,7 +354,7 @@ class TestInitDb:
         def migrate(conn, repo_id):
             try:
                 barrier.wait(timeout=15)
-                results.append(pg.migrate_schema(pg.PgStore(conn=conn, repo_id=repo_id)))
+                results.append(pg.migrate_schema(pg.PgStore(conn=conn, repo_id=repo_id), target_version=35))
             except BaseException as exc:  # Preserve a worker failure for assertion.
                 errors.append(exc)
             finally:
@@ -379,7 +379,7 @@ class TestInitDb:
             ]
             with store.conn.cursor() as cur:
                 cur.execute(f'SELECT version FROM "{schema}".schema_version')
-                assert cur.fetchone()["version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+                assert cur.fetchone()["version"] == 35
             store.conn.rollback()
         finally:
             with store.conn.cursor() as cur:
@@ -427,7 +427,7 @@ class TestInitDb:
             conn = connections[1]
             retry_invoked.set()
             try:
-                results.append(pg.migrate_schema(pg.PgStore(conn, "migration-retry")))
+                results.append(pg.migrate_schema(pg.PgStore(conn, "migration-retry"), target_version=35))
             finally:
                 conn.close()
 
@@ -448,7 +448,7 @@ class TestInitDb:
             assert [result["applied_versions"] for result in results] == [_migrations_from(3)]
             with store.conn.cursor() as cur:
                 cur.execute(f'SELECT version FROM "{schema}".schema_version')
-                assert cur.fetchone()["version"] == pg_migrations.CURRENT_SCHEMA_VERSION
+                assert cur.fetchone()["version"] == 35
             store.conn.rollback()
         finally:
             for conn in connections:
@@ -625,7 +625,7 @@ class TestInitDb:
                 repo_id=pg_test_scope("phase26-upgrade"),
                 authority_repo_uuid=str(uuid.uuid4()),
             )
-            pg.init_db(upgraded)
+            pg.init_db(upgraded, target_version=35)
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT conname FROM pg_constraint "
@@ -852,7 +852,7 @@ class TestInitDb:
                 )
             conn.commit()
 
-            migrated = pg.migrate_schema(pg.PgStore(conn, repo_a))
+            migrated = pg.migrate_schema(pg.PgStore(conn, repo_a), target_version=35)
 
             assert migrated["applied_versions"] == applied_versions
             with conn.cursor() as cur:
