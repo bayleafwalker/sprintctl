@@ -3318,7 +3318,7 @@ WORK_OPERATION_CONTRACTS += _agent_inbox_operation_contracts()
 # --------------------------------------------------------------------------
 def _operator_request_operation_contracts() -> tuple[WorkOperationContract, ...]:
     request_id = {"type": "string", "pattern": r"^req_[0-9A-HJKMNP-TV-Z]{26}$"}
-    idem_key = {"type": "string", "pattern": r"^[A-Za-z0-9._:-]{8,128}$"}
+    idem_key = {"type": "string", "pattern": r"^[A-Za-z0-9._:-]{8,128}(?![\s\S])"}
     revision = {"type": "integer", "minimum": 1, "maximum": 2147483647}
     receipt_request_id = {**request_id, "minLength": 30, "maxLength": 30}
     receipt_work_revision = {"type": "string", "minLength": 1, "maxLength": 512,
