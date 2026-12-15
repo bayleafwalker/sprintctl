@@ -70,14 +70,14 @@ class TestReleaseIntegrity:
         A schema29 owner reaches31 through the existing30 receipt migration,
         then the31 currentness constraint migration. Current source adds
         schema32 recipient consent, schema33 delivery storage, and schema34
-        adjunct v2 capability revisions. Version 0.31.3 preserves the schema35
-        owner and 32-through-35 runtime compatibility contract. The next source
-        schema36 adds the isolated historical-import owner store."""
+        adjunct v2 capability revisions. Published 0.31.4 preserves schema35
+        and the 32-through-35 runtime compatibility contract. This source
+        candidate adds the isolated schema36 historical-import owner store."""
         from sprintctl import pg_migrations
 
         with (ROOT / "pyproject.toml").open("rb") as fh:
             pyproject = tomllib.load(fh)
-        assert pyproject["project"]["version"] == __version__ == "0.31.3"
+        assert pyproject["project"]["version"] == __version__ == "0.31.4"
         assert pyproject["tool"]["sprintctl"]["remote-schema-version"] == 36
         assert pg_migrations.MINIMUM_SCHEMA_VERSION == 32
         assert pg_migrations.CURRENT_SCHEMA_VERSION == 36

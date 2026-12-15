@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.4
+
+- Match operator-request catalog key validation to the owner parser and the generated TypeSpec contract.
+- Report retired or unclassified records as reconciliation conflicts and exclude those records from replay.
+- Add offline verification for immutable historical source material and typed index entries while preserving their existing provenance.
+- Keep PostgreSQL Work35 and runtime compatibility with schemas 32–35.
+
 ## 0.31.3
 
 - Retire the legacy ActionQ-backed local takeup sweep: old invocations fail closed without connecting to a provider or releasing any takeup.

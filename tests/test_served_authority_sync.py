@@ -114,6 +114,27 @@ def _sprint_refs(sprint_id):
     }
 
 
+def _retired_claim_record() -> outbox.OutboxRecord:
+    """A pre-retirement immutable outbox row, not a mintable command."""
+    return outbox.OutboxRecord(
+        origin_stream_id=str(uuid4()),
+        origin_seq=1,
+        event_id=str(uuid4()),
+        schema_version=1,
+        record_class=outbox.AUTHORITY_COMMAND,
+        event_type="claim.renew",
+        actor="historical-worker",
+        runtime_session_id=None,
+        occurred_at="2026-07-14T12:00:00Z",
+        basis_revision="revision:1",
+        correlation_id=None,
+        causation_id=None,
+        payload={},
+        payload_sha256="0" * 64,
+        created_at="2026-07-14T12:00:00Z",
+    )
+
+
 def _ingest_result(record) -> dict:
     return {
         "kind": "record",
@@ -201,6 +222,39 @@ def test_served_authority_reconcile_uses_served_decision_as_local_receipt(
     assert payload["applied_confirmed"] == 1
     assert cli_module._authority_config.is_terminal_authority_decision(
         _rollout_paths(tmp_path), event_id=command.event_id
+    )
+
+
+@_requires_312
+def test_served_authority_reconcile_reports_retired_claim_rows_without_replay(
+    runner, tmp_path, monkeypatch
+):
+    _configure_served_repo(tmp_path, monkeypatch)
+    retired = _retired_claim_record()
+    monkeypatch.setattr(cli_module._outbox, "list_records", lambda _producer: [retired])
+    monkeypatch.setattr(
+        cli_module._served, "read_records", lambda *args, **kwargs: {"records": []}
+    )
+    monkeypatch.setattr(
+        cli_module._served, "read_decisions", lambda *args, **kwargs: {"decisions": []}
+    )
+
+    result = runner.invoke(cli, ["authority", "reconcile", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["pending_after_served_high_water"] == []
+    assert payload["conflicts"] == [{
+        "event_id": retired.event_id,
+        "origin_seq": retired.origin_seq,
+        "reason": "local-event-type-unclassified",
+    }]
+
+    applied = runner.invoke(cli, ["authority", "reconcile", "--apply", "--json"])
+    assert applied.exit_code == 1
+    assert "has conflicts; no local receipts were written" in applied.output
+    assert not cli_module._authority_config.is_terminal_authority_decision(
+        _rollout_paths(tmp_path), event_id=retired.event_id
     )
 
 

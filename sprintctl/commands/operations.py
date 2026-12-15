@@ -962,6 +962,20 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     conflicts: list[dict[str, object]] = []
     pending: list[_outbox.OutboxRecord] = []
     for record in local:
+        # The outbox is immutable, so installations upgraded after live claim
+        # commands were retired can still contain their old rows.  Those rows
+        # must remain auditable, but reconciliation cannot fingerprint them as
+        # current authority commands or turn them into pending replay work.
+        try:
+            classified = _contracts.record_class_for_type(record.event_type).value
+        except ValueError:
+            conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                              "reason": "local-event-type-unclassified"})
+            continue
+        if classified != record.record_class:
+            conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                              "reason": "local-record-class-mismatch"})
+            continue
         remote = remote_by_event.get(record.event_id)
         if remote is None:
             if record.origin_seq <= remote_high_water.get(record.origin_stream_id, 0):
