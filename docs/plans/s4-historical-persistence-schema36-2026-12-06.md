@@ -155,6 +155,15 @@ reconciliation ends the activation by closing remaining approvals,
 revoking connection/login and terminating remaining importer sessions.
 Normal Work reprovision grants in `work` must never reach `work_evidence`.
 
+The isolated PostgreSQL owner gate rehearses a logical dump and restore into a
+fresh cluster with the same role names and a NOLOGIN importer. It compares all
+private historical tables and the public evidence-chain digests, verifies the
+restored catalog and runtime isolation, and closes a restored pending manifest
+before enabling the fixture importer. Previously committed ordinals return
+their original receipts. Closed manifests refuse new ordinals. The deployment
+owner still qualifies physical backup and restore, its own role provisioning,
+and connection revocation.
+
 Verification uses `scripts/s4-disposable-pg.sh` (fresh local-only PostgreSQL
 cluster, exact test interpreter and PG 16 binary; no ambient DSN). The
 real PG suite covers canonical 35→36/fresh/replay and prerequisite

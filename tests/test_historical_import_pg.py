@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import threading
 import time
 import uuid
@@ -659,6 +660,149 @@ def test_close_and_expiry_with_exact_replay(estate):
         "42501",
     )
     assert counts(estate) == (2, 4, 1, 1, 1)
+
+
+def test_restore_preserves_historical_records_and_replays_after_owner_close(estate):
+    import psycopg
+    from psycopg import sql
+    from psycopg.rows import dict_row
+
+    roles, connect, login = estate
+    migrate(estate)
+    rows = materials()
+    run = registered_run(estate)
+    raw, digest = manifest(estate, run, rows)
+    approve(estate, raw, digest)
+    pending_raw, pending_digest = manifest(estate, registered_run(estate), [rows[2]])
+    approve(estate, pending_raw, pending_digest)
+    login(True)
+    receipts = [import_row(estate, digest, i, row) for i, row in enumerate(rows[:2])]
+    login(False)
+
+    close_sql = "SELECT work_evidence.close_historical_manifest(%s,%s) AS result"
+
+    def historical_rows(conn):
+        return {
+            table: conn.execute(
+                sql.SQL(
+                    "SELECT to_jsonb(t) AS row FROM work_evidence.{} AS t ORDER BY 1"
+                ).format(sql.Identifier(table))
+            ).fetchall()
+            for table in schema.TABLES
+        }
+
+    with connect("migration") as conn:
+        initial_close = conn.execute(close_sql, (digest, "fixture-source-close")).fetchone()
+        original_rows = historical_rows(conn)
+        database = conn.info.dbname
+        source_socket = conn.info.host
+        port = str(conn.info.port)
+
+    pg_bin = Path(os.environ["SPRINTCTL_S4_PG_BIN"])
+    root = Path(ROOT) / "restore-clone"
+    socket_dir = root / "socket"
+    socket_dir.mkdir(parents=True, mode=0o700)
+    backup = root / "source.dump"
+    admin = "pgadmin_s4_disposable"
+
+    def run_pg(program, *args):
+        result = subprocess.run(
+            [str(pg_bin / program), *map(str, args)],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, f"{program} failed: {result.stderr}"
+
+    run_pg(
+        "pg_dump", "-h", source_socket, "-p", port, "-U", admin, "-Fc", "-f", backup, database
+    )
+    run_pg(
+        "initdb", "-D", root / "data", "-U", admin, "--auth-local=trust",
+        "--auth-host=reject", "--no-locale", "-E", "UTF8",
+    )
+    try:
+        run_pg(
+            "pg_ctl", "-D", root / "data", "-l", root / "server.log", "-o",
+            f"-k {socket_dir} -c listen_addresses='' -p {port}", "-w", "start",
+        )
+        base = {"host": str(socket_dir), "port": port, "row_factory": dict_row}
+        with psycopg.connect(dbname="postgres", user=admin, autocommit=True, **base) as provision:
+            for purpose, role in roles.items():
+                login_attribute = "NOLOGIN" if purpose == "importer" else "LOGIN"
+                provision.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} {} NOINHERIT NOSUPERUSER NOCREATEDB "
+                        "NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                    ).format(sql.Identifier(role), sql.SQL(login_attribute))
+                )
+            run_pg(
+                "pg_restore", "-h", socket_dir, "-p", port, "-U", admin,
+                "--exit-on-error", "--create", "--dbname=postgres", backup,
+            )
+
+            def restored_connect(purpose):
+                return psycopg.connect(
+                    dbname=database, user=roles[purpose], options="-c search_path=work", **base
+                )
+
+            with pytest.raises(
+                psycopg.OperationalError, match="not permitted to log in"
+            ), restored_connect("importer"):
+                pass
+            restored = roles, restored_connect, None
+            with restored_connect("runtime") as conn:
+                status = pg_migrations.compatibility_handshake(
+                    pg.PgStore(conn, "fixture-target")
+                )
+                assert status["compatible"]
+                assert status["capabilities"]["historical_import_storage"][
+                    "catalog_fingerprint"
+                ] == schema.EXPECTED_CATALOG_FINGERPRINT
+                chain = conn.execute(
+                    "SELECT * FROM work.evidence_item WHERE repo_id=%s AND run_id=%s "
+                    "ORDER BY chain_seq",
+                    ("fixture-target", run),
+                ).fetchall()
+                assert [pg.evidence_entry_digest(row) for row in chain] == [
+                    receipt["entry_digest"] for receipt in receipts
+                ]
+            deny(
+                restored, "runtime", "SELECT * FROM work_evidence.historical_material",
+                code="42501",
+            )
+            with restored_connect("migration") as conn:
+                assert historical_rows(conn) == original_rows
+                assert (
+                    conn.execute(close_sql, (digest, "fixture-source-close")).fetchone()
+                    == initial_close
+                )
+                conn.execute(close_sql, (pending_digest, "fixture-restored-approval-review"))
+                closed_rows = historical_rows(conn)
+            provision.execute(
+                sql.SQL("ALTER ROLE {} LOGIN").format(sql.Identifier(roles["importer"]))
+            )
+            for ordinal, row in enumerate(rows[:2]):
+                assert import_row(restored, digest, ordinal, row) == receipts[ordinal]
+            for manifest_digest, ordinal in ((digest, 2), (pending_digest, 0)):
+                deny(
+                    restored,
+                    "importer",
+                    "SELECT work_evidence.import_historical_material(%s,%s,%s,%s)",
+                    (manifest_digest, ordinal, content_digest(rows[2]), rows[2]),
+                    "42501",
+                )
+            with restored_connect("migration") as conn:
+                assert historical_rows(conn) == closed_rows
+            provision.execute(
+                sql.SQL("ALTER ROLE {} NOLOGIN").format(sql.Identifier(roles["importer"]))
+            )
+            with pytest.raises(
+                psycopg.OperationalError, match="not permitted to log in"
+            ), restored_connect("importer"):
+                pass
+    finally:
+        if (root / "data" / "postmaster.pid").exists():
+            run_pg("pg_ctl", "-D", root / "data", "-m", "fast", "-w", "stop")
 
 
 def test_concurrent_exact_ordinal_replay(estate):
