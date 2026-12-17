@@ -588,3 +588,86 @@ def events(cur: Any, store: Any, workspace_id: str, args: Mapping[str, Any]) -> 
                     "recorded_at": _iso(row["recorded_at"])} for row in selected],
         "next_after_revision": int(selected[-1]["revision"]) if selected else args["after_revision"],
     }
+
+
+def _sources_current(snapshot: dict) -> bool:
+    active = [d for d in snapshot["dependants"] if d["state"] == "active"]
+    return snapshot["freshness"] == "current" and bool(active) and not any(d["source_changed"] for d in active)
+
+
+def _matches_source(snapshot: dict, trigger: dict) -> bool:
+    return {"source": trigger["source"], "revision": trigger["observed_revision"]} in (
+        snapshot["packet"]["blocker"]["source_revisions"]
+    )
+
+
+def set_attention(cur: Any, store: Any, principal_id: str, workspace_id: str, args: Mapping[str, Any]) -> dict:
+    """Append one owner decision under the same row lock as other request edits."""
+    request_id = args["request_id"]
+    row = _request(cur, store, workspace_id, request_id, lock=True)
+    if row is None:
+        raise RequestRefused("not-found", "no such request in this repository and workspace")
+    if row["revision"] != args["expected_revision"]:
+        raise RequestRefused("revision-conflict", "request revision changed", {
+            "expected_revision": args["expected_revision"], "current_revision": row["revision"],
+        })
+    if row["state"] not in {"open", "reported-performed", "verifying"}:
+        raise RequestRefused("request-not-open", "attention changes require a live request")
+    revision = _next_revision(row["revision"])
+    now = _now(cur)
+    trigger = args.get("trigger")
+    details = {}
+    if trigger is not None:
+        snapshot = _snapshot(cur, store, workspace_id, row, now)
+        if not _sources_current(snapshot):
+            raise RequestRefused("request-needs-refresh", "refresh the request before deferring")
+        if trigger["kind"] == "until":
+            if datetime.fromisoformat(trigger["until"].replace("Z", "+00:00")) <= now:
+                raise RequestRefused("invalid-arguments", "the deferral deadline must be in the future")
+        elif not _matches_source(snapshot, trigger):
+            raise RequestRefused("revision-conflict", "the source does not match the observed blocker revision")
+        details = {"trigger": trigger, "material_revision": row["material_revision"]}
+    cur.execute(
+        "UPDATE operator_request SET revision=%s,updated_at=%s WHERE repo_id=%s AND workspace_id=%s "
+        "AND request_id=%s", (revision, now, store.repo_id, workspace_id, request_id),
+    )
+    _event(cur, store, workspace_id, request_id, revision, principal_id,
+           "deferred" if trigger else "deferral-cleared", details, now)
+    return {"request_id": request_id, "revision": revision, "replayed": False}
+
+
+def attention(cur: Any, store: Any, workspace_id: str, request_id: str) -> dict:
+    """Derive attention in the caller's repeatable-read snapshot. Never hide new activity."""
+    row = _request(cur, store, workspace_id, request_id)
+    if row is None:
+        raise RequestRefused("not-found", "no such request in this repository and workspace")
+    cur.execute(
+        "SELECT revision,action,details,recorded_at FROM operator_request_event "
+        "WHERE repo_id=%s AND workspace_id=%s AND request_id=%s "
+        "AND action IN ('deferred','deferral-cleared') ORDER BY revision DESC LIMIT 1",
+        (store.repo_id, workspace_id, request_id),
+    )
+    decision = cur.fetchone()
+    now = _now(cur)
+    snapshot = _snapshot(cur, store, workspace_id, row, now)
+    deferral = None
+    if decision and decision["action"] == "deferred":
+        details = decision["details"]
+        trigger = details["trigger"]
+        deferral = {**trigger, "set_revision": decision["revision"], "recorded_at": _iso(decision["recorded_at"])}
+    if row["state"] not in {"open", "reported-performed", "verifying"}:
+        review = "closed"
+    elif not _sources_current(snapshot):
+        review = "needs-refresh"
+    elif deferral is None:
+        review = "review"
+    elif (details["material_revision"] != row["material_revision"]
+          or (trigger["kind"] == "change" and not _matches_source(snapshot, trigger))):
+        review = "needs-refresh"
+    elif decision["revision"] != row["revision"]:
+        review = "review"
+    elif trigger["kind"] == "until" and datetime.fromisoformat(trigger["until"].replace("Z", "+00:00")) <= now:
+        review = "review"
+    else:
+        review = "deferred"
+    return {"request_id": request_id, "request_revision": row["revision"], "review": review, "deferral": deferral}

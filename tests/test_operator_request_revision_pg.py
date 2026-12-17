@@ -479,3 +479,150 @@ def test_material_revision_competes_with_attestation_on_independent_connections(
     assert snapshot['revision'] == 3
     assert snapshot['state'] == ('open' if winner == 'revise' else 'resolved')
     assert events(store, identity)[-1]['action'] == ('revised' if winner == 'revise' else 'resolved-human-attestation')
+
+
+def _defer(identity, **overrides):
+    return {"request_id": identity, "expected_revision": 1, "idempotency_key": str(uuid4()),
+            "trigger": {"kind": "change", "source": "release", "observed_revision": "sha256:abc"},
+            **overrides}
+
+
+def _attention(store, identity, **context):
+    return WorkApplication.postgres(store).invoke(
+        contract.OPERATION_ATTENTION, {"request_id": identity}, _request_context(store, **context))
+
+
+def test_attention_is_revision_bound_scoped_and_replay_safe(request_owner):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, _ = _continuation_request(store, seed)
+    app = WorkApplication.postgres(store)
+    args = _defer(identity)
+    context = _request_context(store)
+    assert _attention(store, identity) == {"request_id": identity, "request_revision": 1,
+                                           "review": "review", "deferral": None}
+    with pytest.raises(ApplicationRejection) as exc:
+        _attention(store, identity, workspace_id="other")
+    assert exc.value.code == "not-found"
+    for operation, payload in [(contract.OPERATION_DEFER, args), (contract.OPERATION_ATTENTION, {"request_id": identity})]:
+        with pytest.raises(ApplicationRejection) as exc:
+            app.invoke(operation, payload, _request_context(store, authorities=frozenset()))
+        assert exc.value.code == "authority-required"
+    assert app.invoke(contract.OPERATION_DEFER, args, context) == {
+        "request_id": identity, "revision": 2, "replayed": False}
+    before = events(store, identity)
+    assert _attention(store, identity) == {
+        "request_id": identity, "request_revision": 2, "review": "deferred",
+        "deferral": {**args["trigger"], "set_revision": 2, "recorded_at": before[-1]["recorded_at"]}}
+    assert events(store, identity) == before
+    for changed, expected in [(dict(args, expected_revision=2), "idempotency-conflict"),
+                              (_defer(identity), "revision-conflict")]:
+        with pytest.raises(ApplicationRejection) as exc:
+            app.invoke(contract.OPERATION_DEFER, changed, context)
+        assert exc.value.code == expected
+    clear = {"request_id": identity, "expected_revision": 2, "idempotency_key": str(uuid4())}
+    assert app.invoke(contract.OPERATION_DEFER_CLEAR, clear, context)["revision"] == 3
+    assert app.invoke(contract.OPERATION_DEFER, args, context)["replayed"]
+    assert app.invoke(contract.OPERATION_DEFER_CLEAR, clear, context)["replayed"]
+    assert _attention(store, identity)["deferral"] is None
+    assert [r["action"] for r in events(store, identity)[1:]] == ["deferred", "deferral-cleared"]
+
+
+@pytest.mark.parametrize("trigger", [
+    {"kind": "change", "source": "release", "observed_revision": "different"},
+    {"kind": "until", "until": "2000-01-01T00:00:00Z"},
+    {"kind": "until", "until": "2090-01-01T00:00:00+02:00"},
+    {"kind": "until", "until": "2090-01-01T00:00:00Z", "source": "extra"},
+    {"kind": "unknown"},
+])
+def test_bad_deferral_never_changes_history(request_owner, trigger):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, _ = _continuation_request(store, seed)
+    with pytest.raises(ApplicationRejection) as exc:
+        WorkApplication.postgres(store).invoke(contract.OPERATION_DEFER, _defer(identity, trigger=trigger),
+                                               _request_context(store))
+    assert exc.value.code in {"invalid-arguments", "revision-conflict"}
+    assert len(events(store, identity)) == 1
+
+
+@pytest.mark.parametrize("change", ["deadline", "material", "work", "expiration", "resolved"])
+def test_attention_never_suppresses_changed_or_closed_requests(request_owner, monkeypatch, change):
+    from datetime import datetime, timezone
+
+    store, seed = request_owner
+    identity, item_id = _continuation_request(store, seed)
+    app = WorkApplication.postgres(store)
+    args = _defer(identity)
+    if change == "deadline":
+        args["trigger"] = {"kind": "until", "until": "2090-01-01T00:00:00Z"}
+    app.invoke(contract.OPERATION_DEFER, args, _request_context(store))
+    assert _attention(store, identity)["review"] == "deferred"
+    if change in {"deadline", "expiration"}:
+        year = 2090 if change == "deadline" else 2100
+        monkeypatch.setattr(storage, "_now", lambda cur: datetime(year, 1, 1, tzinfo=timezone.utc))
+    elif change == "material":
+        revised = revision_arguments(identity)
+        revised["packet"]["blocker"]["fresh_until"] = "2099-10-24T11:00:00Z"
+        app.invoke(contract.OPERATION_REVISE, revised, _request_context(store))
+    elif change == "work":
+        item = pg.get_work_item(store, item_id)
+        pg.set_work_item_status(store, item_id, "active", "attention-writer",
+                                expected_revision=item_status_revision(item))
+    else:
+        _resolve_continuation(store, identity, revision=2)
+    assert _attention(store, identity)["review"] == {
+        "deadline": "review", "resolved": "closed"}.get(change, "needs-refresh")
+
+
+def test_defer_competes_with_revision_on_separate_connections(request_owner):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, seed = request_owner
+    identity, _ = _continuation_request(store, seed)
+    barrier = threading.Barrier(2)
+
+    def contender(change):
+        with store.connection_factory() as conn, conn.cursor() as cur:
+            writer = PgStore(conn, store.repo_id, store.authority_repo_uuid)
+            barrier.wait(timeout=5)
+            try:
+                change(cur, writer, "principal-a", "workspace-a",
+                       _defer(identity) if change == storage.set_attention else revision_arguments(identity, 1))
+            except contract.RequestRefused as exc:
+                return exc.code
+            return "accepted"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(contender, [storage.set_attention, storage.revise])) == ["accepted", "revision-conflict"]
+    assert [e["revision"] for e in events(store, identity)] == [1, 2]
+
+
+def test_defer_event_failure_rolls_back_revision_and_key(request_owner, monkeypatch):
+    store, seed = request_owner
+    identity, _ = _continuation_request(store, seed)
+    app = WorkApplication.postgres(store)
+    args = _defer(identity)
+
+    def fail_event(*args):
+        raise RuntimeError("synthetic attention event failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_record_event", fail_event)
+        with pytest.raises(RuntimeError, match="synthetic attention event failure"):
+            app.invoke(contract.OPERATION_DEFER, args, _request_context(store))
+    assert _attention(store, identity)["request_revision"] == 1
+    assert len(events(store, identity)) == 1
+    retry = app.invoke(contract.OPERATION_DEFER, args, _request_context(store))
+    assert retry == {"request_id": identity, "revision": 2, "replayed": False}
+
+
+def test_defer_does_not_hide_new_performed_report(request_owner):
+    store, seed = request_owner
+    identity, _ = _continuation_request(store, seed)
+    WorkApplication.postgres(store).invoke(contract.OPERATION_DEFER, _defer(identity), _request_context(store))
+    report(store, identity, revision=2)
+    assert _attention(store, identity)["review"] == "review"
+    assert _read(store, identity)["state"] == "reported-performed"

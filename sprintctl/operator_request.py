@@ -22,6 +22,9 @@ OPERATION_CONTINUATION_RECEIPT = "work.request.continuation-receipt-v1"
 OPERATION_REVISE = "work.request.revise-v1"
 OPERATION_DEPENDENT_ADD = "work.request.dependent-add-v1"
 OPERATION_DEPENDENT_WITHDRAW = "work.request.dependent-withdraw-v1"
+OPERATION_ATTENTION = "work.request.attention-v1"
+OPERATION_DEFER = "work.request.defer-v1"
+OPERATION_DEFER_CLEAR = "work.request.defer-clear-v1"
 OPERATION_PROGRESS = "work.request.progress-v1"
 OPERATION_REPORT_PERFORMED = "work.request.report-performed-v1"
 OPERATION_ATTEST = "work.request.attest-v1"
@@ -34,13 +37,15 @@ WRITE_OPERATIONS = frozenset({
     OPERATION_REVISE,
     OPERATION_DEPENDENT_ADD,
     OPERATION_DEPENDENT_WITHDRAW,
+    OPERATION_DEFER,
+    OPERATION_DEFER_CLEAR,
     OPERATION_PROGRESS,
     OPERATION_REPORT_PERFORMED,
     OPERATION_ATTEST,
     OPERATION_DECLINE,
     OPERATION_SUPERSEDE,
 })
-READ_OPERATIONS = frozenset({OPERATION_GET, OPERATION_LIST, OPERATION_EVENTS, OPERATION_CONTINUATION})
+READ_OPERATIONS = frozenset({OPERATION_ATTENTION, OPERATION_GET, OPERATION_LIST, OPERATION_EVENTS, OPERATION_CONTINUATION})
 OPERATIONS = WRITE_OPERATIONS | READ_OPERATIONS
 
 REQUEST_ID_RE = re.compile(r"^req_[0-9A-HJKMNP-TV-Z]{26}$")
@@ -399,6 +404,34 @@ def supersede_arguments(value: Any) -> dict:
         "packet": validate_packet(args["packet"]),
         "idempotency_key": validate_idempotency_key(args["idempotency_key"]),
     }
+
+
+def clear_deferral_arguments(value: Any) -> dict:
+    args = _object(value, "arguments", required={"request_id", "expected_revision", "idempotency_key"})
+    return {
+        "request_id": validate_request_id(args["request_id"]),
+        "expected_revision": validate_revision(args["expected_revision"]),
+        "idempotency_key": validate_idempotency_key(args["idempotency_key"]),
+    }
+
+
+def defer_arguments(value: Any) -> dict:
+    args = _object(value, "arguments", required={"request_id", "expected_revision", "idempotency_key", "trigger"})
+    trigger = args.pop("trigger")
+    if not isinstance(trigger, dict):
+        _invalid("defer trigger must be an object")
+    if trigger.get("kind") == "until":
+        _object(trigger, "trigger", required={"kind", "until"})
+        _timestamp(trigger["until"], "until")
+        if not trigger["until"].endswith(("Z", "+00:00")):
+            _invalid("until must be in UTC")
+    elif trigger.get("kind") == "change":
+        _object(trigger, "trigger", required={"kind", "source", "observed_revision"})
+        _text(trigger["source"], "source", maximum=1024)
+        _text(trigger["observed_revision"], "observed_revision", maximum=512)
+    else:
+        _invalid("defer trigger must specify until or change")
+    return {**clear_deferral_arguments(args), "trigger": trigger}
 
 
 def get_arguments(value: Any) -> dict:
