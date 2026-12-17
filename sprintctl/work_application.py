@@ -2992,6 +2992,11 @@ class WorkApplication:
             raise ApplicationRejection("owner-capability-unavailable", "continuation receipts require schema30", 503)
 
         principal_id, workspace_id = _identity_binding(context)
+        if operation in {_operator_request_contract.OPERATION_DEFER, _operator_request_contract.OPERATION_DEFER_CLEAR,
+                         _operator_request_contract.OPERATION_ATTENTION}:
+            scope = "work:read" if operation == _operator_request_contract.OPERATION_ATTENTION else "work:evidence"
+            if scope not in (getattr(context.identity, "authorities", None) or ()):
+                raise ApplicationRejection("authority-required", f"{operation} requires {scope}", 403)
         if (operation == _operator_request_contract.OPERATION_CONTINUATION_RECEIPT
                 and "work:write" not in (getattr(context.identity, "authorities", frozenset()) or frozenset())):
             raise ApplicationRejection("authority-required", "continuation receipt requires work:write", 403)
@@ -3013,6 +3018,9 @@ class WorkApplication:
                     if operation == _operator_request_contract.OPERATION_CONTINUATION:
                         args = _operator_request_contract.get_arguments(arguments)
                         return storage.continuation(cur, snapshot, workspace_id, args["request_id"])
+                    if operation == _operator_request_contract.OPERATION_ATTENTION:
+                        args = _operator_request_contract.get_arguments(arguments)
+                        return storage.attention(cur, snapshot, workspace_id, args["request_id"])
                     if operation == _operator_request_contract.OPERATION_GET:
                         args = _operator_request_contract.get_arguments(arguments)
                         return storage.get(cur, snapshot, workspace_id, args["request_id"])
@@ -3036,6 +3044,10 @@ class WorkApplication:
                 _operator_request_contract.OPERATION_DEPENDENT_WITHDRAW: (
                     _operator_request_contract.dependant_withdraw_arguments, storage.withdraw_dependant,
                     "operator_request_dependent_withdraw"),
+                _operator_request_contract.OPERATION_DEFER: (
+                    _operator_request_contract.defer_arguments, storage.set_attention, "operator_request_defer"),
+                _operator_request_contract.OPERATION_DEFER_CLEAR: (
+                    _operator_request_contract.clear_deferral_arguments, storage.set_attention, "operator_request_defer_clear"),
                 _operator_request_contract.OPERATION_PROGRESS: (
                     _operator_request_contract.progress_arguments, storage.progress,
                     "operator_request_progress"),

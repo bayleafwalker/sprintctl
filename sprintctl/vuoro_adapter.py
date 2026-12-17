@@ -3415,7 +3415,31 @@ def _operator_request_operation_contracts() -> tuple[WorkOperationContract, ...]
               "state": {"enum": ["continuation-ready", "needs-refresh"]}},
              required=("work_item_id", "session_id", "work_revision", "current_work_revision", "state"))}},
         required=("schema", "owner", "request_id", "request_revision", "resolution", "dependants"))
+    triggers = [
+        {"kind": {"const": "until"}, "until": {"type": "string", "format": "date-time",
+                                                "pattern": r"(Z|[+]00:00)$"}},
+        {"kind": {"const": "change"}, "source": {"type": "string", "minLength": 1, "maxLength": 1024},
+         "observed_revision": {"type": "string", "minLength": 1, "maxLength": 512}},
+    ]
+    trigger = {"anyOf": [_object_schema(t, required=tuple(t)) for t in triggers]}
+    deferrals = [{**t, "set_revision": revision, "recorded_at": {"type": "string", "format": "date-time"}}
+                 for t in triggers]
+    attention = _object_schema(
+        {"request_id": request_id, "request_revision": revision,
+         "review": {"enum": ["review", "deferred", "needs-refresh", "closed"]},
+         "deferral": {"anyOf": [{"type": "null"}] + [_object_schema(d, required=tuple(d)) for d in deferrals]}},
+        required=("request_id", "request_revision", "review", "deferral"))
+    edit = {"request_id": request_id, "expected_revision": revision, "idempotency_key": idem_key}
     return (
+        WorkOperationContract("work.request.attention-v1",
+            _object_schema({"request_id": request_id}, required=("request_id",)),
+            attention, "work:read", "read", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.defer-v1",
+            _object_schema({**edit, "trigger": trigger}, required=(*edit, "trigger")),
+            mutation, "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.defer-clear-v1",
+            _object_schema(edit, required=tuple(edit)),
+            mutation, "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
         WorkOperationContract("work.request.continuation-receipt-v1",
             _object_schema({"request_id": receipt_request_id, "resolution_event_revision": revision,
                             "work_item_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},

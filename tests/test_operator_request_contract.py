@@ -209,3 +209,23 @@ def test_continuation_receipt_input_bounds_and_handler_refusal():
             jsonschema.validate(args | change, contract.input_schema)
         with pytest.raises(request.RequestRefused):
             request.continuation_receipt_arguments(args | change)
+
+
+def test_defer_contract_and_parser_have_exclusive_typed_triggers():
+    import jsonschema
+
+    schema = next(c.input_schema for c in WORK_OPERATION_CONTRACTS if c.name == request.OPERATION_DEFER)
+    args = {"request_id": "req_01JBC3D4E5F6G7H8J9K0MNPQRS", "expected_revision": 1,
+            "idempotency_key": "defer-key"}
+    until = {"kind": "until", "until": "2090-10-24T11:00:00Z"}
+    source = {"kind": "change", "source": "repo", "observed_revision": "a"}
+    for trigger in (until, source):
+        data = dict(args, trigger=trigger)
+        jsonschema.validate(data, schema)
+        assert request.defer_arguments(data) == data
+    for trigger in (None, {}, {**until, **source}, dict(until, until="2090-10-24T11:00:00+02:00"),
+                    dict(source, observed_revision=""), dict(source, source="s" * 1025)):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(dict(args, trigger=trigger), schema)
+        with pytest.raises(request.RequestRefused):
+            request.defer_arguments(dict(args, trigger=trigger))

@@ -100,6 +100,37 @@ freshness value is reserved for that future evidence path.
 
 This candidate does not yet provide source-observation verification, per-
 runtime-session continuation acknowledgements, native wake/resume, local offline
-outbox reconciliation, assignment or defer-until conditions. Event reads let
+outbox reconciliation or assignment. Event reads let
 clients reconcile durable owner history; they do not prove that an event was
 delivered to a native runtime.
+
+## Deferring a request
+
+Discover all three optional operations in the current repository catalog.
+The implementation uses the existing schema 28 request event history and
+owner idempotency ledger. No migration or change to the v1 request snapshot
+is needed. An older client can still show the request without a deferral
+indicator. A missing operation means attention status is unavailable.
+
+- Read `work.request.attention-v1` with `work:read` and `request_id`. Join the
+  response to a request only at the same repository, workspace, ID and
+  revision. Refresh on mismatch. The response includes `request_revision`,
+  `review`, and the last uncleared `deferral` with `set_revision` and
+  `recorded_at`, or null. Use `review` to decide what to surface.
+- With `work:evidence`, send `work.request.defer-v1` with the request ID,
+  expected revision, idempotency key and a trigger. Use a future UTC
+  deadline such as `{"kind":"until","until":"2090-01-01T00:00:00Z"}`, or
+  `{"kind":"change","source":"release","observed_revision":"sha256:abc"}`
+  matching a source in the current packet. This checks the recorded blocker.
+  An external source change must be reconciled into the owner packet.
+- Clear with `work.request.defer-clear-v1`, the same scope and a fresh key
+  at the current revision, omitting the trigger. Both writes lock the
+  request and commit a new revision and event together. Retry lost replies
+  with identical inputs and key, then reread. A replay is historical.
+
+A live current request stays `deferred` only until the deadline or later
+activity. It returns for `review` when due, cleared, or updated. Stale
+work, changed material or expired instructions take precedence and show
+`needs-refresh`. Terminal requests show `closed`. Deferral is shared within
+the request scope, grants no authority, and never completes work or schedules
+a wake. Clients must refresh to notice time passing.
