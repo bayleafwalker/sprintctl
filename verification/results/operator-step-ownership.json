@@ -1,0 +1,66 @@
+{
+  "schema_version": "verification-result/v1",
+  "context_id": "sprintctl.operator-step-ownership",
+  "contract_ref": {
+    "doc_id": "agentops/docs/plans/agentops/2026-10-18-operator-actions.md#lifecycle-and-invariants",
+    "revision": "git:0e9bc842deed7a5d16a86c5576455a7b11cd5398"
+  },
+  "implementation_sha": "c6389756bc23726bb4ad03ec40d7a6aef09a85cd",
+  "depth": 2,
+  "environment": {
+    "backend": "Disposable PostgreSQL",
+    "isolation": "Read committed writes and repeatable read snapshots",
+    "tool_versions": {
+      "PostgreSQL": "16.14",
+      "Python": "3.13.16",
+      "pytest": "9.0.2"
+    }
+  },
+  "execution": {
+    "histories": 1,
+    "bounds": {
+      "concurrent_actors": 2,
+      "sessions": 2,
+      "legacy_events": 101
+    },
+    "faults_exercised": [
+      "Duplicate start after reread",
+      "Lost start response",
+      "Event insertion failure",
+      "Conflicting historical actors",
+      "Expired or changed work"
+    ]
+  },
+  "claims": [
+    {
+      "property": "Two concurrent starts on different links commit one event",
+      "result": "concurrency-tested",
+      "evidence": [
+        "tests/test_operator_request_revision_pg.py:test_step_start_race_has_one_durable_owner"
+      ]
+    },
+    {
+      "property": "Historical cross-version replay preserves current uncertainty",
+      "result": "example-tested",
+      "evidence": [
+        "tests/test_operator_request_revision_pg.py:test_step_recovery_after_loss_withdrawal_block_and_uncertainty"
+      ]
+    }
+  ],
+  "counterexamples": [
+    {
+      "summary": "Base owner accepted a second start after rereading the revision on another link.",
+      "trace_ref": "tests/test_operator_request_revision_pg.py:test_second_start_after_reread_refused_across_dependants"
+    }
+  ],
+  "notes": [
+    "The implementation SHA identifies the base. Candidate file SHA-256 digests follow.",
+    "sprintctl/operator_request_pg.py 62e40e5ea08fcbaee0ed850886bc9fe7a3c5b6c3c278fd6c8691fc8e3937892d",
+    "sprintctl/work_application.py 86f016709432320cd17d47bb442484cb591eb5cf58c0407be1dbfd5f7b926228",
+    "sprintctl/vuoro_adapter.py 31d3572ad812e7193d1244fb19d0a9a09b68c3f2f28318de57f32bd61373b605",
+    "sprintctl/operator_request.py 5e0ce3dd2fad2d4f5ce775f8bd517b4dc2a6877d9ac1f61d1e6ed5c79c307f6e",
+    "sprintctl/application_common.py 3b5bae96816ba0cf1c2d0fb223fc25bf0e0da675b566e777f2680918ff90b9c0",
+    "tests/test_operator_request_revision_pg.py 7ab08e6ea161366824d0dc3854ed08a917b3eb14d301b718a2bb4c135ef9c102",
+    "No claim about effects, shared accounts or older owner deployments."
+  ]
+}

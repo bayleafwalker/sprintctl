@@ -100,6 +100,7 @@ _ADMIN_SHUTDOWN_READ_OPERATIONS = frozenset(
         "work.run.delegation-get-v1",
         "work.approval.get-v1",
         "work.run.predecessor-context-v1",
+        "work.request.steps-v1",
         "work.request.attention-v1",
         "work.request.get-v1",
         "work.request.list-v1",

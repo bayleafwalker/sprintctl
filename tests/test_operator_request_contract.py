@@ -229,3 +229,21 @@ def test_defer_contract_and_parser_have_exclusive_typed_triggers():
             jsonschema.validate(dict(args, trigger=trigger), schema)
         with pytest.raises(request.RequestRefused):
             request.defer_arguments(dict(args, trigger=trigger))
+
+
+def test_steps_read_catalog_shape_is_closed_and_schema_gated():
+    import jsonschema
+    from sprintctl.vuoro_adapter import WORK_OPERATION_CONTRACTS
+
+    operation = next(c for c in WORK_OPERATION_CONTRACTS if c.name == request.OPERATION_STEPS)
+    assert (operation.required_remote_schema_version, operation.required_authority,
+            operation.execution_semantics, operation.idempotency) == (28, "work:read", "read", "not-allowed")
+    args = {"request_id": "req_01JBC3D4E5F6G7H8J9K0MNPQRT"}
+    jsonschema.validate(args, operation.input_schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**args, "principal_id": "someone-else"}, operation.input_schema)
+    state = {"step_id": "check", "status": "in-progress", "ownership": "self", "event_revision": 2}
+    result = {**args, "request_revision": 2, "material_revision": 1, "readiness": "open", "steps": [state]}
+    jsonschema.validate(result, operation.result_schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**result, "steps": [{**state, "actor": "raw"}]}, operation.result_schema)

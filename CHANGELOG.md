@@ -4,6 +4,7 @@
 
 - Add revision-bound operator request deferral until a UTC deadline or a recorded blocker source change, with explicit clearing and replay-safe writes.
 - Expose request attention through a separate read. Changed work, stale instructions, and later activity resurface for review without altering the existing request snapshot.
+- Coordinate exclusive operator step starts across dependants with `work.request.steps-v1` and `work.request.progress-v2`. Both progress versions enforce ownership here. Use v2 to fail safely on older owners. Refreshes retain progress and uncertain steps require reconciliation.
 - Keep PostgreSQL Work35 and runtime compatibility with schemas 32–35. No migration is required.
 
 ## 0.31.4

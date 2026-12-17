@@ -626,3 +626,242 @@ def test_defer_does_not_hide_new_performed_report(request_owner):
     report(store, identity, revision=2)
     assert _attention(store, identity)["review"] == "review"
     assert _read(store, identity)["state"] == "reported-performed"
+
+
+def _progress_args(identity, item, revision, status="in-progress", session="session-a"):
+    return {"request_id": identity, "expected_revision": revision, "work_item_id": item,
+            "step_id": "check", "status": status, "session_id": session,
+            "note": "Checked target and recorded the observed state.", "idempotency_key": str(uuid4())}
+
+
+def _as(store, principal, operation, args, **context):
+    ctx = _request_context(store, **context)
+    ctx.identity.principal_id = principal
+    return WorkApplication.postgres(store).invoke(operation, args, ctx)
+
+
+def _steps(store, identity, principal="principal-a", **context):
+    return _as(store, principal, contract.OPERATION_STEPS, {"request_id": identity}, **context)
+
+
+def test_second_start_after_reread_refused_across_dependants(request_owner):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    start = _progress_args(identity, item, 1)
+    _as(store, "principal-a", contract.OPERATION_PROGRESS, start)
+    for principal in ("principal-a", "principal-b"):
+        with pytest.raises(ApplicationRejection) as exc:
+            _as(store, principal, contract.OPERATION_PROGRESS,
+                _progress_args(identity, item, 2, session="session-b"))
+        assert exc.value.code == "step-already-owned"
+    assert len(events(store, identity)) == 2
+
+
+def test_step_start_race_has_one_durable_owner(request_owner):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    barrier = threading.Barrier(2)
+
+    def contender(suffix):
+        actor = f"principal-{suffix}"
+        with store.connection_factory() as conn, conn.cursor() as cur:
+            writer = PgStore(conn, store.repo_id, store.authority_repo_uuid)
+            args = _progress_args(identity, item, 1, session=f"session-{suffix}")
+            barrier.wait(timeout=5)
+            try:
+                storage.progress(cur, writer, actor, "workspace-a", args)
+            except contract.RequestRefused as exc:
+                return actor, exc.code
+            return actor, "accepted"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = dict(pool.map(contender, ["a", "b"]))
+    assert sorted(outcomes.values()) == ["accepted", "revision-conflict"], outcomes
+    history = events(store, identity)
+    assert len(history) == 2 and outcomes[history[-1]["actor"]] == "accepted"
+    for actor, outcome in outcomes.items():
+        step, = _steps(store, identity, actor)["steps"]
+        assert step == {"step_id": "check", "status": "in-progress", "event_revision": 2,
+                        "ownership": "self" if outcome == "accepted" else "other"}
+
+
+def test_step_recovery_after_loss_withdrawal_block_and_uncertainty(request_owner):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    assert _steps(store, identity) == {
+        "request_id": identity, "request_revision": 1, "material_revision": 1, "readiness": "open",
+        "steps": [{"step_id": "check", "status": "unstarted", "ownership": "none", "event_revision": None}],
+    }
+    start = _progress_args(identity, item, 1)
+    _as(store, "principal-b", contract.OPERATION_PROGRESS, start)
+    _as(store, "principal-a", contract.OPERATION_DEPENDENT_WITHDRAW, {
+        "request_id": identity, "expected_revision": 2, "work_item_id": item,
+        "session_id": "session-a", "idempotency_key": str(uuid4())})
+    assert _steps(store, identity)["steps"][0]["ownership"] == "other"
+
+    def record(actor, revision, status):
+        return _as(store, actor, contract.OPERATION_PROGRESS_V2,
+                   _progress_args(identity, item, revision, status, "session-b"))
+
+    with pytest.raises(ApplicationRejection) as exc:
+        record("principal-a", 3, "completed")
+    assert exc.value.code == "step-already-owned"
+    record("principal-b", 3, "blocked")
+    record("principal-b", 4, "in-progress")
+    record("principal-b", 5, "uncertain")
+    for status in ("blocked", "in-progress", "uncertain"):
+        with pytest.raises(ApplicationRejection):
+            record("principal-b", 6, status)
+    for operation in (contract.OPERATION_REVISE, contract.OPERATION_SUPERSEDE):
+        args = revision_arguments(identity, 6)
+        if operation == contract.OPERATION_SUPERSEDE:
+            args["replacement_request_id"] = request_id()
+        with pytest.raises(ApplicationRejection) as exc:
+            _as(store, "principal-a", operation, args)
+        assert exc.value.code == "step-unsettled"
+    assert _as(store, "principal-b", contract.OPERATION_PROGRESS_V2, start) == {
+        "request_id": identity, "revision": 2, "replayed": True}
+    assert _steps(store, identity)["steps"][0]["status"] == "uncertain"
+    with pytest.raises(ApplicationRejection) as exc:
+        _as(store, "principal-b", contract.OPERATION_PROGRESS_V2,
+            dict(_progress_args(identity, item, 6, "completed", "session-b"), note="  "))
+    assert exc.value.code == "invalid-arguments"
+    record("principal-b", 6, "completed")
+    with pytest.raises(ApplicationRejection):
+        record("principal-b", 7, "in-progress")
+    _as(store, "principal-a", contract.OPERATION_REVISE, revision_arguments(identity, 7))
+    projection = _steps(store, identity)
+    assert projection["material_revision"] == 2 and projection["steps"][0]["ownership"] == "none"
+    assert len(events(store, identity)) == 8
+
+
+@pytest.mark.parametrize("reason", ["expired", "changed-work", "reported"])
+def test_step_start_requires_current_open_request(request_owner, reason):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed, fresh=reason != "expired")
+    if reason == "changed-work":
+        pg.set_work_item_status(store, item, "active", "other",
+                                expected_revision=item_status_revision(pg.get_work_item(store, item)))
+    elif reason == "reported":
+        report(store, identity)
+    current = _steps(store, identity)
+    assert current["readiness"] == ("reported" if reason == "reported" else "needs-refresh")
+    with pytest.raises(ApplicationRejection) as exc:
+        _as(store, "principal-b", contract.OPERATION_PROGRESS,
+            _progress_args(identity, item, current["request_revision"]))
+    assert exc.value.code == ("request-not-open" if reason == "reported" else "request-needs-refresh")
+    assert current == _steps(store, identity)
+
+
+def test_step_read_and_progress_scope_and_rollback(request_owner, monkeypatch):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    args = _progress_args(identity, item, 1)
+    with pytest.raises(ApplicationRejection) as exc:
+        _steps(store, identity, workspace_id="other")
+    assert exc.value.code == "not-found"
+    for operation, payload, scope in [(contract.OPERATION_STEPS, {"request_id": identity}, "work:evidence"),
+                                      (contract.OPERATION_PROGRESS, args, "work:read"),
+                                      (contract.OPERATION_PROGRESS_V2, args, "work:read")]:
+        with pytest.raises(ApplicationRejection) as exc:
+            _as(store, "principal-a", operation, payload, authorities={scope})
+        assert exc.value.code == "authority-required"
+
+    def fault(*args):
+        raise RuntimeError("step append failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_record_event", fault)
+        with pytest.raises(RuntimeError, match="step append failed"):
+            _as(store, "principal-a", contract.OPERATION_PROGRESS, args)
+    assert _steps(store, identity)["request_revision"] == 1
+    assert not _as(store, "principal-a", contract.OPERATION_PROGRESS, args)["replayed"]
+
+
+def test_pre_ownership_mixed_history_is_not_last_writer_wins(request_owner):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    # Seed v1 records as the old unrestricted writer did, beyond a single event page.
+    with store.conn.transaction(), store.conn.cursor() as cur:
+        for revision in range(2, 103):
+            storage._record_event(cur, store, "workspace-a", identity, revision,
+                                  "principal-a" if revision == 2 else "principal-b", "step-progress",
+                                  {"step_id": "check", "status": "in-progress", "session_id": "session-a",
+                                   "work_item_id": item, "note": "prior start"}, storage._now(cur))
+        cur.execute("UPDATE operator_request SET revision=102 WHERE repo_id=%s AND workspace_id=%s AND request_id=%s",
+                    (store.repo_id, "workspace-a", identity))
+    assert _steps(store, identity)["steps"] == [
+        {"step_id": "check", "status": "uncertain", "ownership": "conflict", "event_revision": 102}]
+    with pytest.raises(ApplicationRejection) as exc:
+        _as(store, "principal-b", contract.OPERATION_PROGRESS, _progress_args(identity, item, 102, "completed"))
+    assert exc.value.code == "step-unsettled"
+
+
+def test_distinct_steps_have_independent_owners_and_report_is_not_completion(request_owner):
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    revised = revision_arguments(identity, 1)
+    revised["packet"]["blocker"]["fresh_until"] = "2099-10-24T11:00:00Z"
+    procedure = revised["packet"]["procedure"]["steps"]
+    procedure.append(dict(procedure[0], step_id="verify"))
+    _as(store, "principal-a", contract.OPERATION_REVISE, revised)
+    _as(store, "principal-a", contract.OPERATION_PROGRESS_V2, _progress_args(identity, item, 2))
+    _as(store, "principal-b", contract.OPERATION_PROGRESS_V2,
+        dict(_progress_args(identity, item, 3), step_id="verify"))
+    report(store, identity, revision=4)
+    snapshot = _steps(store, identity)
+    assert snapshot["readiness"] == "reported"
+    assert snapshot["steps"] == [
+        {"step_id": "check", "status": "in-progress", "ownership": "self", "event_revision": 3},
+        {"step_id": "verify", "status": "in-progress", "ownership": "other", "event_revision": 4}]
+    assert events(store, identity)[-1]["details"]["verified"] is False
+
+
+def test_refresh_preserves_ownership_and_completed_progress(request_owner):
+    from sprintctl.application import ApplicationRejection
+
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    _as(store, "principal-b", contract.OPERATION_PROGRESS_V2, _progress_args(identity, item, 1))
+    packet = _read(store, identity)["packet"]
+
+    def refresh(revision):
+        _as(store, "principal-a", contract.OPERATION_REVISE, {
+            "request_id": identity, "expected_revision": revision,
+            "packet": packet, "idempotency_key": str(uuid4())})
+
+    refresh(2)
+    assert _steps(store, identity)["steps"][0]["ownership"] == "other"
+    _as(store, "principal-b", contract.OPERATION_PROGRESS_V2, _progress_args(identity, item, 3, "completed"))
+    packet["blocker"]["checked_at"] = "2026-10-25T10:00:00Z"
+    packet["reason"] = "Refreshed observation."
+    refresh(4)
+    refresh(5)
+    assert _steps(store, identity)["steps"] == [
+        {"step_id": "check", "status": "completed", "ownership": "other", "event_revision": 4}]
+    with pytest.raises(ApplicationRejection) as exc:
+        _as(store, "principal-a", contract.OPERATION_PROGRESS_V2, _progress_args(identity, item, 6))
+    assert exc.value.code == "step-already-owned"
+
+
+def test_terminal_attestation_preserves_unsettled_progress(request_owner):
+    store, seed = request_owner
+    identity, item = _continuation_request(store, seed)
+    _as(store, "principal-b", contract.OPERATION_PROGRESS_V2, _progress_args(identity, item, 1, "uncertain"))
+    _resolve_continuation(store, identity, revision=2)
+    snapshot = _steps(store, identity)
+    assert snapshot["readiness"] == "closed"
+    assert snapshot["steps"] == [
+        {"step_id": "check", "status": "uncertain", "ownership": "other", "event_revision": 2}]
