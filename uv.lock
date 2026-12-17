@@ -903,7 +903,7 @@ wheels = [
 
 [[package]]
 name = "sprintctl"
-version = "0.31.4"
+version = "0.32.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
