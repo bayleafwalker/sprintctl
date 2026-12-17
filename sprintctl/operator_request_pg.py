@@ -174,6 +174,16 @@ def revise(cur: Any, store: Any, principal_id: str, workspace_id: str, args: Map
         raise RequestRefused("request-not-open", "only a live request may be revised")
     revision = _next_revision(expected)
     packet = args["packet"]
+    prior = row["packet"]
+    if isinstance(prior, str):
+        prior = json.loads(prior)
+    old = {step["step_id"]: step["instruction"] for step in prior["procedure"]["steps"]}
+    new = {step["step_id"]: step["instruction"] for step in packet["procedure"]["steps"]}
+    changed_execution = prior["execution"] != packet["execution"]
+    if old != new or changed_execution:
+        _require_settled_steps(cur, store, workspace_id, args["request_id"], principal_id)
+    # A routine refresh must not erase a start or invite a repeated effect.
+    changed_steps = [key for key in new if key in old and (changed_execution or old[key] != new[key])]
     packet_digest = _digest(packet)
     now = _now(cur)
     cur.execute(
@@ -182,7 +192,7 @@ def revise(cur: Any, store: Any, principal_id: str, workspace_id: str, args: Map
         (revision, json.dumps(packet), packet_digest, now, store.repo_id, workspace_id, args["request_id"]),
     )
     _event(cur, store, workspace_id, args["request_id"], revision, principal_id, "revised",
-           {"packet_digest": packet_digest}, now)
+           {"packet_digest": packet_digest, "changed_steps": changed_steps}, now)
     return {"request_id": args["request_id"], "revision": revision, "replayed": False}
 
 
@@ -275,6 +285,87 @@ def withdraw_dependant(cur: Any, store: Any, principal_id: str, workspace_id: st
     return {"request_id": args["request_id"], "revision": revision, "replayed": False}
 
 
+def _step_history(cur: Any, store: Any, workspace_id: str, request_id: str, principal_id: str) -> dict:
+    """Only explicit changes to step execution reset progress. Legacy revisions carry it forward."""
+    scope = (store.repo_id, workspace_id, request_id)
+    cur.execute(
+        """
+        WITH changes AS (
+            SELECT changed.step_id, max(revision) AS last_change
+            FROM operator_request_event,
+                 jsonb_array_elements_text(details->'changed_steps') AS changed(step_id)
+            WHERE repo_id=%s AND workspace_id=%s AND request_id=%s AND action='revised'
+            GROUP BY changed.step_id
+        ), progress AS (
+            SELECT revision, actor, details->>'step_id' AS step_id, details->>'status' AS status
+            FROM operator_request_event LEFT JOIN changes ON changes.step_id=details->>'step_id'
+            WHERE repo_id=%s AND workspace_id=%s AND request_id=%s AND action='step-progress'
+              AND revision > COALESCE(changes.last_change, 0)
+        )
+        SELECT DISTINCT ON (step_id) step_id, revision, actor, status,
+               min(actor) OVER step <> max(actor) OVER step AS mixed,
+               bool_or(status='completed') OVER step AS completed,
+               bool_or(status='uncertain') OVER step AS uncertain
+        FROM progress WINDOW step AS (PARTITION BY step_id)
+        ORDER BY step_id, revision DESC
+        """, (*scope, *scope),
+    )
+    result = {}
+    for event in cur.fetchall():
+        status = event["status"]
+        # Older writers allowed a start even after completion or ambiguity.
+        conflict = event["mixed"] or (
+            status != "completed" and (event["completed"] or (event["uncertain"] and status != "uncertain"))
+        )
+        result[event["step_id"]] = {
+            "status": "uncertain" if conflict else status,
+            "ownership": "conflict" if conflict else ("self" if event["actor"] == principal_id else "other"),
+            "event_revision": event["revision"],
+        }
+    return result
+
+
+def _require_settled_steps(cur: Any, store: Any, workspace_id: str, request_id: str, principal_id: str) -> None:
+    history = _step_history(cur, store, workspace_id, request_id, principal_id)
+    if any(step["status"] != "completed" for step in history.values()):
+        raise RequestRefused("step-unsettled", "reconcile unfinished progress before replacing the procedure")
+
+
+def steps(cur: Any, store: Any, principal_id: str, workspace_id: str, request_id: str) -> dict:
+    row = _request(cur, store, workspace_id, request_id)
+    if row is None:
+        raise RequestRefused("not-found", "no such request in this repository and workspace")
+    history = _step_history(cur, store, workspace_id, request_id, principal_id)
+    snapshot = _snapshot(cur, store, workspace_id, row, _now(cur))
+    if row["state"] not in {"open", "reported-performed", "verifying"}:
+        readiness = "closed"
+    elif not _sources_current(snapshot):
+        readiness = "needs-refresh"
+    else:
+        readiness = "open" if row["state"] == "open" else "reported"
+    initial = {"status": "unstarted", "ownership": "none", "event_revision": None}
+    return {
+        "request_id": request_id, "request_revision": row["revision"],
+        "material_revision": row["material_revision"], "readiness": readiness,
+        "steps": [{"step_id": step["step_id"], **history.get(step["step_id"], initial)}
+                  for step in snapshot["packet"]["procedure"]["steps"]],
+    }
+
+
+def _check_step_transition(previous: dict | None, status: str) -> None:
+    if previous is None:
+        # Legacy clients may report an observation without first recording a start.
+        return
+    if previous["ownership"] == "conflict":
+        raise RequestRefused("step-unsettled", "legacy progress requires manual reconciliation")
+    if previous["ownership"] != "self" or (status == "in-progress" and previous["status"] != "blocked"):
+        raise RequestRefused("step-already-owned", "step already recorded, refresh procedure progress")
+    if previous["status"] == "completed" or (
+        previous["status"] == "uncertain" and status != "completed"
+    ) or previous["status"] == status:
+        raise RequestRefused("step-transition-refused", "progress cannot repeat or reopen this step")
+
+
 def progress(cur: Any, store: Any, principal_id: str, workspace_id: str, args: Mapping[str, Any]) -> dict:
     row = _request(cur, store, workspace_id, args["request_id"], lock=True)
     if row is None:
@@ -300,8 +391,26 @@ def progress(cur: Any, store: Any, principal_id: str, workspace_id: str, args: M
     dependant = cur.fetchone()
     if dependant is None or dependant["state"] != "active":
         raise RequestRefused("dependant-not-active", "procedure progress requires an active dependant")
+    history = _step_history(cur, store, workspace_id, args["request_id"], principal_id)
+    previous = history.get(args["step_id"])
+    _check_step_transition(previous, args["status"])
+    if previous and previous["status"] in {"blocked", "uncertain"} and not args["note"].strip():
+        raise RequestRefused("invalid-arguments", "record the reconciliation before continuing this step")
+    starting = args["status"] == "in-progress"
+    if starting:
+        if row["state"] != "open":
+            raise RequestRefused("request-not-open", "do not start steps after a performed or partial report")
+        # Serialize starts with work-status changes across all active links.
+        cur.execute(
+            "SELECT w.id FROM work_item w JOIN operator_request_dependant d "
+            "ON d.repo_id=w.repo_id AND d.work_item_id=w.id "
+            "WHERE d.repo_id=%s AND d.workspace_id=%s AND d.request_id=%s AND d.state='active' "
+            "ORDER BY w.id FOR SHARE OF w", (store.repo_id, workspace_id, args["request_id"]),
+        )
     revision = _next_revision(current)
     now = _now(cur)
+    if starting and not _sources_current(_snapshot(cur, store, workspace_id, row, now)):
+        raise RequestRefused("request-needs-refresh", "refresh the request before starting a step")
     cur.execute(
         "UPDATE operator_request SET revision=%s,updated_at=%s WHERE repo_id=%s AND workspace_id=%s "
         "AND request_id=%s",
@@ -406,6 +515,7 @@ def supersede(cur: Any, store: Any, principal_id: str, workspace_id: str,
         })
     if row["state"] != "open":
         raise RequestRefused("request-not-open", "only an open request can be superseded")
+    _require_settled_steps(cur, store, workspace_id, args["request_id"], principal_id)
     cur.execute(
         "SELECT work_item_id,session_id,runtime_id FROM operator_request_dependant WHERE repo_id=%s "
         "AND workspace_id=%s AND request_id=%s AND state='active' ORDER BY work_item_id,session_id",

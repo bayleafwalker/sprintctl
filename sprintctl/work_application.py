@@ -2992,9 +2992,14 @@ class WorkApplication:
             raise ApplicationRejection("owner-capability-unavailable", "continuation receipts require schema30", 503)
 
         principal_id, workspace_id = _identity_binding(context)
-        if operation in {_operator_request_contract.OPERATION_DEFER, _operator_request_contract.OPERATION_DEFER_CLEAR,
-                         _operator_request_contract.OPERATION_ATTENTION}:
-            scope = "work:read" if operation == _operator_request_contract.OPERATION_ATTENTION else "work:evidence"
+        # Both descriptors share the owner ledger, including historical v1 retries.
+        if operation == _operator_request_contract.OPERATION_PROGRESS_V2:
+            operation = _operator_request_contract.OPERATION_PROGRESS
+        scoped_reads = {_operator_request_contract.OPERATION_ATTENTION, _operator_request_contract.OPERATION_STEPS}
+        if operation in scoped_reads | {_operator_request_contract.OPERATION_DEFER,
+                                        _operator_request_contract.OPERATION_DEFER_CLEAR,
+                                        _operator_request_contract.OPERATION_PROGRESS}:
+            scope = "work:read" if operation in scoped_reads else "work:evidence"
             if scope not in (getattr(context.identity, "authorities", None) or ()):
                 raise ApplicationRejection("authority-required", f"{operation} requires {scope}", 403)
         if (operation == _operator_request_contract.OPERATION_CONTINUATION_RECEIPT
@@ -3018,6 +3023,9 @@ class WorkApplication:
                     if operation == _operator_request_contract.OPERATION_CONTINUATION:
                         args = _operator_request_contract.get_arguments(arguments)
                         return storage.continuation(cur, snapshot, workspace_id, args["request_id"])
+                    if operation == _operator_request_contract.OPERATION_STEPS:
+                        args = _operator_request_contract.get_arguments(arguments)
+                        return storage.steps(cur, snapshot, principal_id, workspace_id, args["request_id"])
                     if operation == _operator_request_contract.OPERATION_ATTENTION:
                         args = _operator_request_contract.get_arguments(arguments)
                         return storage.attention(cur, snapshot, workspace_id, args["request_id"])

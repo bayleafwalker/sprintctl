@@ -1,0 +1,68 @@
+{
+  "schema_version": "test-context/v1",
+  "id": "sprintctl.operator-step-ownership",
+  "owner_repo": "sprintctl",
+  "subject": "Exclusive procedure step progress",
+  "contract_ref": {
+    "doc_id": "agentops/docs/plans/agentops/2026-10-18-operator-actions.md#lifecycle-and-invariants",
+    "revision": "git:0e9bc842deed7a5d16a86c5576455a7b11cd5398"
+  },
+  "source_of_truth": "Request row and immutable step events since each step's latest explicit execution change.",
+  "depth": 2,
+  "backends": [
+    "PostgreSQL"
+  ],
+  "actors": [
+    "principal-a",
+    "principal-b"
+  ],
+  "initial_state": [
+    "Open request with two active links and one unstarted step"
+  ],
+  "operations": [
+    {
+      "name": "progress",
+      "actors": "*",
+      "synchronization": "Separate connections meet at a barrier before the request row lock"
+    },
+    {
+      "name": "steps",
+      "actors": "*"
+    }
+  ],
+  "consistency": {
+    "target": "application-invariant",
+    "object": "One step in a scoped request across equivalent revisions"
+  },
+  "assumptions": {
+    "isolation": "Read committed writes and repeatable read snapshots",
+    "clock": "PostgreSQL owner clock"
+  },
+  "bounds": {
+    "concurrent_actors": 2,
+    "sessions": 2,
+    "legacy_events": 101
+  },
+  "invariants": [
+    "One accepted start per race",
+    "No takeover by changing the active link",
+    "Historical replay cannot reopen a step"
+  ],
+  "faults": [
+    "Duplicate start after reread",
+    "Lost start response",
+    "Event insertion failure",
+    "Conflicting historical actors",
+    "Expired or changed work"
+  ],
+  "oracles": [
+    "One new event and one revision conflict",
+    "Each principal sees the corresponding ownership",
+    "A rolled-back start leaves no progress"
+  ],
+  "implementation_anchors": [
+    "sprintctl/operator_request_pg.py:progress",
+    "sprintctl/operator_request_pg.py:steps",
+    "tests/test_operator_request_revision_pg.py:test_step_start_race_has_one_durable_owner"
+  ]
+}
