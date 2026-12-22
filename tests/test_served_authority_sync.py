@@ -244,15 +244,13 @@ def test_served_authority_reconcile_reports_retired_claim_rows_without_replay(
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["pending_after_served_high_water"] == []
-    assert payload["conflicts"] == [{
-        "event_id": retired.event_id,
-        "origin_seq": retired.origin_seq,
-        "reason": "local-event-type-unclassified",
-    }]
+    assert payload["conflicts"] == []
+    assert [(row["event_id"], row["event_type"]) for row in payload["retired"]] == [
+        (retired.event_id, "claim.renew")
+    ]
 
     applied = runner.invoke(cli, ["authority", "reconcile", "--apply", "--json"])
-    assert applied.exit_code == 1
-    assert "has conflicts; no local receipts were written" in applied.output
+    assert applied.exit_code == 0, applied.output
     assert not cli_module._authority_config.is_terminal_authority_decision(
         _rollout_paths(tmp_path), event_id=retired.event_id
     )

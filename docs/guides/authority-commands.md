@@ -167,6 +167,18 @@ recorded as `absent-from-served-ledger` and is never replayed. It does not
 rewrite a local outbox, advance or rewind a served cursor, or invent a served
 decision. Preserve the JSON audit output with the incident record.
 
+Local commands of a retired type (such as `claim.renew`) are listed under
+`retired`, with their position relative to the served high-water. They are never
+sent or settled, and they do not stop `--apply` from settling current records.
+`blocks_stream: true` marks the one the served cursor expects next. It can never
+be admitted, so close that stream with `authority quarantine`, then start a fresh
+one with `authority rollover`. A type that was never valid stays a conflict
+(`local-event-type-unclassified`).
+
+When an earlier local request blocks `item status` or `sprint status`, the error
+names the blocking sequence. Repeating the command cannot succeed until that
+sequence is resolved.
+
 The producer outbox fingerprint and served ingestion fingerprint are distinct
 integrity domains. Compare canonical record content through `reconcile`, not
 their separately stored `record_sha256` columns.

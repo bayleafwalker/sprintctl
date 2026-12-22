@@ -270,14 +270,19 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
     except (TypeError, ValueError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
-    decision = _run_served(
-        "sprint status",
-        _served.lifecycle_arbitrate,
-        config.served_profile,
-        repo_id=config.repo_id,
-        record=_served_record_argument(durable),
-        resolved_context=context,
-    )
+    try:
+        decision = _served.lifecycle_arbitrate(
+            config.served_profile, repo_id=config.repo_id,
+            record=_served_record_argument(durable),
+        )
+    except Exception as exc:
+        blocker = _served_stream_blocker(rollout_paths.outbox_path, durable, exc)
+        click.echo(
+            f"Error: served sprint status failed: {_served_failure_detail(exc)}"
+            + (f"\n{blocker}" if blocker else "")
+            + f"\n{_render_resolved_context(context)}", err=True,
+        )
+        sys.exit(1)
     if decision["outcome"] != "accepted":
         click.echo(
             f"Error: {decision.get('reason_code')}: {decision.get('reason_detail')}",
@@ -1603,11 +1608,14 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
             record=_served_record_argument(durable),
         )
     except Exception as exc:
+        advice = _served_stream_blocker(rollout_paths.outbox_path, durable, exc) or (
+            "Retry this exact command with the original durable request; "
+            "do not mint a new request."
+        )
         click.echo(
             "Error: served item status failed after preserving durable authority request "
             f"{durable.event_id} (origin stream {durable.origin_stream_id}, "
-            f"sequence {durable.origin_seq}): {exc}. Retry this exact command with "
-            "the original durable request; do not mint a new request.", err=True,
+            f"sequence {durable.origin_seq}): {exc}. {advice}", err=True,
         )
         sys.exit(1)
     _authority_config.mark_terminal_authority_decision(

@@ -624,6 +624,49 @@ def _find_pending_served_item_status_record(
 
 
 
+_SERVED_SEQUENCE_GAP = re.compile(r"expected sequence (\d+), received (\d+)")
+
+
+def _served_stream_blocker(
+    outbox_path: Path, durable: _outbox.OutboxRecord, exc: Exception
+) -> str | None:
+    """Explain a served sequence gap that an earlier local record causes.
+
+    The served rejection reaches the client as text only, so the expected
+    sequence is read from it.  Returns ``None`` for any other failure,
+    including a gap reported for a different record: only then can repeating
+    the same command succeed.
+    """
+    gap = _SERVED_SEQUENCE_GAP.search(str(exc))
+    if gap is None:
+        return None
+    expected, received = int(gap[1]), int(gap[2])
+    if received != durable.origin_seq or expected >= received:
+        return None
+    producer = _outbox.open_outbox(outbox_path)
+    try:
+        blocker = next(
+            (r for r in _outbox.list_records(producer)
+             if r.origin_stream_id == durable.origin_stream_id and r.origin_seq == expected),
+            None,
+        )
+    finally:
+        producer.close()
+    advice = "Run 'sprintctl authority reconcile --json' to diagnose it"
+    if blocker is None:
+        described = "no local record found"
+    elif blocker.record_class == _outbox.OBSERVATION:
+        described = f"{blocker.event_type} observation {blocker.event_id}"
+        advice = "Run 'sprintctl authority sync --json' to upload it"
+    else:
+        retired = "retired " if blocker.event_type in _contracts.RETIRED_RECORD_TYPE_CLASSES else ""
+        described = f"{retired}{blocker.event_type} request {blocker.event_id}"
+    return (
+        f"The local authority stream is blocked at sequence {expected} ({described}). "
+        f"Repeating this command cannot succeed until that is resolved. {advice}."
+    )
+
+
 def _authority_rollout_status() -> _authority_config.AuthorityCommandStatus:
     try:
         return _authority_config.authority_command_status(cwd=Path.cwd())
@@ -881,6 +924,10 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     receipts: served decisions settle matching commands; an old local sequence
     below the served stream high-water but absent from that ledger is marked as
     absent, so it cannot block newer served work forever.
+
+    Records of a retired type are listed under ``retired`` and nothing else:
+    they are never settled, even when the served ledger decided them, and they
+    do not stop ``--apply`` from settling current records.
     """
     config = _served_config_or_none(obj)
     if config is None:
@@ -961,11 +1008,27 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     absent: list[_outbox.OutboxRecord] = []
     conflicts: list[dict[str, object]] = []
     pending: list[_outbox.OutboxRecord] = []
+    retired: list[dict[str, object]] = []
     for record in local:
         # The outbox is immutable, so installations upgraded after live claim
         # commands were retired can still contain their old rows.  Those rows
         # must remain auditable, but reconciliation cannot fingerprint them as
         # current authority commands or turn them into pending replay work.
+        if _contracts.RETIRED_RECORD_TYPE_CLASSES.get(record.event_type) == record.record_class:
+            high_water = remote_high_water.get(record.origin_stream_id, 0)
+            if record.event_id in remote_by_event:
+                position = "in-served-ledger"
+            elif record.origin_seq <= high_water:
+                position = "below-served-high-water"
+            else:
+                position = "after-served-high-water"
+            retired.append({
+                "event_id": record.event_id, "origin_stream_id": record.origin_stream_id,
+                "origin_seq": record.origin_seq, "event_type": record.event_type,
+                "served_position": position,
+                "blocks_stream": record.origin_seq == high_water + 1,
+            })
+            continue
         try:
             classified = _contracts.record_class_for_type(record.event_type).value
         except ValueError:
@@ -984,6 +1047,12 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                 pending.append(record)
             continue
         remote_record, offset = remote
+        if remote_record.event_type not in _contracts.SPRINTCTL_RECORD_TYPE_CLASSES:
+            # The local type is current, so the two records cannot match, and
+            # an unclassified served type has no canonical fingerprint.
+            conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                              "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
+            continue
         local_hash = _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256
         remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
         if local_hash != remote_hash:
@@ -1028,6 +1097,7 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                                        for r in absent],
         "pending_after_served_high_water": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
                                               for r in pending],
+        "retired": retired,
         "conflicts": conflicts,
         "applied_confirmed": applied_confirmed,
         "applied_absent": applied_absent,
@@ -1037,7 +1107,15 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     else:
         click.echo("Served-authoritative reconciliation: "
                    f"{len(confirmed)} confirmed, {len(absent)} absent, "
-                   f"{len(pending)} pending, {len(conflicts)} conflicts.")
+                   f"{len(pending)} pending, {len(retired)} retired, "
+                   f"{len(conflicts)} conflicts.")
+        for row in retired:
+            click.echo(f"  sequence {row['origin_seq']}: retired {row['event_type']} "
+                       f"({row['event_id']}), {row['served_position']}")
+            if row["blocks_stream"]:
+                click.echo("    This record blocks the stream and can never be sent. Close stream "
+                           f"{row['origin_stream_id']} with 'sprintctl authority quarantine', "
+                           "then 'sprintctl authority rollover'.")
 
 
 @authority_commands.command("quarantine")
