@@ -204,6 +204,9 @@ it if it is there.
 Rollover copies the whole outbox to
 `.sprintctl/authority-command-outbox.<stream>.quarantined.db`, then starts a new
 stream in the live file. A producer that was waiting appends to the new stream.
+An existing archive is never replaced: an identical one from an interrupted run is
+kept, and a different one stops rollover. Rollover also stops if another process,
+such as sprintctl 0.32.0 or older, replaces the live file while it runs.
 Pending native evidence, reserve and proposal requests are not part of the
 stream and stay queued.
 
@@ -212,6 +215,9 @@ not hold (`observations_missing_from_served_ledger`).
 
 `sync` never sends a batch across a record that cannot be sent. If that record
 blocks the stream, `sync` delivers everything before it, names it and exits 1.
+The server also refuses an observation recorded as another actor
+(`event observation add --actor`). `sync` sends the records around it, and
+`reconcile` names it (`foreign-actor`) if it blocks the stream.
 
 `item status` and `sprint status` record no new request while the stream is known
 to be stuck. The error names the blocking sequence and the next command. If the

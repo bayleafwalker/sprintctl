@@ -89,6 +89,10 @@ def _serve(monkeypatch, *, records=(), decisions=(), high_water=None):
         lambda *args, **kwargs: {"decisions": list(decisions)},
     )
 
+    monkeypatch.setattr(
+        cli_module._served, "identity_current", lambda *args, **kwargs: {"actor": "worker"}
+    )
+
     def refuse_write(*args, **kwargs):
         raise AssertionError("reconcile must never send a record")
 
@@ -373,11 +377,11 @@ def test_status_change_names_a_current_record_blocking_the_stream(
     assert command in result.output
 
 
-def _append_note(tmp_path):
+def _append_note(tmp_path, actor="worker"):
     producer = _open_producer(tmp_path)
     try:
         return outbox.append_observation(
-            producer, event_type="note.recorded", actor="worker", payload={"text": "x"}
+            producer, event_type="note.recorded", actor=actor, payload={"text": "x"}
         )
     finally:
         producer.close()

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -636,7 +637,7 @@ def _read_local_stream(paths) -> tuple[list[_outbox.OutboxRecord], dict[str, str
 
 
 def _served_stream_blocker(
-    paths, durable: _outbox.OutboxRecord, exc: Exception
+    paths, durable: _outbox.OutboxRecord, exc: Exception, actor: str | None = None,
 ) -> str | None:
     """Explain a served sequence gap that an earlier local record causes.
 
@@ -649,7 +650,7 @@ def _served_stream_blocker(
         return None
     records, receipts = _read_local_stream(paths)
     blocker = _recovery.stream_blocker(
-        records, receipts, durable.origin_stream_id, expected - 1
+        records, receipts, durable.origin_stream_id, expected - 1, actor
     )
     if blocker is None:
         return None
@@ -685,7 +686,7 @@ def _stream_blocked_message(records, receipts, blocker: dict[str, object]) -> st
 
 
 def _known_stream_blocker(
-    config, paths, durable: _outbox.OutboxRecord | None
+    config, paths, durable: _outbox.OutboxRecord | None, actor: str,
 ) -> str | None:
     """Return why a status request cannot be admitted, before one is minted.
 
@@ -697,7 +698,7 @@ def _known_stream_blocker(
     records, receipts = _read_local_stream(paths)
     stuck = [
         r for r in records
-        if _recovery.record_state(r, receipts) not in {"sendable", "settled"}
+        if _recovery.record_state(r, receipts, actor) not in {"sendable", "settled"}
         and (durable is None or (r.origin_stream_id == durable.origin_stream_id
                                  and r.origin_seq < durable.origin_seq))
     ]
@@ -718,7 +719,7 @@ def _known_stream_blocker(
     if stuck[-1].origin_seq <= high_water:
         return None
     blocker = _recovery.stream_blocker(
-        records, receipts, stuck[-1].origin_stream_id, high_water
+        records, receipts, stuck[-1].origin_stream_id, high_water, actor
     )
     return None if blocker is None else _stream_blocked_message(records, receipts, blocker)
 
@@ -1152,9 +1153,22 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     undelivered: list[dict[str, object]] = []
     stream_conflicts: list[dict[str, object]] = []
     conflicting = {row["event_id"] for row in conflicts}
+    actor = None
+    if any(r.record_class == _outbox.OBSERVATION
+           and r.origin_seq > remote_high_water.get(r.origin_stream_id, 0) for r in records):
+        # Only an unsent observation depends on who this profile is.
+        try:
+            actor = _served.identity_current(
+                config.served_profile, repo_id=config.repo_id
+            )["actor"]
+        except Exception as exc:  # noqa: BLE001 - the ledger audit stands without it
+            click.echo(
+                f"Note: the served identity could not be read ({_served_failure_detail(exc)}); "
+                "observations recorded as another actor are not detected.", err=True,
+            )
     for stream_id in dict.fromkeys(r.origin_stream_id for r in records):
         high_water = remote_high_water.get(stream_id, 0)
-        blocker = _recovery.stream_blocker(records, receipts, stream_id, high_water)
+        blocker = _recovery.stream_blocker(records, receipts, stream_id, high_water, actor)
         if blocker is None:
             continue
         stream_blockers.append(blocker)
@@ -1390,11 +1404,14 @@ def authority_rollover(
         rows = _recovery.undelivered_rows(records, receipts, stream_id)
         return stream_id, commands, rows, _recovery.acknowledgement("rollover", stream_id, rows)
 
-    producer = _outbox.open_outbox(paths.outbox_path)
     try:
-        origin_stream_id, records, undelivered, digest = inspect(producer)
-    finally:
-        producer.close()
+        with closing(_outbox.open_outbox(paths.outbox_path)) as producer:
+            origin_stream_id, records, undelivered, digest = inspect(producer)
+    except (OSError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"could not read the outbox ({exc}); nothing was changed. "
+            "It is safe to run rollover again."
+        ) from exc
     archive = paths.state_dir / f"authority-command-outbox.{origin_stream_id}.quarantined.db"
     if apply_changes:
         def verify(conn) -> None:
@@ -1620,14 +1637,14 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
     (``_canonical_authority_payload`` in contracts.py), so that gap is now
     unreachable and ``pending_command_event_ids`` is always empty here.
 
-    Note on actor identity: the server rejects any record -- observation or
-    command -- whose ``actor`` does not match the authenticated served
-    identity (``_validate_record`` in application.py). An observation
-    durably recorded via ``event observation add --actor`` under a mismatched
-    actor is therefore permanently unflushable through served sync: every
-    retry hits the same ``actor-mismatch`` rejection forever. This is known,
-    accepted behavior for #1195 Group C -- not something this sync path
-    attempts to detect or repair.
+    Note on actor identity: the server refuses a whole batch if it holds an
+    observation whose ``actor`` is not the authenticated served identity
+    (``_validate_record`` in work_application.py).  Such an observation, e.g.
+    from ``event observation add --actor``, can never be sent by this profile.
+    When that happens this path sends the records around it.  If the served
+    cursor has not passed it, e.g. under an earlier identity, it is reported under
+    ``foreign_actor_event_ids`` and exits 1; ``authority reconcile`` names it if
+    it blocks the stream.
     """
     resolved_context = _resolved_context(config)
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
@@ -1680,6 +1697,8 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
     uploaded_observation_count = 0
     decisions: list[dict[str, object]] = []
     blocked_message = None
+    actor: str | None = None
+    foreign: list[_outbox.OutboxRecord] = []
     cursor_notes: list[str] = []
     chunks = [
         segment[start : start + batch_size]
@@ -1695,6 +1714,27 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
                 idempotency_key=_application.batch_idempotency_key(chunk),
             )
         except Exception as exc:  # noqa: BLE001 - surface any served-mode failure uniformly
+            if actor is None and "actor" in str(exc):
+                # One foreign observation refuses its whole batch.  Send what
+                # is before and after it separately.
+                actor = _run_served(
+                    "authority sync", _served.identity_current, config.served_profile,
+                    repo_id=config.repo_id, resolved_context=resolved_context,
+                )["actor"]
+                remaining, chunks = [chunk, *chunks], []
+                for candidate in remaining:
+                    part: list[_outbox.OutboxRecord] = []
+                    for record in candidate:
+                        if _recovery.record_state(record, receipts, actor) != "foreign-actor":
+                            part.append(record)
+                            continue
+                        foreign.append(record)
+                        chunks.append(part)
+                        part = []
+                    chunks.append(part)
+                chunks = [part for part in chunks if part]
+                if foreign:
+                    continue
             passed = _recovery.cursor_past(str(exc), chunk)
             if passed is not None:
                 # The served cursor covers a record its ledger does not hold.
@@ -1713,7 +1753,7 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
             refused = next(
                 (r for r in chunk if _recovery.expected_sequence(str(exc), r) is not None), chunk[0]
             )
-            blocked_message = _served_stream_blocker(rollout_paths, refused, exc)
+            blocked_message = _served_stream_blocker(rollout_paths, refused, exc, actor)
             if blocked_message is None:
                 click.echo(
                     f"Error: served authority sync failed: {_served_failure_detail(exc)}\n"
@@ -1769,6 +1809,21 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         "pending_reserve_request_ids": reserve_pending,
         "pending_proposal_request_ids": proposal_pending,
     }
+    if foreign:
+        # Those the cursor already covers block nothing, e.g. observations
+        # delivered before this profile changed identity.
+        cursors = _run_served(
+            "authority sync", _served.read_records, config.served_profile, after_offset=0,
+            limit=1, repo_id=config.repo_id, resolved_context=resolved_context,
+        )["stream_high_water"]
+        foreign = [r for r in foreign if r.origin_seq > cursors.get(r.origin_stream_id, 0)]
+    if foreign:
+        payload["foreign_actor_event_ids"] = [record.event_id for record in foreign]
+        cursor_notes.append(
+            f"{len(foreign)} observation(s) recorded as another actor than {actor!r} were not sent; "
+            f"the server refuses them. First: sequence {foreign[0].origin_seq}, recorded as "
+            f"{foreign[0].actor!r}. Run '{_recovery.RECONCILE}'."
+        )
     if blocked_message is not None:
         payload["stream_blocked"] = True
     if native_status_error is not None:
@@ -1809,6 +1864,7 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         click.echo(f"Note: {note}", err=True)
     if blocked_message is not None:
         click.echo(f"Error: authority sync stopped before the end of the outbox.\n{blocked_message}", err=True)
+    if blocked_message is not None or foreign:
         sys.exit(1)
 
 

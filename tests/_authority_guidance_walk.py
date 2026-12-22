@@ -32,6 +32,8 @@ def _records(path, *kinds):
             result.append(_append_note(path))
         elif kind == "move":
             result.append(_transition(path, number))
+        elif kind == "foreign-note":
+            result.append(_append_note(path, actor="somebody-else"))
         elif kind == "note?":
             result.append(_append_historical(path, "note.invented", observation=True))
         else:
@@ -60,6 +62,10 @@ STUCK_STATES = {
     "ledger-lost-request": (["move", "note"], 1, []),
     "ledger-lost-observation": (["note", "move", "note"], 1, []),
     "ledger-lost-before-unknown": (["move", "claim.invented", "note"], 2, []),
+    "foreign-actor-first": (["foreign-note", "note"], 0, []),
+    "foreign-actor-alone": (["foreign-note"], 0, []),
+    "foreign-actor-between": (["note", "foreign-note", "move"], 0, []),
+    "foreign-actor-then-retired": (["foreign-note", "claim.renew", "note"], 0, []),
     "ledger-reset": (["move=accepted", "note"], 0, []),
 }
 
@@ -95,6 +101,10 @@ class FakeServer:
     def batch_apply(self, *_args, records, **_kwargs):
         if any(r["event_type"] not in SUPPORTED_BATCH_TYPES for r in records):
             raise RuntimeError("record-type-not-allowed")
+        if any(r["record_class"] == "observation" and r["actor"] != "worker" for r in records):
+            raise RuntimeError(
+                "actor-mismatch: record actor must match the authenticated identity"
+            )
         saved = (list(self.ledger), dict(self.high_water))
         results = []
         try:

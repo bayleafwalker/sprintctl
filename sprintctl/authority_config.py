@@ -374,6 +374,11 @@ def archive_terminal_authority_outbox(
     the live outbox, so no append can fall between the check and the change.
     ``verify`` must prove every authority command has a terminal local receipt.
     Native intake requests are not part of the stream and stay in the live file.
+
+    Sprintctl 0.32.0 and older renames the live file instead, without taking the
+    lock.  The path is therefore checked before every step that relies on it, an
+    existing archive is never replaced, and the copy is kept until the published
+    archive is known to hold the records.
     """
     if not isinstance(reason, str) or not reason.strip():
         raise AuthorityCommandConfigError("authority stream rollover requires a non-empty reason")
@@ -381,73 +386,140 @@ def archive_terminal_authority_outbox(
     source = paths.outbox_path
     if not source.exists():
         raise AuthorityCommandConfigError("authority outbox does not exist")
-    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     archive = paths.state_dir / f"authority-command-outbox.{canonical_stream}.quarantined.db"
-    manifest = paths.state_dir / f"authority-command-outbox.{canonical_stream}.rollover.json"
-    conn = outbox.open_outbox(source)
+    clearing = False
+    conn = copy = None
+    opened = _file_identity(source)
     try:
+        conn = outbox.open_outbox(source)
         conn.execute("BEGIN IMMEDIATE")
+        _require_same_file(source, opened, archive)
         if outbox.get_origin_stream_id(conn) != canonical_stream:
             raise AuthorityCommandConfigError("the authority stream changed; nothing was archived")
         if verify is not None:
             verify(conn)
-        if archive.exists() and not _is_interrupted_archive(archive, conn):
-            raise AuthorityCommandConfigError(f"authority outbox archive already exists: {archive}")
-        _copy_database(source, archive)
-        payload = json.dumps({
-            "origin_stream_id": canonical_stream,
-            "archived_outbox": archive.name,
-            "reason": reason.strip(),
-        }, sort_keys=True) + "\n"
-        fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{manifest.name}.", dir=paths.state_dir, text=True
-        )
-        temporary = Path(temporary_name)
+        fd, copy_name = tempfile.mkstemp(prefix=f".{archive.name}.", dir=paths.state_dir)
+        os.close(fd)
+        copy = Path(copy_name)
+        _require_same_file(source, opened, archive)
+        _copy_database(source, copy)
+        _require_same_file(source, opened, archive)
+        if not _is_interrupted_archive(copy, conn):
+            raise AuthorityCommandConfigError(
+                "the archive copy does not match the outbox; nothing was changed"
+            )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload); handle.flush(); os.fsync(handle.fileno())
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, manifest)
-        finally:
-            temporary.unlink(missing_ok=True)
+            os.link(copy, archive)
+        except FileExistsError:
+            if not _is_interrupted_archive(archive, conn):
+                raise AuthorityCommandConfigError(
+                    f"{archive} already exists and differs from the live outbox. Neither file was "
+                    "changed. Move the archive to another name to keep it, then run rollover again."
+                ) from None
+        _write_rollover_manifest(paths, archive, canonical_stream, reason)
         _sync_directory(paths.state_dir)
+        clearing = True
         outbox.start_fresh_stream(conn)
+        _require_same_file(source, opened, archive)
         conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    finally:
+        # Closing writes the change into the file itself, wherever it now is.
         conn.close()
+        if not _is_interrupted_archive(archive, copy):
+            # An older rollover renamed the live file in the last instant.
+            kept = Path(f"{copy_name}.kept.db")
+            os.link(copy, kept)
+            raise AuthorityCommandConfigError(
+                f"another rollover replaced {archive} at the same moment. "
+                f"Every record of the old stream is in {kept}."
+            )
+    except (OSError, sqlite3.Error) as exc:
+        if not clearing:
+            _require_same_file(source, opened, archive)
+        raise AuthorityCommandConfigError(
+            f"rollover did not finish ({exc}). "
+            + (f"Every record is in {archive}. " if clearing else "The live outbox was not changed. ")
+            + "It is safe to run rollover again."
+        ) from exc
+    finally:
+        # Closing discards an uncommitted transaction.
+        if conn is not None:
+            conn.close()
+        if copy is not None:
+            copy.unlink(missing_ok=True)
     return archive
 
 
-def _is_interrupted_archive(archive: Path, conn: sqlite3.Connection) -> bool:
-    """True if the live outbox still holds everything an earlier archive has."""
-    live = {row["event_id"] for row in conn.execute("SELECT event_id FROM outbox_record")}
+def _file_identity(path: Path) -> tuple[int, int] | None:
     try:
-        with closing(sqlite3.connect(f"{archive.resolve().as_uri()}?mode=ro", uri=True)) as old:
-            return all(row[0] in live for row in old.execute("SELECT event_id FROM outbox_record"))
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _require_same_file(source: Path, opened: tuple[int, int] | None, archive: Path) -> None:
+    if opened is None or _file_identity(source) != opened:
+        raise AuthorityCommandConfigError(
+            f"another process replaced {source} during this rollover, probably an older sprintctl "
+            f"rolling it over. This command changed nothing; look for the records in {archive}."
+        )
+
+
+def _outbox_rows(database: Path | sqlite3.Connection) -> list[tuple]:
+    """Return the complete stream and record rows of an outbox."""
+    if isinstance(database, Path):
+        uri = f"{database.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            return _outbox_rows(conn)
+    return [
+        tuple(row)
+        for query in (
+            "SELECT * FROM outbox_stream",
+            "SELECT * FROM outbox_record ORDER BY origin_stream_id, origin_seq",
+        )
+        for row in database.execute(query)
+    ]
+
+
+def _is_interrupted_archive(archive: Path, original: Path | sqlite3.Connection) -> bool:
+    """True if the archive holds exactly the records of the original."""
+    try:
+        return _outbox_rows(archive) == _outbox_rows(original)
     except sqlite3.Error:
         return False
 
 
 def _copy_database(source: Path, destination: Path) -> None:
     """Durably copy the committed content of a database that is locked for writing."""
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
-    os.close(fd)
+    with (
+        closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as reader,
+        closing(sqlite3.connect(str(destination))) as writer,
+    ):
+        reader.backup(writer)
+        # One self-contained file: nothing left in a write-ahead log.
+        writer.execute("PRAGMA journal_mode = DELETE")
+    with destination.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _write_rollover_manifest(
+    paths: AuthorityCommandPaths, archive: Path, stream_id: str, reason: str
+) -> None:
+    manifest = paths.state_dir / f"authority-command-outbox.{stream_id}.rollover.json"
+    payload = json.dumps({
+        "origin_stream_id": stream_id,
+        "archived_outbox": archive.name,
+        "reason": reason.strip(),
+    }, sort_keys=True) + "\n"
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{manifest.name}.", dir=paths.state_dir, text=True
+    )
     temporary = Path(temporary_name)
     try:
-        with (
-            closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as reader,
-            closing(sqlite3.connect(str(temporary))) as writer,
-        ):
-            reader.backup(writer)
-            # One self-contained file: nothing left in a write-ahead log.
-            writer.execute("PRAGMA journal_mode = DELETE")
-        with temporary.open("rb") as handle:
-            os.fsync(handle.fileno())
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload); handle.flush(); os.fsync(handle.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, destination)
+        os.replace(temporary, manifest)
     finally:
         temporary.unlink(missing_ok=True)
 

@@ -41,6 +41,43 @@ def test_following_the_printed_guidance_unblocks_the_stream(
     assert result.exit_code == 0, result.output
 
 
+def test_sync_and_reconcile_name_an_observation_by_another_actor(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    note, foreign, _last = _records(tmp_path, "note", "foreign-note", "note")
+    server = FakeServer()
+    server.install(monkeypatch)
+
+    result = runner.invoke(cli, ["authority", "sync", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["foreign_actor_event_ids"] == [foreign.event_id]
+    assert [r["event_id"] for r in server.ledger] == [note.event_id]
+
+    [blocker] = json.loads(
+        runner.invoke(cli, ["authority", "reconcile", "--json"]).stdout
+    )["stream_blockers"]
+    assert (blocker["origin_seq"], blocker["state"]) == (2, "foreign-actor")
+    assert "recorded as 'somebody-else'" in blocker["description"]
+
+    result = runner.invoke(cli, ITEM_STATUS)
+    assert "no new request was recorded" in result.output
+    assert "somebody-else" in result.output
+
+
+def test_an_observation_delivered_under_an_earlier_identity_is_no_blocker(
+    runner, tmp_path, monkeypatch
+):
+    _configure_served_repo(tmp_path, monkeypatch)
+    records = _records(tmp_path, "foreign-note", "note")
+    server = FakeServer()
+    server.preload(records, 1, [0])
+    server.install(monkeypatch)
+
+    result = runner.invoke(cli, ["authority", "sync", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "foreign_actor_event_ids" not in json.loads(result.stdout)
+    assert [r["event_id"] for r in server.ledger] == [r.event_id for r in records]
+
+
 def test_plain_sync_delivers_everything_before_a_stuck_record(runner, tmp_path, monkeypatch):
     _configure_served_repo(tmp_path, monkeypatch)
     records = _records(tmp_path, "note", "move", "note", "claim.renew", "note")

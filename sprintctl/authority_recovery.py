@@ -75,18 +75,28 @@ def read_receipts(paths, records: Sequence[outbox.OutboxRecord]) -> dict[str, st
     return receipts
 
 
-def record_state(record: outbox.OutboxRecord, receipts: dict[str, str]) -> str:
-    """Return ``sendable``, ``settled``, ``quarantined`` or why the type cannot be sent."""
+def record_state(
+    record: outbox.OutboxRecord, receipts: dict[str, str], actor: str | None = None,
+) -> str:
+    """Return ``sendable``, ``settled``, ``quarantined`` or why it cannot be sent.
+
+    ``actor`` is the served identity, if known.  The authority refuses another
+    actor's observation outright; it decides another actor's command.
+    """
     outcome = receipts.get(record.event_id)
     if outcome is not None:
         return "quarantined" if outcome == _QUARANTINED else "settled"
     status = type_status(record)
-    return "sendable" if status == "current" else status
+    if status != "current":
+        return status
+    if actor is not None and record.record_class == outbox.OBSERVATION and record.actor != actor:
+        return "foreign-actor"
+    return "sendable"
 
 
 def stream_blocker(
     records: Sequence[outbox.OutboxRecord], receipts: dict[str, str],
-    stream_id: str, high_water: int,
+    stream_id: str, high_water: int, actor: str | None = None,
 ) -> dict[str, object] | None:
     """Describe the record the served cursor needs next, or ``None`` if there is none.
 
@@ -99,17 +109,17 @@ def stream_blocker(
         return None
     first = min(waiting, key=lambda r: r.origin_seq)
     stuck = min(
-        (r for r in waiting if record_state(r, receipts) != "sendable"),
+        (r for r in waiting if record_state(r, receipts, actor) != "sendable"),
         key=lambda r: r.origin_seq, default=None,
     )
     result: dict[str, object] = {
         "origin_stream_id": stream_id, "origin_seq": first.origin_seq,
         "event_id": first.event_id, "event_type": first.event_type,
-        "record_class": first.record_class, "state": record_state(first, receipts),
+        "record_class": first.record_class, "state": record_state(first, receipts, actor),
         "blocked": stuck is not None,
         "undeliverable_seq": None if stuck is None else stuck.origin_seq,
         "undeliverable_event_id": None if stuck is None else stuck.event_id,
-        "undeliverable_description": None if stuck is None else _describe(stuck, receipts),
+        "undeliverable_description": None if stuck is None else _describe(stuck, receipts, actor),
     }
     if first.origin_seq != high_water + 1:
         result.update(
@@ -117,15 +127,20 @@ def stream_blocker(
             state="missing", blocked=True,
         )
     result["description"] = (
-        "no local record found" if result["state"] == "missing" else _describe(first, receipts)
+        "no local record found" if result["state"] == "missing" else _describe(first, receipts, actor)
     )
     result["next_commands"] = _next_commands(stream, receipts, str(result["state"]), stream_id)
     return result
 
 
-def _describe(record: outbox.OutboxRecord, receipts: dict[str, str]) -> str:
+def _describe(
+    record: outbox.OutboxRecord, receipts: dict[str, str], actor: str | None
+) -> str:
     kind = "observation" if record.record_class == outbox.OBSERVATION else "request"
-    state = record_state(record, receipts)
+    state = record_state(record, receipts, actor)
+    if state == "foreign-actor":
+        return (f"{record.event_type} {kind} {record.event_id} recorded as {record.actor!r}, "
+                f"but the server only accepts observations by {actor!r} here")
     prefix = {"sendable": "unsent "}.get(state, f"{state} ")
     return f"{prefix}{record.event_type} {kind} {record.event_id}"
 
@@ -257,7 +272,8 @@ def _reissue(record: outbox.OutboxRecord, status: str, delivery: str) -> str:
     if status not in {"current", "unsupported"}:
         return f"cannot be reissued: its type is {status}"
     if record.record_class == outbox.OBSERVATION:
-        return "record the observation again after rollover; its payload stays in the archived outbox"
+        return ("record the observation again after rollover, as the served identity; "
+                "its payload stays in the archived outbox")
     target = shlex.quote(str(_refs(record).get("aggregate_id")))
     body = _body(record)
     if record.event_type in {"item.transition", "item.done"}:
