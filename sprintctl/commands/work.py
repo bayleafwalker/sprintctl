@@ -253,8 +253,15 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
     current = sprint["status"]
     record_type = "sprint.activate" if new_status == "active" else "sprint.close"
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
+    basis_revision = _authority.sprint_revision(sprint)
+    # An unresolved request for this exact change is sent again, not repeated.
+    durable = _find_pending_served_status_record(
+        rollout_paths.outbox_path, record_type=record_type, aggregate_id=sprint_id,
+        to_status=None, aggregate_uuid=sprint["aggregate_uuid"], basis_revision=basis_revision,
+    )
+    _refuse_blocked_stream("sprint status", config, rollout_paths, durable, actor, context)
     try:
-        durable = _mint_authority_command_record(
+        durable = durable or _mint_authority_command_record(
             record_type=record_type,
             actor=actor,
             refs={
@@ -264,19 +271,27 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
                 "aggregate_id": sprint_id,
             },
             payload={},
-            basis_revision=_authority.sprint_revision(sprint),
+            basis_revision=basis_revision,
             outbox_path=rollout_paths.outbox_path,
         )
     except (TypeError, ValueError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
-    decision = _run_served(
-        "sprint status",
-        _served.lifecycle_arbitrate,
-        config.served_profile,
-        repo_id=config.repo_id,
-        record=_served_record_argument(durable),
-        resolved_context=context,
+    try:
+        decision = _served.lifecycle_arbitrate(
+            config.served_profile, repo_id=config.repo_id,
+            record=_served_record_argument(durable),
+        )
+    except Exception as exc:
+        blocker = _served_stream_blocker(rollout_paths, durable, exc, actor)
+        click.echo(
+            f"Error: served sprint status failed: {_served_failure_detail(exc)}"
+            + (f"\n{blocker}" if blocker else "")
+            + f"\n{_render_resolved_context(context)}", err=True,
+        )
+        sys.exit(1)
+    _authority_config.mark_terminal_authority_decision(
+        rollout_paths, event_id=durable.event_id, outcome=decision["outcome"]
     )
     if decision["outcome"] != "accepted":
         click.echo(
@@ -1546,15 +1561,27 @@ def item_note(
     click.echo(f"Recorded note #{eid} ({note_type}) on item #{item_id}: {summary}")
 
 
+def _refuse_blocked_stream(operation, config, rollout_paths, durable, actor, context) -> None:
+    """Exit before minting or sending a request that the stream cannot carry."""
+    blocker = _known_stream_blocker(config, rollout_paths, durable, actor)
+    if blocker is None:
+        return
+    click.echo(
+        f"Error: served {operation} was not sent, and no new request was recorded.\n"
+        f"{blocker}\n{_render_resolved_context(context)}", err=True,
+    )
+    sys.exit(1)
+
+
 def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> None:
     """Run one immutable served item transition through its revision basis."""
     context = _resolved_context(config)
 
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
     record_type = "item.done" if new_status == "done" else "item.transition"
-    durable = _find_pending_served_item_status_record(
+    durable = _find_pending_served_status_record(
         rollout_paths.outbox_path, record_type=record_type,
-        item_id=item_id, to_status=new_status, reason=reason,
+        aggregate_id=item_id, to_status=new_status, reason=reason,
     )
     if durable is not None:
         command = _contracts.record_from_dict(durable.payload)
@@ -1578,6 +1605,7 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
             f"Note: served mode records the authenticated identity "
             f"({actor_value}); --actor {actor!r} was not sent and is ignored.", err=True,
         )
+    _refuse_blocked_stream("item status", config, rollout_paths, durable, actor_value, context)
 
     if durable is None:
         payload: dict[str, object] = {"to_status": new_status}
@@ -1603,11 +1631,14 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
             record=_served_record_argument(durable),
         )
     except Exception as exc:
+        advice = _served_stream_blocker(rollout_paths, durable, exc, actor_value) or (
+            "Retry this exact command with the original durable request; "
+            "do not mint a new request."
+        )
         click.echo(
             "Error: served item status failed after preserving durable authority request "
             f"{durable.event_id} (origin stream {durable.origin_stream_id}, "
-            f"sequence {durable.origin_seq}): {exc}. Retry this exact command with "
-            "the original durable request; do not mint a new request.", err=True,
+            f"sequence {durable.origin_seq}): {exc}. {advice}", err=True,
         )
         sys.exit(1)
     _authority_config.mark_terminal_authority_decision(
