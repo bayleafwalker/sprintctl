@@ -3,8 +3,10 @@
 ## Unreleased
 
 - `authority reconcile` lists retired records under `retired`, and `--apply` now settles current commands beside them instead of refusing. `conflicts` still names the record that stops a stream (`stream-blocked`); `stream_blockers` gives the next command.
-- `authority quarantine` and `authority rollover` list every record they leave behind undelivered. With `--apply` they now require `--acknowledge-undelivered` when one of those is valid.
-- `item status` and `sprint status` name the record that blocks the stream and record no new request while it is known to be stuck.
+- `authority quarantine` and `authority rollover` list every record they leave behind undelivered. With `--apply` they now require `--acknowledge-undelivered <digest>`, from the dry run, when one of those is valid.
+- `authority rollover` archives a copy and starts the new stream in the live outbox under the producer lock, so a concurrent append is never lost. Pending native requests stay queued.
+- `authority sync` delivers everything before a record that can never be sent, instead of failing the whole batch.
+- `item status` and `sprint status` name the record that blocks the stream and record no new request while it is known to be stuck. A `sprint status` retry sends the same request again.
 - Reconcile no longer marks a request absent when it is admitted while the served ledger is being read.
 
 ## 0.32.0

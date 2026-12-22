@@ -7,17 +7,19 @@ authority command.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import tempfile
-from typing import Mapping
+from typing import Callable, Mapping
 from uuid import UUID
 
-from . import backend
+from . import backend, outbox
 
 
 AUTHORITY_COMMAND_CONFIG_VERSION = 1
@@ -363,12 +365,15 @@ def mark_terminal_authority_decision(
 
 def archive_terminal_authority_outbox(
     paths: AuthorityCommandPaths, *, origin_stream_id: str, reason: str,
+    verify: Callable[[sqlite3.Connection], None] | None = None,
 ) -> Path:
-    """Archive a fully-terminal authority outbox before starting a new stream.
+    """Archive a fully-terminal authority outbox and start a new stream.
 
-    The immutable SQLite database is retained under ``.sprintctl``.  This
-    function never edits producer records or served state; callers must first
-    prove every authority command has a terminal local receipt.
+    A copy of the whole SQLite database is retained under ``.sprintctl``.  The
+    producer write lock is held from ``verify`` until the records are gone from
+    the live outbox, so no append can fall between the check and the change.
+    ``verify`` must prove every authority command has a terminal local receipt.
+    Native intake requests are not part of the stream and stay in the live file.
     """
     if not isinstance(reason, str) or not reason.strip():
         raise AuthorityCommandConfigError("authority stream rollover requires a non-empty reason")
@@ -378,32 +383,81 @@ def archive_terminal_authority_outbox(
         raise AuthorityCommandConfigError("authority outbox does not exist")
     paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     archive = paths.state_dir / f"authority-command-outbox.{canonical_stream}.quarantined.db"
-    if archive.exists():
-        raise AuthorityCommandConfigError(f"authority outbox archive already exists: {archive}")
-    os.replace(source, archive)
-    os.chmod(archive, 0o600)
     manifest = paths.state_dir / f"authority-command-outbox.{canonical_stream}.rollover.json"
-    payload = json.dumps({
-        "origin_stream_id": canonical_stream,
-        "archived_outbox": archive.name,
-        "reason": reason.strip(),
-    }, sort_keys=True) + "\n"
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{manifest.name}.", dir=paths.state_dir, text=True)
+    conn = outbox.open_outbox(source)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if outbox.get_origin_stream_id(conn) != canonical_stream:
+            raise AuthorityCommandConfigError("the authority stream changed; nothing was archived")
+        if verify is not None:
+            verify(conn)
+        if archive.exists() and not _is_interrupted_archive(archive, conn):
+            raise AuthorityCommandConfigError(f"authority outbox archive already exists: {archive}")
+        _copy_database(source, archive)
+        payload = json.dumps({
+            "origin_stream_id": canonical_stream,
+            "archived_outbox": archive.name,
+            "reason": reason.strip(),
+        }, sort_keys=True) + "\n"
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{manifest.name}.", dir=paths.state_dir, text=True
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload); handle.flush(); os.fsync(handle.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, manifest)
+        finally:
+            temporary.unlink(missing_ok=True)
+        _sync_directory(paths.state_dir)
+        outbox.start_fresh_stream(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return archive
+
+
+def _is_interrupted_archive(archive: Path, conn: sqlite3.Connection) -> bool:
+    """True if the live outbox still holds everything an earlier archive has."""
+    live = {row["event_id"] for row in conn.execute("SELECT event_id FROM outbox_record")}
+    try:
+        with closing(sqlite3.connect(f"{archive.resolve().as_uri()}?mode=ro", uri=True)) as old:
+            return all(row[0] in live for row in old.execute("SELECT event_id FROM outbox_record"))
+    except sqlite3.Error:
+        return False
+
+
+def _copy_database(source: Path, destination: Path) -> None:
+    """Durably copy the committed content of a database that is locked for writing."""
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(fd)
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload); handle.flush(); os.fsync(handle.fileno())
+        with (
+            closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as reader,
+            closing(sqlite3.connect(str(temporary))) as writer,
+        ):
+            reader.backup(writer)
+            # One self-contained file: nothing left in a write-ahead log.
+            writer.execute("PRAGMA journal_mode = DELETE")
+        with temporary.open("rb") as handle:
+            os.fsync(handle.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, manifest)
-        directory_fd = os.open(paths.state_dir, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        os.replace(temporary, destination)
     finally:
-        if temporary.exists():
-            temporary.unlink()
-    return archive
+        temporary.unlink(missing_ok=True)
+
+
+def _sync_directory(path: Path) -> None:
+    directory_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def is_terminal_authority_decision(paths: AuthorityCommandPaths, *, event_id: str | UUID) -> bool:

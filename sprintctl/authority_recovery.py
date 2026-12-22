@@ -7,13 +7,14 @@ one that stops everything after it.  Nothing here writes, sends or settles.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import shlex
-import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 
-from . import authority_config, contracts, evidence_intake, outbox, proposal_intake, reserve_intake
+from . import authority_config, contracts, outbox
 from .application_common import SUPPORTED_BATCH_TYPES
 
 ACKNOWLEDGE_FLAG = "--acknowledge-undelivered"
@@ -37,6 +38,20 @@ def expected_sequence(message: str, record: outbox.OutboxRecord) -> int | None:
             continue
         if int(received) == record.origin_seq and int(expected) < int(received):
             return int(expected)
+    return None
+
+
+def cursor_past(message: str, records: Sequence[outbox.OutboxRecord]) -> tuple[str, int] | None:
+    """Return the stream and next sequence if the authority is already past a sent record.
+
+    It names a gap whose expected sequence is higher than the received one when
+    its cursor covers a record that its ledger does not hold.
+    """
+    for stream_id, expected, received in _SEQUENCE_GAP.findall(message):
+        for record in records:
+            if (record.origin_seq == int(received) < int(expected)
+                    and stream_id in {"", record.origin_stream_id}):
+                return record.origin_stream_id, int(expected)
     return None
 
 
@@ -118,16 +133,15 @@ def _describe(record: outbox.OutboxRecord, receipts: dict[str, str]) -> str:
 def _next_commands(stream, receipts, state: str, stream_id: str) -> list[str]:
     if state == "sendable":
         return [SYNC]
-    if state in {"settled", "missing"}:
-        # The ledger and this checkout disagree; recovery would be a guess.
-        return [DOCTOR]
-    commands = [r for r in stream if r.record_class == outbox.AUTHORITY_COMMAND]
-    if not commands:
-        return [DOCTOR]
-    rollover = "sprintctl authority rollover --reason '<why>'"
-    if all(r.event_id in receipts for r in commands):
-        return [rollover]
-    return [f"sprintctl authority quarantine --stream-id {stream_id} --reason '<why>'", rollover]
+    # The ledger and this checkout disagree about a settled or missing record,
+    # so confirm that before closing the stream.
+    commands = [DOCTOR] if state in {"settled", "missing"} else []
+    if any(r.record_class == outbox.AUTHORITY_COMMAND and r.event_id not in receipts
+           for r in stream):
+        commands.append(
+            f"sprintctl authority quarantine --stream-id {stream_id} --reason '<why>'"
+        )
+    return [*commands, "sprintctl authority rollover --reason '<why>'"]
 
 
 def needs_recovery(blocker: dict[str, object] | None) -> bool:
@@ -137,56 +151,73 @@ def needs_recovery(blocker: dict[str, object] | None) -> bool:
 
 def undelivered_rows(
     records: Sequence[outbox.OutboxRecord], receipts: dict[str, str], stream_id: str,
-    *, high_water: int | None = None,
+    *, high_water: int | None = None, ledger: Collection[str] = (),
+    outcomes: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
     """List records that recovery would leave behind without proof of delivery.
 
-    Without a served ``high_water`` the highest locally settled command stands
-    in for it, because the authority admits a stream in order.  Observations
-    have no local receipt, so one above that point is listed even if a sync
-    already sent it.
+    With a served ``high_water``, ``ledger`` holds the served event ids and
+    ``outcomes`` the served decisions that have no local receipt yet.  Without
+    one, only local receipts are known: the authority admits a stream in order,
+    so a command it decided proves the observations before it were sent, and any
+    command without a receipt may have been accepted with its reply lost.
     """
+    outcomes = outcomes or {}
     stream = [r for r in records if r.origin_stream_id == stream_id]
-    if high_water is None:
-        high_water = max(
-            (r.origin_seq for r in stream
-             if receipts.get(r.event_id, _QUARANTINED) != _QUARANTINED), default=0,
-        )
+    decided = max(
+        (r.origin_seq for r in stream if receipts.get(r.event_id) in {"accepted", "rejected"}),
+        default=0,
+    )
     rows = []
     for record in stream:
         if record.record_class == outbox.OBSERVATION:
-            if record.origin_seq <= high_water:
+            if high_water is None:
+                delivery = "sent" if record.origin_seq <= decided else "unknown"
+            elif record.origin_seq > high_water:
+                delivery = "not-sent"
+            else:
+                delivery = "sent" if record.event_id in ledger else "missing-from-ledger"
+            if delivery == "sent":
                 continue
-        elif receipts.get(record.event_id, _QUARANTINED) != _QUARANTINED:
-            continue
-        status = type_status(record)
-        rows.append({
-            "origin_seq": record.origin_seq, "event_id": record.event_id,
-            "event_type": record.event_type, "target": _target(record),
-            "created_at": record.created_at, "age_seconds": _age_seconds(record.created_at),
-            "valid": status in {"current", "unsupported"},
-            "reissue": _reissue(record, status),
-        })
+        else:
+            if receipts.get(record.event_id, _QUARANTINED) != _QUARANTINED:
+                continue
+            delivery = outcomes.get(record.event_id) or (
+                "not-sent" if high_water is not None and record.origin_seq > high_water
+                else "unknown"
+            )
+        rows.append(_undelivered_row(record, delivery))
     return rows
 
 
-def pending_native_requests(outbox_path) -> list[dict[str, object]]:
-    """List native intake requests that share the outbox file and are still pending."""
-    rows = []
-    for kind, module in (
-        ("evidence", evidence_intake), ("reserve", reserve_intake), ("proposal", proposal_intake),
-    ):
-        try:
-            pending = module.status(outbox_path)[f"pending_{kind}_request_ids"]
-        except (ValueError, OSError, sqlite3.Error):
-            # An unreadable queue must not look like an empty one.
-            pending = [None]
-        rows.extend({
-            "origin_seq": None, "event_id": request_id, "event_type": f"native {kind} request",
-            "target": None, "created_at": None, "age_seconds": None, "valid": True,
-            "reissue": f"send it before rollover with 'sprintctl authority {kind}-sync'",
-        } for request_id in pending)
-    return rows
+def missing_observations(
+    records: Sequence[outbox.OutboxRecord], high_waters: Mapping[str, int],
+    ledger: Collection[str],
+) -> list[dict[str, object]]:
+    """List observations the served cursor passed that its ledger does not hold."""
+    return [
+        _undelivered_row(record, "missing-from-ledger") for record in records
+        if record.record_class == outbox.OBSERVATION
+        and record.origin_seq <= high_waters.get(record.origin_stream_id, 0)
+        and record.event_id not in ledger
+    ]
+
+
+def _undelivered_row(record: outbox.OutboxRecord, delivery: str) -> dict[str, object]:
+    status = type_status(record)
+    return {
+        "origin_seq": record.origin_seq, "event_id": record.event_id,
+        "event_type": record.event_type, "target": _target(record),
+        "created_at": record.created_at, "age_seconds": _age_seconds(record.created_at),
+        "delivery": delivery, "valid": status in {"current", "unsupported"},
+        "reissue": _reissue(record, status, delivery),
+    }
+
+
+def acknowledgement(operation: str, stream_id: str, rows: Sequence[dict[str, object]]) -> str:
+    """Return a short digest of exactly what the operator was shown."""
+    shown = [operation, stream_id, [[r["origin_seq"], r["event_id"], r["event_type"]] for r in rows]]
+    return hashlib.sha256(json.dumps(shown, separators=(",", ":")).encode()).hexdigest()[:12]
 
 
 def _refs(record: outbox.OutboxRecord) -> dict:
@@ -220,7 +251,9 @@ def _age_seconds(created_at: str) -> int | None:
         return None
 
 
-def _reissue(record: outbox.OutboxRecord, status: str) -> str:
+def _reissue(record: outbox.OutboxRecord, status: str, delivery: str) -> str:
+    if delivery in {"accepted", "rejected"}:
+        return f"the server already {delivery} it: do not reissue it"
     if status not in {"current", "unsupported"}:
         return f"cannot be reissued: its type is {status}"
     if record.record_class == outbox.OBSERVATION:
@@ -239,6 +272,10 @@ def _reissue(record: outbox.OutboxRecord, status: str) -> str:
                    f"--rationale {shlex.quote(str(body.get('rationale')))}")
     else:
         return "issue the request again after rollover; its payload stays in the archived outbox"
+    if delivery == "unknown":
+        kind = "sprint" if record.event_type.startswith("sprint.") else "item"
+        return (f"it may already have been accepted: check 'sprintctl {kind} show --id {target}' "
+                f"first; only if it was not: {command}")
     return f"after rollover, if still wanted: {command}"
 
 
@@ -255,10 +292,27 @@ def render_undelivered(rows: Sequence[dict[str, object]]) -> list[str]:
     if not rows:
         return []
     lines = [f"{len(rows)} record(s) have no proof of delivery and will not be sent "
-             "once this stream is closed:"]
+             "once this stream is closed:", *_render_rows(rows)]
+    if any(row["delivery"] == "unknown" for row in rows):
+        lines.append(f"  '{RECONCILE}' lists the ones the server already accepted under "
+                     "`confirmed`. Check it before closing the stream.")
+    return lines
+
+
+def render_missing_observations(rows: Sequence[dict[str, object]], limit: int = 20) -> list[str]:
+    if not rows:
+        return []
+    lines = [f"{len(rows)} observation(s) are below the served cursor but not in its ledger:",
+             *_render_rows(rows[:limit])]
+    if len(rows) > limit:
+        lines.append(f"  ... and {len(rows) - limit} more; see --json.")
+    return lines
+
+
+def _render_rows(rows: Sequence[dict[str, object]]) -> list[str]:
+    lines = []
     for row in rows:
-        place = "unsequenced" if row["origin_seq"] is None else f"sequence {row['origin_seq']}"
-        lines.append(f"  {place}: {row['event_type']} {row['event_id'] or '(queue unreadable)'}, "
+        lines.append(f"  sequence {row['origin_seq']}: {row['event_type']} {row['event_id']}, "
                      f"{row['target'] or 'no recorded target'}, {_age_text(row['age_seconds'])}")
         lines.append(f"    {row['reissue']}")
     return lines

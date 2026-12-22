@@ -2,12 +2,9 @@
 
 from contextlib import closing
 
-import psycopg
-from psycopg.rows import dict_row
-
 from sprintctl import outbox
 from sprintctl.application import WorkApplication
-from tests.pg._shared import PG_MARKS, _PG_URL, pg
+from tests.pg._shared import PG_MARKS, _PG_URL, dict_row, pg, psycopg
 from tests.test_work_application import _context
 
 pytestmark = PG_MARKS

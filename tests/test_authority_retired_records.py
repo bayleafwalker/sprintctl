@@ -49,16 +49,19 @@ def _append(producer, record_class, record_type):
     )
 
 
-def _append_historical(tmp_path, record_type):
+def _append_historical(tmp_path, record_type, *, observation=False):
+    record_class = (
+        contracts.RecordClass.OBSERVATION if observation else contracts.RecordClass.AUTHORITY_COMMAND
+    )
     with pytest.MonkeyPatch.context() as patch:
         patch.setitem(
             contracts.SPRINTCTL_RECORD_TYPE_CLASSES,
             record_type,
-            contracts.RecordClass.AUTHORITY_COMMAND,
+            record_class,
         )
         producer = _open_producer(tmp_path)
         try:
-            return _append(producer, outbox.AUTHORITY_COMMAND, record_type)
+            return _append(producer, record_class.value, record_type)
         finally:
             producer.close()
 

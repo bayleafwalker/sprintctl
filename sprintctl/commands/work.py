@@ -253,9 +253,15 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
     current = sprint["status"]
     record_type = "sprint.activate" if new_status == "active" else "sprint.close"
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
-    _refuse_blocked_stream("sprint status", config, rollout_paths, None, context)
+    basis_revision = _authority.sprint_revision(sprint)
+    # An unresolved request for this exact change is sent again, not repeated.
+    durable = _find_pending_served_status_record(
+        rollout_paths.outbox_path, record_type=record_type, aggregate_id=sprint_id,
+        to_status=None, aggregate_uuid=sprint["aggregate_uuid"], basis_revision=basis_revision,
+    )
+    _refuse_blocked_stream("sprint status", config, rollout_paths, durable, context)
     try:
-        durable = _mint_authority_command_record(
+        durable = durable or _mint_authority_command_record(
             record_type=record_type,
             actor=actor,
             refs={
@@ -265,7 +271,7 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
                 "aggregate_id": sprint_id,
             },
             payload={},
-            basis_revision=_authority.sprint_revision(sprint),
+            basis_revision=basis_revision,
             outbox_path=rollout_paths.outbox_path,
         )
     except (TypeError, ValueError) as exc:
@@ -284,6 +290,9 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
             + f"\n{_render_resolved_context(context)}", err=True,
         )
         sys.exit(1)
+    _authority_config.mark_terminal_authority_decision(
+        rollout_paths, event_id=durable.event_id, outcome=decision["outcome"]
+    )
     if decision["outcome"] != "accepted":
         click.echo(
             f"Error: {decision.get('reason_code')}: {decision.get('reason_detail')}",
@@ -1570,9 +1579,9 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
 
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
     record_type = "item.done" if new_status == "done" else "item.transition"
-    durable = _find_pending_served_item_status_record(
+    durable = _find_pending_served_status_record(
         rollout_paths.outbox_path, record_type=record_type,
-        item_id=item_id, to_status=new_status, reason=reason,
+        aggregate_id=item_id, to_status=new_status, reason=reason,
     )
     _refuse_blocked_stream("item status", config, rollout_paths, durable, context)
     if durable is not None:

@@ -183,25 +183,40 @@ sent, `blocked` is true and `conflicts` holds a `stream-blocked` entry, so empty
 
 ```sh
 sprintctl authority quarantine --stream-id <uuid> --reason '<why>'
-sprintctl authority quarantine --stream-id <uuid> --reason '<why>' --apply --acknowledge-undelivered
 sprintctl authority rollover --reason '<why>'
-sprintctl authority rollover --reason '<why>' --apply --acknowledge-undelivered
 ```
 
-Closing a stream also leaves behind the valid records queued after the stuck
-one. `reconcile` and both commands list each of them (`undelivered` in JSON) with
-its sequence, type, target, age and how to reissue it. With `--apply`, both
-commands write nothing unless `--acknowledge-undelivered` accepts the valid ones.
-Rollover also lists pending native requests, which share the outbox file; send
-those first with the matching `authority evidence-sync`, `reserve-sync` or
-`proposal-sync`.
+Each command first shows what it would do and prints the exact command that
+applies it. Closing a stream also leaves behind the valid records queued after
+the stuck one. `reconcile` and both commands list each of them (`undelivered` in
+JSON) with its sequence, type, target, age and how to reissue it.
 
-Quarantine and rollover never contact the server. Observations have no local
-receipt, so one that was already sent is still listed unless a later command in
-the stream was settled. Use the `reconcile` list for the exact set.
+If a listed record is valid, `--apply` needs `--acknowledge-undelivered <digest>`.
+The dry run prints the digest (`acknowledgement` in JSON), and it covers exactly
+the rows shown. It is checked while the producer lock is held, so nothing is
+written if a record was added since.
+
+Quarantine and rollover never contact the server, so they cannot tell whether a
+request without a local receipt was accepted. Look for its event ID under
+`confirmed` in `reconcile --json` before closing the stream, and do not reissue
+it if it is there.
+
+Rollover copies the whole outbox to
+`.sprintctl/authority-command-outbox.<stream>.quarantined.db`, then starts a new
+stream in the live file. A producer that was waiting appends to the new stream.
+Pending native evidence, reserve and proposal requests are not part of the
+stream and stay queued.
+
+`reconcile` also lists observations below the served cursor that its ledger does
+not hold (`observations_missing_from_served_ledger`).
+
+`sync` never sends a batch across a record that cannot be sent. If that record
+blocks the stream, `sync` delivers everything before it, names it and exits 1.
 
 `item status` and `sprint status` record no new request while the stream is known
-to be stuck. The error names the blocking sequence and the next command.
+to be stuck. The error names the blocking sequence and the next command. If the
+served cursor cannot be read, they say so and send the request; a retry sends the
+same request again.
 
 The producer outbox fingerprint and served ingestion fingerprint are distinct
 integrity domains. Compare canonical record content through `reconcile`, not
