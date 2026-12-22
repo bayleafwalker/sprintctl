@@ -407,9 +407,16 @@ def archive_terminal_authority_outbox(
 
 
 def is_terminal_authority_decision(paths: AuthorityCommandPaths, *, event_id: str | UUID) -> bool:
+    return terminal_authority_outcome(paths, event_id=event_id) is not None
+
+
+def terminal_authority_outcome(
+    paths: AuthorityCommandPaths, *, event_id: str | UUID,
+) -> str | None:
+    """Return the validated outcome of a local terminal receipt, if there is one."""
     path = _terminal_path(paths, event_id)
     if not path.exists():
-        return False
+        return None
     _require_private(paths.terminal_dir, directory=True)
     _require_private(path, directory=False)
     try:
@@ -426,7 +433,7 @@ def is_terminal_authority_decision(paths: AuthorityCommandPaths, *, event_id: st
             raise AuthorityCommandConfigError(f"invalid authority terminal receipt {path}")
     elif "quarantine_reason" in value:
         raise AuthorityCommandConfigError(f"invalid authority terminal receipt {path}")
-    return True
+    return outcome
 
 
 __all__ = [
@@ -438,6 +445,7 @@ __all__ = [
     "AuthorityCommandStatus",
     "authority_command_paths",
     "authority_command_status",
+    "terminal_authority_outcome",
     "archive_terminal_authority_outbox",
     "load_authority_command_config",
     "is_terminal_authority_decision",

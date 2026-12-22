@@ -144,7 +144,9 @@ def test_reconcile_completes_on_an_outbox_mixing_retired_and_current_types(
         for record, blocks in ((renew, True), (release, False))
     ]
     assert audit["retired"] == expected_retired
-    assert audit["conflicts"] == []
+    assert audit["conflicts"] == [{
+        "event_id": renew.event_id, "origin_seq": 2, "reason": "stream-blocked",
+    }]
     assert [row["event_id"] for row in audit["confirmed"]] == [settled.event_id]
     assert [row["event_id"] for row in audit["pending_after_served_high_water"]] == [
         record.event_id for record in pending
@@ -194,7 +196,7 @@ def test_reconcile_text_output_names_each_retired_record(runner, tmp_path, monke
     assert result.exit_code == 0, result.output
     assert "1 retired" in result.output
     assert f"sequence 1: retired claim.renew ({renew.event_id})" in result.output
-    assert "blocks the stream" in result.output
+    assert "is blocked at sequence 1" in result.output
     assert "authority quarantine" in result.output
 
 
@@ -307,6 +309,8 @@ def _serve_status_change(monkeypatch, error):
     monkeypatch.setattr(
         cli_module._served, "identity_current", lambda *args, **kwargs: {"actor": "worker"}
     )
+    # No cursor evidence: these tests exercise the authority's own answer.
+    monkeypatch.setattr(cli_module._served, "read_records", lambda *args, **kwargs: {})
     sent = []
 
     def arbitrate(*args, record, **kwargs):
@@ -341,16 +345,15 @@ def test_status_change_names_the_retired_request_blocking_the_stream(
 
     assert result.exit_code == 1
     assert [record["origin_seq"] for record in sent] == [3]
-    assert "blocked at sequence 1" in result.output
-    assert f"retired claim.renew request {blocker.event_id}" in result.output
+    assert f"blocked at sequence 1 (retired claim.renew request {blocker.event_id})" in result.output
     assert "sprintctl authority reconcile --json" in result.output
     assert "Retry this exact command" not in result.output
 
 
 @pytest.mark.parametrize("append, described, command", [
-    (lambda path: _transition(path, 2), "item.transition request",
+    (lambda path: _transition(path, 2), "unsent item.transition request",
      "sprintctl authority reconcile --json"),
-    (lambda path: _append_note(path), "note.recorded observation",
+    (lambda path: _append_note(path), "unsent note.recorded observation",
      "sprintctl authority sync --json"),
 ])
 def test_status_change_names_a_current_record_blocking_the_stream(

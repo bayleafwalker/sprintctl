@@ -160,7 +160,7 @@ sprintctl authority reconcile --apply --json
 ```
 
 `reconcile` reads the served record and decision ledgers and treats them as
-authoritative. `--apply` is refused on a semantic conflict. It writes local
+authoritative. `--apply` is refused while a command conflicts with the ledger. It writes local
 receipts only: matching served decisions settle their local producer records;
 an older local sequence that is absent below the served stream high-water is
 recorded as `absent-from-served-ledger` and is never replayed. It does not
@@ -169,15 +169,39 @@ decision. Preserve the JSON audit output with the incident record.
 
 Local commands of a retired type (such as `claim.renew`) are listed under
 `retired`, with their position relative to the served high-water. They are never
-sent or settled, and they do not stop `--apply` from settling current records.
-`blocks_stream: true` marks the one the served cursor expects next. It can never
-be admitted, so close that stream with `authority quarantine`, then start a fresh
-one with `authority rollover`. A type that was never valid stays a conflict
+sent or settled. Up to 0.32.0, `--apply` wrote nothing while one was present.
+Now it settles the current commands and leaves the retired ones alone. A type that was never valid still refuses it
 (`local-event-type-unclassified`).
 
-When an earlier local request blocks `item status` or `sprint status`, the error
-names the blocking sequence. Repeating the command cannot succeed until that
-sequence is resolved.
+`stream_blockers` names, for each stream, the record the served cursor needs
+next, and the commands to run (`next_commands`). If a record there can never be
+sent, `blocked` is true and `conflicts` holds a `stream-blocked` entry, so empty
+`conflicts` still means the stream can advance. That entry alone does not refuse
+`--apply`.
+
+### Closing a stream that cannot advance
+
+```sh
+sprintctl authority quarantine --stream-id <uuid> --reason '<why>'
+sprintctl authority quarantine --stream-id <uuid> --reason '<why>' --apply --acknowledge-undelivered
+sprintctl authority rollover --reason '<why>'
+sprintctl authority rollover --reason '<why>' --apply --acknowledge-undelivered
+```
+
+Closing a stream also leaves behind the valid records queued after the stuck
+one. `reconcile` and both commands list each of them (`undelivered` in JSON) with
+its sequence, type, target, age and how to reissue it. With `--apply`, both
+commands write nothing unless `--acknowledge-undelivered` accepts the valid ones.
+Rollover also lists pending native requests, which share the outbox file; send
+those first with the matching `authority evidence-sync`, `reserve-sync` or
+`proposal-sync`.
+
+Quarantine and rollover never contact the server. Observations have no local
+receipt, so one that was already sent is still listed unless a later command in
+the stream was settled. Use the `reconcile` list for the exact set.
+
+`item status` and `sprint status` record no new request while the stream is known
+to be stuck. The error names the blocking sequence and the next command.
 
 The producer outbox fingerprint and served ingestion fingerprint are distinct
 integrity domains. Compare canonical record content through `reconcile`, not

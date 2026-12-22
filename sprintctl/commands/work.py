@@ -253,6 +253,7 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
     current = sprint["status"]
     record_type = "sprint.activate" if new_status == "active" else "sprint.close"
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
+    _refuse_blocked_stream("sprint status", config, rollout_paths, None, context)
     try:
         durable = _mint_authority_command_record(
             record_type=record_type,
@@ -276,7 +277,7 @@ def _served_sprint_status(config, sprint_id, new_status, actor, as_json) -> None
             record=_served_record_argument(durable),
         )
     except Exception as exc:
-        blocker = _served_stream_blocker(rollout_paths.outbox_path, durable, exc)
+        blocker = _served_stream_blocker(rollout_paths, durable, exc)
         click.echo(
             f"Error: served sprint status failed: {_served_failure_detail(exc)}"
             + (f"\n{blocker}" if blocker else "")
@@ -1551,6 +1552,18 @@ def item_note(
     click.echo(f"Recorded note #{eid} ({note_type}) on item #{item_id}: {summary}")
 
 
+def _refuse_blocked_stream(operation, config, rollout_paths, durable, context) -> None:
+    """Exit before minting or sending a request that the stream cannot carry."""
+    blocker = _known_stream_blocker(config, rollout_paths, durable)
+    if blocker is None:
+        return
+    click.echo(
+        f"Error: served {operation} was not sent, and no new request was recorded.\n"
+        f"{blocker}\n{_render_resolved_context(context)}", err=True,
+    )
+    sys.exit(1)
+
+
 def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> None:
     """Run one immutable served item transition through its revision basis."""
     context = _resolved_context(config)
@@ -1561,6 +1574,7 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
         rollout_paths.outbox_path, record_type=record_type,
         item_id=item_id, to_status=new_status, reason=reason,
     )
+    _refuse_blocked_stream("item status", config, rollout_paths, durable, context)
     if durable is not None:
         command = _contracts.record_from_dict(durable.payload)
         assert isinstance(command, _contracts.AuthorityCommand)
@@ -1608,7 +1622,7 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
             record=_served_record_argument(durable),
         )
     except Exception as exc:
-        advice = _served_stream_blocker(rollout_paths.outbox_path, durable, exc) or (
+        advice = _served_stream_blocker(rollout_paths, durable, exc) or (
             "Retry this exact command with the original durable request; "
             "do not mint a new request."
         )

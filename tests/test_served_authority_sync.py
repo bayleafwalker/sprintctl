@@ -244,7 +244,11 @@ def test_served_authority_reconcile_reports_retired_claim_rows_without_replay(
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["pending_after_served_high_water"] == []
-    assert payload["conflicts"] == []
+    assert payload["conflicts"] == [{
+        "event_id": retired.event_id,
+        "origin_seq": retired.origin_seq,
+        "reason": "stream-blocked",
+    }]
     assert [(row["event_id"], row["event_type"]) for row in payload["retired"]] == [
         (retired.event_id, "claim.renew")
     ]
@@ -348,7 +352,7 @@ def test_authority_quarantine_is_local_only_and_requires_apply(runner, tmp_path,
         _rollout_paths(tmp_path), event_id=command.event_id
     )
 
-    applied = runner.invoke(cli, [*argv[:-1], "--apply", "--json"])
+    applied = runner.invoke(cli, [*argv[:-1], "--apply", "--acknowledge-undelivered", "--json"])
     assert applied.exit_code == 0, applied.output
     assert json.loads(applied.output)["local_only"] is True
     assert cli_module._authority_config.is_terminal_authority_decision(
@@ -370,7 +374,7 @@ def test_authority_rollover_archives_only_a_fully_terminal_stream(runner, tmp_pa
     preview = runner.invoke(cli, argv)
     assert preview.exit_code == 0, preview.output
     assert json.loads(preview.output)["applied"] is False
-    applied = runner.invoke(cli, [*argv[:-1], "--apply", "--json"])
+    applied = runner.invoke(cli, [*argv[:-1], "--apply", "--acknowledge-undelivered", "--json"])
     assert applied.exit_code == 0, applied.output
     payload = json.loads(applied.output)
     assert payload["applied"] is True
