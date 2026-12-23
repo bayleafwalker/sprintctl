@@ -18,7 +18,7 @@ no migration or DDL.
 
 | Surface | Operations | Idempotency |
 | --- | --- | --- |
-| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions` | key forbidden |
+| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions`, `work.read.repositories` | key forbidden |
 | Item edit | `work.item.edit` | key forbidden; required `expected_revision` compare-and-swap |
 | Volatile item context | `work.read.item-projection`, `work.validate.item-status-mutation` | read-only, key forbidden; validation is advisory and owner CAS remains final |
 | Reservation start | `work.claim.start` | key forbidden; one-shot create plus activation flow — **retired in v2** |
@@ -611,6 +611,12 @@ single-command invocation's basis revision and idempotency key must match the
 canonical record. The v3 reservation model removes bearer-token proof: local
 CLI reservations are credential-free and served arbitration resolves proof
 through authenticated identity, not client-supplied secrets.
+`work.read.repositories` returns the repositories that hold a sprint and that
+the authenticated identity is authorized for. The invocation itself is scoped to
+one authorized repository like every other read. An identity without
+per-repository authorization is refused, and the result gives no count or hint
+of repositories left out.
+
 `work.identity.current` returns only the authenticated work actor and
 repository scope. Served lifecycle clients use it before minting a durable
 command so a local OS username or operator-supplied label cannot create a

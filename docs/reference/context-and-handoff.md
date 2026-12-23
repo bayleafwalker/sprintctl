@@ -371,6 +371,30 @@ coverage, independent effect observation and work acceptance remain separate
 questions. The [portable workflow refinement](../plans/2026-10-24-portable-agent-workflows.md#implementation-refinement-handoff-evidence-and-admission-2026-10-30)
 specifies their use in a clean-host successor check without opening raw logs.
 
+## Review mode
+
+`sprintctl handoff --mode review --sprint-id N` is for a reviewer, not for
+resuming work. It prints JSON (`bundle_type: review-handoff`), or text with
+`--format text`; it writes a file only when `--output` names one. It records no
+event and writes nothing to the store: the local database is opened read-only,
+and the served form uses read operations only.
+
+- It lists completed items only. Open items, reservations and resume guidance
+  are left out.
+- `acceptance` comes from the terminal decision alone: `accepted`, `rejected`,
+  `withdrawn`, `superseded`, or `unknown` when none is recorded, as for items
+  closed before decisions existed.
+- `decision` holds its kind, rationale and evidence digests, and `release` the
+  release it names. `decision_notes` and `reported_results` are what people wrote
+  on the item. They are not acceptance. `other_events` counts what is not shown.
+- `gaps` names what is missing for an item. A `null` list was not readable; an
+  empty list was read and is empty. `completeness` is `partial` if any read failed.
+- `read_consistency` is `single-snapshot` locally and `non-atomic` when served,
+  because the served form makes several reads.
+
+It fetches no artifact, runs no check and verifies no reported result. Text
+output escapes control and bidirectional characters.
+
 ## `run brief`
 
 The served-only `run brief` command calls the existing bounded

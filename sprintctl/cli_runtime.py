@@ -196,7 +196,7 @@ def _get_store(obj: dict):
         db_path = None
         if conn is None:
             db_path = _db.get_db_path()
-            conn = _db.get_connection(db_path)
+            conn = _db.get_connection(db_path, **_debug_diagnostics.connect_options(obj))
             _db.init_db(conn)
             obj["conn"] = conn
             click.get_current_context().call_on_close(conn.close)
@@ -316,6 +316,7 @@ def _served_config_or_none(obj: dict):
     obj["backend_config"] = config
     if config.mode != "served":
         return None
+    _debug_diagnostics.note_served(obj, config)
     return config
 
 

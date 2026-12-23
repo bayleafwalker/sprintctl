@@ -1,6 +1,7 @@
 """Observe real CLI outcomes; diagnostics must not acquire owner effects."""
 import importlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ def summary(result):
 
 
 def without_summary(result):
-    return ''.join(line for line in result.stderr.splitlines(keepends=True) if not line.startswith(PREFIX))
+    return ''.join(line for line in result.stderr.splitlines(keepends=True) if not line.startswith((PREFIX, 'debug sql:')))
 
 
 @pytest.fixture
@@ -72,6 +73,7 @@ def test_disabled_mode_never_reads_clock_or_metadata(runner, item_id, monkeypatc
         raise AssertionError('disabled instrumentation ran')
     monkeypatch.setattr(mod, '_clock_ns', forbidden)
     monkeypatch.setattr(mod, '_read_schema', forbidden)
+    monkeypatch.setattr(mod, '_TracedConnection', forbidden)
     env = {'SPRINTCTL_DEBUG': value}
     result = runner.invoke(cli, ['item', 'show', '--id', str(item_id), '--json'], env=env)
     assert result.exit_code == 0
@@ -356,3 +358,141 @@ def test_root_timer_includes_later_subcommand_argument_parsing(runner, conn, mon
     assert phases == ['clock', 'subcommand-parse', 'primary', 'clock']
     assert 'elapsed=3.000ms' in summary(result)
     assert 'PRIVATE_ARG' not in result.stderr
+
+
+SECRET = 'SECRET_918_zq'
+
+
+def lines(result, kind):
+    return [line for line in result.stderr.splitlines() if line.startswith(f'debug {kind}:')]
+
+
+def test_statements_are_timed_and_never_carry_a_bound_value(runner, item_id):
+    args = ['item', 'note', '--id', str(item_id), '--type', 'update', '--summary', SECRET, '--detail', SECRET, '--actor', SECRET, '--json']
+    result = runner.invoke(cli, args, env={'SPRINTCTL_DEBUG': '1'})
+    assert result.exit_code == 0 and SECRET in result.stdout
+    statements = lines(result, 'sql')
+    assert any('INSERT INTO event' in line for line in statements)
+    assert all(re.match(r'debug sql: \d+\.\d{3}ms ok "', line) for line in statements)
+    assert SECRET not in result.stderr
+    assert runner.invoke(cli, args, env={'SPRINTCTL_DEBUG': '0'}).stderr == ''
+
+
+@pytest.mark.parametrize('sql', [
+    f"SELECT '{SECRET}'", f"SELECT 'it''s {SECRET}'", f'SELECT "{SECRET}"', f"SELECT x'00' -- {SECRET}",
+    f"SELECT 1 /* {SECRET} */", f"SELECT '{SECRET}",
+])
+def test_literals_and_comments_in_statement_text_are_masked(sql):
+    text = debug_module()._statement_text(sql)
+    assert 'SELECT' in text and SECRET not in text
+
+
+def test_failed_and_numerous_statements_are_reported_without_messages():
+    mod = debug_module()
+    connection = sqlite3.connect(':memory:', factory=mod._TracedConnection)
+    connection.execute('CREATE TABLE t (v TEXT UNIQUE)')
+    connection.statement_log = log = mod._Log()
+    connection.executemany('INSERT INTO t VALUES (?)', [(SECRET,), ('b',)])
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.cursor().execute('INSERT INTO t VALUES (?)', (SECRET,))
+    connection.executescript('DELETE FROM t; DELETE FROM t')
+    assert [line.split()[3] for line in log.lines] == ['ok', 'failed', 'ok']
+    for _ in range(mod._MAX_LINES):
+        connection.execute('SELECT 1')
+    rendered = log.render('sql')
+    assert len(rendered) == mod._MAX_LINES + 1 and rendered[-1] == 'debug sql: 3 more not shown'
+    assert SECRET not in '\n'.join(rendered)
+
+
+@pytest.fixture
+def served_command(monkeypatch, tmp_path):
+    """The real Vuoro client against an in-memory owner; every input is a secret."""
+    httpx = pytest.importorskip('httpx')
+    vuoro_client = pytest.importorskip('vuoro_client')
+    from sprintctl import outbox, served
+    from sprintctl.backend import ServedProfile
+
+    state = SimpleNamespace(reject=None, cursors={}, requests=[], records_fail=False)
+    schema = {'type': 'object'}
+
+    def answer(request):
+        if request.url.path == '/api/meta/v1/handshake':
+            return httpx.Response(200, json={'client_protocol': {'minimum': 1, 'maximum': 9}, 'environment': {'name': 'e', 'environment_class': 'test'}})
+        if request.url.path == '/api/catalog/v1':
+            return httpx.Response(200, json={'revision': 'rev-7', 'operations': [
+                {'name': name, 'input_schema': schema, 'result_schema': schema} for name in ('work.read.item', 'work.read.records')]})
+        body = json.loads(request.content)
+        state.requests.append(body)
+        if body['operation'] == 'work.read.records':
+            if state.records_fail:
+                return httpx.Response(500, json={'error': {'code': SECRET + ' !', 'message': SECRET}})
+            return httpx.Response(200, json={'status': 'accepted', 'result': {'records': [], 'stream_high_water': state.cursors}})
+        if state.reject:
+            return httpx.Response(404, json={'error': {'code': state.reject, 'message': SECRET}})
+        return httpx.Response(200, json={'status': 'accepted', 'result': {
+            'item': {'id': 1, 'status': 'pending', 'title': SECRET}, 'events': [], 'active_reservations': [], 'refs': [],
+            'deps': {'blocked_by': [], 'blocks': []}}})
+
+    profile = ServedProfile(name='p', endpoint=f'https://user:{SECRET}@owner.invalid', credential_ref='file:' + SECRET,
+                            expected_environment=None, source_path=tmp_path / 'p.json')
+    monkeypatch.setattr(served, '_client', lambda *a, **k: vuoro_client.AsyncVuoroClient(
+        served._client_profile(profile), lambda ref: SECRET, transport=httpx.MockTransport(answer)))
+    config = SimpleNamespace(mode='served', repo_id='debug-repo', repo_source='marker', served_profile=profile)
+    monkeypatch.setattr(cli_module._backend, 'load_backend_config', lambda **k: config)
+    (tmp_path / '.sprintctl').mkdir()
+    (tmp_path / '.sprintctl' / 'backend.json').write_text('{"backend":"served","repo_id":"debug-repo"}')
+
+    def append(count):
+        producer = outbox.open_outbox(tmp_path / '.sprintctl' / 'sync-outbox.db')
+        try:
+            for _ in range(count):
+                record = outbox.append_observation(producer, event_type='work.completed', actor=SECRET, payload={'summary': SECRET})
+            return record.origin_stream_id
+        finally:
+            producer.close()
+
+    state.append = append
+    return state
+
+
+def show(runner, debug='1'):
+    return runner.invoke(cli, ['item', 'show', '--id', '1', '--json'], env={'SPRINTCTL_DEBUG': debug})
+
+
+def test_served_operation_and_stream_lag_are_reported_without_secrets(runner, served_command):
+    stream = served_command.append(3)
+    served_command.cursors = {stream: 1}
+    off = show(runner, '0')
+    assert (off.exit_code, off.stderr) == (0, '')
+    assert [body['operation'] for body in served_command.requests] == ['work.read.item']
+    on = show(runner)
+    assert (on.exit_code, on.stdout) == (0, off.stdout)
+    [operation] = lines(on, 'served')
+    assert 'ms work.read.item status=ok ' in operation and operation.endswith('catalog=rev-7')
+    assert f"request={served_command.requests[1]['request_id']}" in operation
+    assert lines(on, 'stream') == ['debug stream: local=3 served=1 lag=2']
+    assert [body['operation'] for body in served_command.requests[1:]] == ['work.read.item', 'work.read.records']
+    assert SECRET not in on.stderr
+
+
+def test_served_rejection_shows_its_code_but_not_its_message(runner, served_command):
+    served_command.reject = 'item-not-found'
+    result = show(runner)
+    assert result.exit_code == 1
+    assert 'status=rejected:item-not-found' in lines(result, 'served')[0]
+    assert SECRET not in '\n'.join(lines(result, 'served') + lines(result, 'stream'))
+    served_command.reject = SECRET + ' with spaces'
+    assert 'status=rejected:unknown' in lines(show(runner), 'served')[0]
+
+
+def test_stream_reading_is_unknown_rather_than_wrong(runner, served_command, tmp_path):
+    assert lines(show(runner), 'stream') == ['debug stream: unknown (outbox-missing)']
+    assert 'work.read.records' not in [body['operation'] for body in served_command.requests]
+    served_command.append(2)
+    assert lines(show(runner), 'stream') == ['debug stream: local=2 served=0 lag=2']
+    served_command.records_fail = True
+    failed = show(runner)
+    assert failed.exit_code == 0 and SECRET not in failed.stderr
+    assert lines(failed, 'stream') == ['debug stream: local=2 served=unknown lag=unknown']
+    (tmp_path / '.sprintctl' / 'backend.json').write_text('{"backend":"served","repo_id":"another"}')
+    assert lines(show(runner), 'stream') == ['debug stream: unknown (this directory belongs to another repository)']

@@ -117,6 +117,7 @@ PUBLISHED_OPERATIONS = (
         "work.read.next-work-explain",
         "work.read.records",
         "work.read.release",
+        "work.read.repositories",
         "work.read.reservation",
         "work.read.reservations",
         "work.read.sprint",

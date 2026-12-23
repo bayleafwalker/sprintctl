@@ -56,7 +56,7 @@ SHORT_HELP = {
     "remote-schema": "check or migrate the shared schema",
     "remote-backfill": "copy repository history between authorities",
     "migrate-to-remote": "migrate local sqlite to remote postgres",
-    "repo": "repositories in remote postgres",
+    "repo": "repositories you may read on the served backend",
 }
 
 EXAMPLES = (
