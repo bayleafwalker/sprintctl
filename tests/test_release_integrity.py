@@ -72,13 +72,14 @@ class TestReleaseIntegrity:
         schema32 recipient consent, schema33 delivery storage, and schema34
         adjunct v2 capability revisions. Minor 0.32.0 adds operator request attention,
         deferral and clearing. Minor 0.33.0 makes authority stream recovery explicit
+        and minor 0.34.0 stops work that depends on a withdrawn or rejected item
         while preserving the schema35
         owner and 32-through-35 runtime compatibility contract."""
         from sprintctl import pg_migrations
 
         with (ROOT / "pyproject.toml").open("rb") as fh:
             pyproject = tomllib.load(fh)
-        assert pyproject["project"]["version"] == __version__ == "0.33.0"
+        assert pyproject["project"]["version"] == __version__ == "0.34.0"
         assert pyproject["tool"]["sprintctl"]["remote-schema-version"] == 35
         assert pg_migrations.MINIMUM_SCHEMA_VERSION == 32
         assert pg_migrations.CURRENT_SCHEMA_VERSION == 35
