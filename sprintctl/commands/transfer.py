@@ -12,8 +12,11 @@ from typing import Any
 import click
 
 from .. import __version__
+from .. import accepted_result as _accepted_result
+from .. import backend as _backend
 from .. import contracts as _contracts
 from .. import db as _db
+from ..result_packet import PacketError
 
 
 GetConn = Callable[[dict[str, Any]], Any]
@@ -65,6 +68,17 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
         item_refs = _db.list_refs(conn, item["id"])
         if item_refs:
             refs_by_item[item["id"]] = item_refs
+    repo_id = _backend.load_backend_config(explicit_repo_id=obj.get("explicit_repo_id")).repo_id or "local"
+    result_packets = {}
+    for item in items:
+        # A copied item gets a new identity and no Release or Decision, so the
+        # result it was closed with travels as one inspectable packet.
+        try:
+            rows, carried, source = _accepted_result.read_store(_db, conn, item["id"])
+            if any(kind in ("release", "decision") for kind, _ in rows):
+                result_packets[item["id"]] = _accepted_result.create(repo_id, rows, carried, source)
+        except PacketError as exc:
+            click.echo(f"Item #{item['id']}: no result packet exported: {exc}", err=True)
     envelope = {
         "sprintctl_version": __version__,
         "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -73,6 +87,7 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
         "items": [dict(item) for item in items],
         "events": [dict(event) for event in events],
         "refs": refs_by_item,
+        "result_packets": result_packets,
         # Historical claims are archive evidence only; reservations retain
         # their advisory lifecycle state across a local backup/restore.
         "claim_history": claim_history,
@@ -154,6 +169,30 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
     except (KeyError, TypeError, ValueError) as exc:
         click.echo(f"Import aborted — invalid event history: {exc}", err=True)
         sys.exit(1)
+
+    # A packet that does not verify, or that is not about the item it is filed
+    # under, stops the import before anything is written.
+    result_packets = envelope.get("result_packets", {})
+    sources = {str(item["id"]): item for item in envelope.get("items", [])}
+    for source_id, packet in result_packets.items():
+        try:
+            report = _accepted_result.inspect(packet)
+        except PacketError as exc:
+            click.echo(f"Import aborted — invalid result packet for item {source_id}: {exc}", err=True)
+            sys.exit(1)
+        problems = report["integrity"]["problems"] or (
+            [] if report["integrity"]["self_consistent"] else ["the packet digest does not match"]
+        )
+        subject = report["subject"]
+        if source_id not in sources or (str(subject["item_id"]), subject["aggregate_uuid"]) != (
+            source_id, sources[source_id].get("aggregate_uuid")
+        ):
+            problems = [*problems, "it does not describe that item"]
+        if problems:
+            click.echo(
+                f"Import aborted — invalid result packet for item {source_id}: {'; '.join(problems)}", err=True
+            )
+            sys.exit(1)
 
     new_sprint_id = _db.create_sprint(
         conn,
@@ -247,6 +286,17 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
                 work_item_id=new_item_id,
                 payload=prepared["payload"],
             )
+
+    for source_id, packet in result_packets.items():
+        _db.create_archive_import_event(
+            conn,
+            new_sprint_id,
+            actor="sprintctl-import",
+            event_type=_contracts.ACCEPTED_RESULT_IMPORTED_EVENT_TYPE,
+            source_event_id=None,
+            work_item_id=item_id_map[int(source_id)],
+            payload={"packet_sha256": packet["packet_sha256"], "packet": packet},
+        )
 
     # Re-insert refs, remapping old item IDs to new item IDs
     refs_by_item = envelope.get("refs", {})

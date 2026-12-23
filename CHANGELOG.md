@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add `result packet export`: one item's records, the joins they declare and what is missing or unknown, from any backend, a customer work archive (`--archive`) or saved effect reads (`--effect`). See `docs/guides/inspect-result-packets.md`.
+- `result packet inspect` opens these packets. `--artifact` checks that an accept Decision names a file's digest; `--require-closed` fails on a missing or unknown join.
+- `sprintctl export` carries the result packet of each item that has a Release or Decision. `sprintctl import` verifies them before writing and keeps each on the copied item as an `accepted-result-imported` event; `result packet export --imported` returns it. Older exports still import.
+- No migration or operation catalog change.
+
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.

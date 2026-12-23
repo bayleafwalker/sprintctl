@@ -145,6 +145,13 @@ SERVED_COMMAND_ROUTES: tuple[ServedRoute, ...] = (
         precondition="item['terminal_decision_id'] is not None",
         notes="Second read of `item show`: the terminal decision of a closed item.",
     ),
+    ServedRoute("result.packet.export", "work.read.item", precondition="--archive is not given"),
+    ServedRoute("result.packet.export.decisions", "work.read.item-decisions", precondition="--archive is not given"),
+    ServedRoute("result.packet.export.reservations", "work.read.reservations", precondition="--archive is not given"),
+    ServedRoute(
+        "result.packet.export.release", "work.read.release",
+        precondition="--archive is not given", notes="One read per Release a Decision or reservation names.",
+    ),
     ServedRoute("item.unbound", "work.read.unbound"),
     ServedRoute("item.impact", "work.read.item", notes="One read per item in the bounded scope."),
     ServedRoute(
@@ -272,6 +279,7 @@ SERVED_COMMAND_DISPOSITIONS: dict[str, ServedDisposition] = {
     # Offline supplied read artifacts never resolve a backend.
     "result packet create": "local",
     "result packet inspect": "local",
+    "result packet export": "catalog",
     "reservation reserve": "catalog",
     "reservation touch": "catalog",
     "reservation reassign": "catalog",

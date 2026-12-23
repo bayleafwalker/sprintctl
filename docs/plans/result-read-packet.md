@@ -10,6 +10,11 @@ Native parent: `sprintctl#2662`. The owner approved continuing implementation on
 2026-10-18. This is a bounded offline read artifact, not fulfillment of the broader
 SP-K02 complete request/attempt/target/terminal-Decision transfer requirement.
 
+The joined packet for `sprintctl#2662` is `sprintctl-accepted-result-packet/v1`,
+made by `result packet export`; see the
+[guide](../guides/inspect-result-packets.md). The scope below is the supplied-response
+packet only.
+
 ## Frozen scope
 
 `result packet create --acceptance FILE [--continuation FILE] --output FILE`

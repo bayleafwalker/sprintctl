@@ -21,6 +21,8 @@ SESSION_CAPSULE_RECORDED_EVENT_TYPE = "session-capsule.recorded"
 ITEM_DECIDED_EVENT_TYPE = _decisions.ITEM_DECIDED_EVENT_TYPE
 ITEM_DECIDED_IMPORTED_EVENT_TYPE = "item-decided-imported"
 ITEM_EDITED_IMPORTED_EVENT_TYPE = "item-edited-imported"
+# A source item's whole result packet, kept as history on the copied item.
+ACCEPTED_RESULT_IMPORTED_EVENT_TYPE = "accepted-result-imported"
 # Request-scoped fields of an ``item-decided`` event.  They name a decision
 # row and a request of the source database, so imported history drops them.
 _ITEM_DECIDED_SOURCE_ONLY_FIELDS = ("idempotency_key", "decision_id")
@@ -34,6 +36,7 @@ _IMPORT_ONLY_EVENT_TYPES = {
     SPRINT_CLOSE_BOUNDARY_IMPORTED_EVENT_TYPE,
     ITEM_DECIDED_IMPORTED_EVENT_TYPE,
     ITEM_EDITED_IMPORTED_EVENT_TYPE,
+    ACCEPTED_RESULT_IMPORTED_EVENT_TYPE,
 }
 
 # A generic event is a note: it can describe a decision but never be one.
@@ -798,6 +801,7 @@ def requires_archive_import_handling(event_type: str, *, demote_item_edits: bool
         ITEM_DECIDED_EVENT_TYPE,
         ITEM_DECIDED_IMPORTED_EVENT_TYPE,
         ITEM_EDITED_IMPORTED_EVENT_TYPE,
+        ACCEPTED_RESULT_IMPORTED_EVENT_TYPE,
     }
     if demote_item_edits:
         types.add(ITEM_EDITED_EVENT_TYPE)
