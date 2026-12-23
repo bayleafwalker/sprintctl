@@ -31,7 +31,7 @@ def lease_basis_store():
         cur.execute(f'SET search_path TO "{schema}"')
     conn.commit()
     store = pg.PgStore(conn=conn, repo_id=repo_id)
-    pg_migrations.migrate_schema(store, target_version=35)
+    pg_migrations.migrate_schema(store)
     try:
         yield store
     finally:
@@ -123,8 +123,8 @@ def test_schema_28_lease_rows_remain_basis_unknown_and_cannot_settle(lease_basis
     store.conn.rollback()
     assert before["complete"] is True and before["available"] is False
 
-    migrated = pg_migrations.migrate_schema(store, target_version=35)
-    assert migrated["applied_versions"] == [29, 30, 31, 32, 33, 34, 35]
+    migrated = pg_migrations.migrate_schema(store)
+    assert migrated["applied_versions"] == [29, 30, 31, 32, 33, 34, 35, 36]
     assert migrated["compatibility"]["compatible"] is True
     with store.conn.cursor() as cur:
         cur.execute(

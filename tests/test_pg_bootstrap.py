@@ -12,7 +12,7 @@ from sprintctl import (
 )
 
 
-CURRENT = 35  # Existing mock migration ladder exercises the explicit pre-S4 target.
+CURRENT = pg_migrations.CURRENT_SCHEMA_VERSION
 
 
 def _migrations_from(first: int) -> list[int]:
@@ -26,6 +26,8 @@ def _migrations_from(first: int) -> list[int]:
 
 
 class _SchemaCursor:
+    row_factory = None
+
     def __init__(self, conn):
         self._conn = conn
         self._query = ""
@@ -83,6 +85,13 @@ class _SchemaCursor:
     rowcount = 0
 
     def fetchall(self):
+        # Historical import is not provisioned in this fake.
+        if "obj_description(to_regclass('evidence_item')" in self._query:
+            return [(None,)]
+        if "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname='work_evidence')" in self._query:
+            return [(False,)]
+        if "FROM pg_namespace WHERE nspname='work_evidence'" in self._query:
+            return []
         # Schema 14 folds retired capability receipts; this fake holds none.
         if "FROM authority_decision ad" in self._query or "FROM event e" in self._query:
             return []
@@ -237,7 +246,7 @@ def _stub_invocation_catalog_for_schema_state_fakes(monkeypatch):
 
     monkeypatch.setattr(agent_inbox_schema, "inspect_catalog", inspect_agent_inbox)
 
-    def inspect_approval(cur):
+    def inspect_approval(cur, *, historical_guard=False):
         available = cur._conn.approval_installed
         return {
             "table_count": 1 if available else 0,
@@ -431,6 +440,11 @@ def test_runtime_compatibility_probe_is_read_only_and_publishes_work_api():
                 "available": True,
                 "complete": True,
             },
+            "historical_import_storage": {
+                "available": False,
+                "complete": True,
+                "catalog_fingerprint": None,
+            },
             "work_lease_basis_storage": {
                 "schema_version": "sprintctl-work-lease-basis/v1",
                 "available": True,
@@ -533,7 +547,7 @@ def test_runtime_startup_rejects_ambiguous_schema_ledger():
 def test_migration_serializes_and_advances_legacy_schema_once():
     store, conn = _store(1)
 
-    result = pg.migrate_schema(store, target_version=35)
+    result = pg.migrate_schema(store)
 
     assert conn.calls[0] == (
         "SELECT pg_advisory_xact_lock(%s, %s)",
@@ -561,7 +575,7 @@ def test_migration_serializes_and_advances_legacy_schema_once():
 def test_migration_bootstraps_a_missing_schema_before_advancing():
     store, conn = _store(None)
 
-    result = pg.migrate_schema(store, target_version=35)
+    result = pg.migrate_schema(store)
 
     assert sum(query == pg.PG_DDL for query, _ in conn.calls) == 2
     assert result["from_version"] is None
@@ -572,8 +586,8 @@ def test_migration_bootstraps_a_missing_schema_before_advancing():
 def test_migration_is_idempotent_at_current_schema():
     store, conn = _store(CURRENT)
 
-    first = pg.migrate_schema(store, target_version=35)
-    second = pg.migrate_schema(store, target_version=35)
+    first = pg.migrate_schema(store)
+    second = pg.migrate_schema(store)
 
     assert first["applied_versions"] == []
     assert second["applied_versions"] == []
@@ -584,7 +598,7 @@ def test_migration_is_idempotent_at_current_schema():
 
 def test_migration_marks_only_exact_legacy_schema6_layout():
     store, conn = _store(6, maintenance_relations=3, maintenance_triggers=2)
-    result = pg.migrate_schema(store, target_version=35)
+    result = pg.migrate_schema(store)
     assert result["applied_versions"] == _migrations_from(7)
     assert conn.maintenance_relations == 4
     assert conn.marker_version == 1
@@ -594,7 +608,7 @@ def test_migration_marks_only_exact_legacy_schema6_layout():
 def test_migration_rejects_unrecognized_partial_schema6_layout():
     store, conn = _store(6, maintenance_relations=2, maintenance_triggers=0)
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="partial"):
-        pg.migrate_schema(store, target_version=35)
+        pg.migrate_schema(store)
     assert conn.commits == 0
     assert conn.rollbacks == 1
 
@@ -637,7 +651,7 @@ def test_migration_rolls_back_if_upgrade_fails_after_lock_acquisition():
     store, conn = _store(1, fail_on="ALTER TABLE ingest_record")
 
     with pytest.raises(RuntimeError, match="migration failed"):
-        pg.migrate_schema(store, target_version=35)
+        pg.migrate_schema(store)
 
     assert conn.calls[0] == (
         "SELECT pg_advisory_xact_lock(%s, %s)",
@@ -652,7 +666,7 @@ def test_version_2_migration_rolls_back_without_advancing_cursor_schema():
     store, conn = _store(2, fail_on="RENAME COLUMN ingest_offset")
 
     with pytest.raises(RuntimeError, match="migration failed"):
-        pg.migrate_schema(store, target_version=35)
+        pg.migrate_schema(store)
 
     assert conn.rollbacks == 1
     assert conn.commits == 0

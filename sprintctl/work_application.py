@@ -18,6 +18,7 @@ from .application_common import *
 from . import agent_inbox as _inbox
 from . import operator_request as _operator_request_contract
 from . import approval as _approval
+from . import blockers as _blockers
 from . import contracts as _contracts
 from . import decisions as _decisions
 from . import effect_intent as _effect
@@ -1048,15 +1049,14 @@ class WorkApplication:
         }
 
     def _public_unresolved_blockers(self, item_id: int) -> list[int]:
-        """Work ids of dependencies not yet done, from the dep rows only.
+        """Work ids of unresolved dependencies, from the dep rows only.
 
-        Same rule as :func:`get_ready_items`: a blocker counts until its
-        status is ``done``.
+        Same rule as :func:`get_ready_items` (:func:`depcore.is_unresolved`).
         """
         return [
             int(dep["item_id"])
             for dep in self.backend.list_deps_blocking(self.store, item_id)
-            if dep["blocker_status"] != "done"
+            if _blockers.is_unresolved(dep)
         ]
 
     @staticmethod
@@ -1538,11 +1538,11 @@ class WorkApplication:
             raise ApplicationRejection("dependency-rejected", str(exc), 422) from exc
         return {"repo_id": self.repo_id, "item_id": item_id, "dep_id": dep_id}
 
-    def _item_dep_remove(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _item_dep_remove(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         item_id = _positive_int(arguments.get("item_id"), "item_id")
         dep_id = _positive_int(arguments.get("dep_id"), "dep_id")
         try:
-            self.backend.remove_dep(self.store, dep_id, item_id)
+            self.backend.remove_dep(self.store, dep_id, item_id, actor=context.identity.actor)
         except ValueError as exc:
             raise ApplicationRejection("dependency-rejected", str(exc), 422) from exc
         return {"repo_id": self.repo_id, "item_id": item_id, "dep_id": dep_id}
@@ -2992,6 +2992,16 @@ class WorkApplication:
             raise ApplicationRejection("owner-capability-unavailable", "continuation receipts require schema30", 503)
 
         principal_id, workspace_id = _identity_binding(context)
+        # Both descriptors share the owner ledger, including historical v1 retries.
+        if operation == _operator_request_contract.OPERATION_PROGRESS_V2:
+            operation = _operator_request_contract.OPERATION_PROGRESS
+        scoped_reads = {_operator_request_contract.OPERATION_ATTENTION, _operator_request_contract.OPERATION_STEPS}
+        if operation in scoped_reads | {_operator_request_contract.OPERATION_DEFER,
+                                        _operator_request_contract.OPERATION_DEFER_CLEAR,
+                                        _operator_request_contract.OPERATION_PROGRESS}:
+            scope = "work:read" if operation in scoped_reads else "work:evidence"
+            if scope not in (getattr(context.identity, "authorities", None) or ()):
+                raise ApplicationRejection("authority-required", f"{operation} requires {scope}", 403)
         if (operation == _operator_request_contract.OPERATION_CONTINUATION_RECEIPT
                 and "work:write" not in (getattr(context.identity, "authorities", frozenset()) or frozenset())):
             raise ApplicationRejection("authority-required", "continuation receipt requires work:write", 403)
@@ -3013,6 +3023,12 @@ class WorkApplication:
                     if operation == _operator_request_contract.OPERATION_CONTINUATION:
                         args = _operator_request_contract.get_arguments(arguments)
                         return storage.continuation(cur, snapshot, workspace_id, args["request_id"])
+                    if operation == _operator_request_contract.OPERATION_STEPS:
+                        args = _operator_request_contract.get_arguments(arguments)
+                        return storage.steps(cur, snapshot, principal_id, workspace_id, args["request_id"])
+                    if operation == _operator_request_contract.OPERATION_ATTENTION:
+                        args = _operator_request_contract.get_arguments(arguments)
+                        return storage.attention(cur, snapshot, workspace_id, args["request_id"])
                     if operation == _operator_request_contract.OPERATION_GET:
                         args = _operator_request_contract.get_arguments(arguments)
                         return storage.get(cur, snapshot, workspace_id, args["request_id"])
@@ -3036,6 +3052,10 @@ class WorkApplication:
                 _operator_request_contract.OPERATION_DEPENDENT_WITHDRAW: (
                     _operator_request_contract.dependant_withdraw_arguments, storage.withdraw_dependant,
                     "operator_request_dependent_withdraw"),
+                _operator_request_contract.OPERATION_DEFER: (
+                    _operator_request_contract.defer_arguments, storage.set_attention, "operator_request_defer"),
+                _operator_request_contract.OPERATION_DEFER_CLEAR: (
+                    _operator_request_contract.clear_deferral_arguments, storage.set_attention, "operator_request_defer_clear"),
                 _operator_request_contract.OPERATION_PROGRESS: (
                     _operator_request_contract.progress_arguments, storage.progress,
                     "operator_request_progress"),

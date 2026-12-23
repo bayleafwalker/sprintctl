@@ -20,6 +20,7 @@ store.  `Unavailable` likewise never opens a store: it exits with the stable
 | `reservation list`, `reservation show` | Served | `work.read.reservations` supports item-scoped inspection; `work.read.reservation` is deliberately non-secret. |
 | `item add`, `item note`, `item status`, `event add/list` | Served | Existing catalog routes. |
 | `item unbound` | Served | `work.read.unbound`: items not bound to a decision, in three categories, with done items counted by resolution. |
+| `item impact` | Served | One `work.read.item` per item in the bounded scope, and `work.read.item-decisions` for items declaring `--assumption`. |
 | `item decide` | Served | `work.decision.record`, keyed by the request idempotency key; the actor is the authenticated identity. `item show` reads the terminal decision through `work.read.item-decisions`. |
 | `handoff` | Served | `work.read.handoff` builds the tracker snapshot; after local artifact output, `work.handoff.record` appends the authenticated tracker record. An unconfirmed record exits nonzero without discarding the artifact. |
 

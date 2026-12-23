@@ -272,7 +272,8 @@ class LockedStatusCases:
         with d.independent() as other:
             assert d.snapshot(iid, other) == before
 
-    def test_all_done_resolutions_resolve_activation_edges(self, status_driver):
+    # Until vuoro#2672 a rejected or withdrawn blocker also resolved its edge.
+    def test_only_abandoned_blockers_refuse_activation(self, status_driver):
         d = status_driver
         iid = d.new_item()
         successor = d.new_item(title='superseding successor')
@@ -281,6 +282,14 @@ class LockedStatusCases:
             options = {'superseded_by_item_id': successor} if kind == 'supersede' else {}
             d.backend.record_decision(d.store, blocker, kind, actor='reviewer', rationale='fixture terminal', **options)
             d.backend.add_dep(d.store, blocker, iid)
+        before = d.snapshot(iid)
+        with pytest.raises(d.backend.InvalidTransition, match='was rejected .* was withdrawn'):
+            d.transition(iid, 'active')
+        with d.independent() as other:
+            assert d.snapshot(iid, other) == before
+        for edge in d.backend.list_deps_blocking(d.store, iid):
+            if edge['blocker_resolution'] in ('rejected', 'withdrawn'):
+                d.backend.remove_dep(d.store, edge['id'], iid)
         assert d.transition(iid, 'active') is None
         with d.independent() as other:
             assert d.backend.get_work_item(other, iid)['status'] == 'active'

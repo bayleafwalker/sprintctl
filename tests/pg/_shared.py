@@ -108,7 +108,7 @@ def store(pg_test_scope):
         repo_id=repo_id,
         authority_repo_uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, f"sprintctl-repo:{repo_id}")),
     )
-    pg.init_db(s, target_version=35)
+    pg.init_db(s)
     try:
         yield s
     finally:

@@ -330,6 +330,21 @@ def _record_from_row(row: sqlite3.Row) -> OutboxRecord:
     )
 
 
+def start_fresh_stream(conn: sqlite3.Connection) -> None:
+    """Drop every record inside the caller's transaction, once they are archived.
+
+    The next append mints a new stream.  Doing this in place, not by renaming
+    the file, means a producer waiting for the write lock appends to the new
+    stream instead of to a file nobody reads.
+    """
+    if not conn.in_transaction:
+        raise ValueError("starting a fresh stream requires an open transaction")
+    conn.execute("DROP TRIGGER IF EXISTS outbox_record_is_immutable_delete")
+    conn.execute("DELETE FROM outbox_record")
+    conn.execute("DELETE FROM outbox_stream")
+    conn.execute(_DELETE_TRIGGER)
+
+
 def get_origin_stream_id(conn: sqlite3.Connection) -> str | None:
     """Return the durable producer stream ID, if this outbox has appended."""
     row = conn.execute(
@@ -571,4 +586,5 @@ __all__ = [
     "init_outbox",
     "list_records",
     "open_outbox",
+    "start_fresh_stream",
 ]

@@ -100,6 +100,96 @@ freshness value is reserved for that future evidence path.
 
 This candidate does not yet provide source-observation verification, per-
 runtime-session continuation acknowledgements, native wake/resume, local offline
-outbox reconciliation, assignment or defer-until conditions. Event reads let
+outbox reconciliation or assignment. Event reads let
 clients reconcile durable owner history; they do not prove that an event was
 delivered to a native runtime.
+
+## Deferring a request
+
+Discover all three optional operations in the current repository catalog.
+The implementation uses the existing schema 28 request event history and
+owner idempotency ledger. No migration or change to the v1 request snapshot
+is needed. An older client can still show the request without a deferral
+indicator. A missing operation means attention status is unavailable.
+
+- Read `work.request.attention-v1` with `work:read` and `request_id`. Join the
+  response to a request only at the same repository, workspace, ID and
+  revision. Refresh on mismatch. The response includes `request_revision`,
+  `review`, and the last uncleared `deferral` with `set_revision` and
+  `recorded_at`, or null. Use `review` to decide what to surface.
+- With `work:evidence`, send `work.request.defer-v1` with the request ID,
+  expected revision, idempotency key and a trigger. Use a future UTC
+  deadline such as `{"kind":"until","until":"2090-01-01T00:00:00Z"}`, or
+  `{"kind":"change","source":"release","observed_revision":"sha256:abc"}`
+  matching a source in the current packet. This checks the recorded blocker.
+  An external source change must be reconciled into the owner packet.
+- Clear with `work.request.defer-clear-v1`, the same scope and a fresh key
+  at the current revision, omitting the trigger. Both writes lock the
+  request and commit a new revision and event together. Retry lost replies
+  with identical inputs and key, then reread. A replay is historical.
+
+A live current request stays `deferred` only until the deadline or later
+activity. It returns for `review` when due, cleared, or updated. Stale
+work, changed material or expired instructions take precedence and show
+`needs-refresh`. Terminal requests show `closed`. Deferral is shared within
+the request scope, grants no authority, and never completes work or schedules
+a wake. Clients must refresh to notice time passing.
+
+## Coordinating a procedure step
+
+Discover `work.request.steps-v1` and `work.request.progress-v2` before
+relying on exclusive starts. Use v2 for all new progress submissions. Never
+fall back to v1 on rollback. This owner enforces the same checks and shares
+the idempotency ledger across both versions, but older owners accept
+unrestricted v1 progress. The schema 28 read takes `request_id` and
+`work:read`. It returns `request_id`, `request_revision`, `material_revision`,
+`readiness` and a list of steps in procedure order. Match the current
+repository, workspace, authenticated principal, request and revision before
+displaying progress. Do not share an actor-relative projection between users.
+
+- Each step has `step_id`, `status`, `ownership` and `event_revision`. An
+  unstarted step has status `unstarted`, ownership `none` and null revision.
+  Otherwise the latest step event supplies the revision. Ownership is
+  `self` or `other` relative to the authenticated principal. Conflicting
+  legacy actors or a restart after an unresolved outcome yield `conflict`
+  and `uncertain`. No client may claim such a step.
+- Only `open` readiness permits a start. `reported` means verification is
+  pending, `closed` means terminal, and `needs-refresh` means expired or
+  changed dependant work on a live request. Recheck the real target and
+  preconditions independently. The stored work status token cannot detect
+  changes that leave the same status.
+- Before acting, submit `work.request.progress-v2` with `work:evidence`,
+  status `in-progress`, current expected revision, an active work/session
+  link, step ID, note and a fresh idempotency key. A request row lock
+  serializes claim admission with request edits. The owner locks active
+  work against status changes, checks freshness, and commits the event
+  and revision together. One claim covers all dependants. Withdrawing
+  a link does not release it. Session strings do not identify operators.
+- On response loss retry with exactly the same arguments and key. That
+  result describes history. Read current progress and reconcile the
+  target before proceeding. A new key cannot repeat a start, even for
+  the same principal. An owner can mark a step `blocked` when it knows
+  no effect occurred, then restart after revalidation. Use `uncertain`
+  for a possible effect. Only the same principal can reconcile that step
+  as `completed` with a note recording the verified result. Completion
+  cannot be reopened. There is no expiry, takeover or automatic retry.
+- Direct observations (`completed`, `blocked`, `uncertain`) remain supported
+  for previously unrecorded steps. Stale instructions do not prevent
+  recording observations. A performed report remains an independent,
+  unverified assertion. It neither completes steps nor permits new starts.
+  Unfinished or conflicting progress prevents supersession and changes
+  to execution, step IDs or instructions. If ownership cannot be reconciled,
+  existing withdrawal, decline and human-attestation rules still apply.
+  Terminal decisions preserve step history and close all starts. Never
+  report success to clear a block.
+- A refresh of the blocker, reason or procedure metadata retains progress.
+  A revision records the IDs of steps whose instructions or execution
+  context changed. Those steps start afresh. Legacy revisions lacking
+  this record retain progress conservatively. Check the actual target
+  when changing instructions, step IDs or requests. Text comparison cannot
+  prove two instructions have different effects.
+
+This coordinates progress only. It grants no protected-effect authority,
+does not fence an external system, and cannot distinguish operators who
+share a principal. Independent PostgreSQL connections concurrency-test
+the single-winner application invariant. SQLite has no request owner.

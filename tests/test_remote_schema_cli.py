@@ -60,7 +60,7 @@ def test_remote_schema_migrate_command_returns_bounded_result(
     monkeypatch.setattr(
         pg_migrations,
         "migrate_schema",
-        lambda _store: {
+        lambda _store, target_version=None: {
             "schema_version": "sprintctl-remote-migration-result/v1",
             "from_version": 1,
             "to_version": 7,
@@ -89,7 +89,7 @@ def test_remote_schema_stage_maintenance_bridge_is_explicit_and_bounded(
     monkeypatch.setattr(
         pg_migrations,
         "stage_schema5_maintenance_bridge",
-        lambda _store: {
+        lambda _store, target_version=None: {
             "schema_version": "sprintctl-schema5-maintenance-bridge-result/v1",
             "remote_schema": 5,
             "installed": True,

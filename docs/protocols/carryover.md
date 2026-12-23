@@ -11,7 +11,20 @@ writes. A still-open source uses its current locked title, description,
 assignee, track and status. Existing target sprint status rules and copy fields
 are unchanged; the copy starts pending with its own aggregate identity.
 
-The transaction contains a newly needed target track, the copy, its `carryover`
+The copy keeps the source's dependencies. Every unresolved blocker of the
+source, including a withdrawn or rejected one, also blocks the copy, and every
+item the source blocks that is not done is also blocked by the copy. Finished
+dependents keep only their edge from the source, so repeated carries do not
+collect them. A blocker carried before its dependent also keeps one edge to the
+dependent's original, which the next carry drops. An edge between two carried
+items therefore ends up between their copies, whichever is carried first. The
+source's own edges stay as history; superseding it resolves the ones it blocks.
+The `carryover` event lists both sets as `waits_on_item_ids` and
+`blocks_item_ids`. Edges cannot cross repositories, so none are moved there.
+Refs are not copied.
+
+The transaction contains a newly needed target track, the copy, the copied
+edges, its `carryover`
 event, the source's ordinary `supersede` Decision naming the copy, the standard
 `item-decided` event and the source's `carried-out` event. PostgreSQL's existing
 Decision consequences for active leases and awaiting reports participate in
@@ -24,8 +37,10 @@ Preexisting tracks, Releases and reservations remain intact. Earlier items
 already committed by the same command remain committed if a later item fails.
 Retry enumerates the remaining open sources; it does not undo earlier work.
 
-SQLite acquires `BEGIN IMMEDIATE`; PostgreSQL locks the repository-scoped
-source with `FOR UPDATE`. A competing carryover waits before it can create a
+SQLite acquires `BEGIN IMMEDIATE`; PostgreSQL takes the repository lock that
+claims use, then locks the repository-scoped source with `FOR UPDATE`. A
+Decision that supersedes an item takes the same repository lock first, because
+it also locks two items. A competing carryover waits before it can create a
 copy and re-reads the source after the winner commits. A source superseded by
 the winner is then skipped, including when the competitors named different
 target sprints. This is a bounded application invariant, not a global

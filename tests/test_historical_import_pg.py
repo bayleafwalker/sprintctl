@@ -1104,3 +1104,258 @@ def test_offline_reviewed_selection_receipt_reconciliation(estate):
         )
     assert reconcile(read_receipts(), previously_confirmed=dict(enumerate(complete))) == result
     login(False)
+
+
+def work_rows(connect):
+    """Every row of every Work table except the ledger, as stored."""
+    from psycopg import sql
+
+    with connect("migration") as conn:
+        tables = [
+            row["relname"]
+            for row in conn.execute(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                "WHERE n.nspname='work' AND c.relkind='r' AND c.relname<>'schema_version' ORDER BY 1"
+            )
+        ]
+        return {
+            table: conn.execute(
+                sql.SQL("SELECT to_jsonb(t)::text AS row FROM work.{} t ORDER BY 1").format(
+                    sql.Identifier(table)
+                )
+            ).fetchall()
+            for table in tables
+        }
+
+
+def append_ordinary(connect, run, **overrides):
+    values = {
+        "idempotency_key": "populated", "request_digest": "b" * 64, "item_id": "populated",
+        "kind": "fixture", "ref": "local:fixture", "digest": "sha256:" + "c" * 64,
+        "collector": "fixture", "validity": {}, "claims": [], "provenance": {},
+        "chain_seq": 0, "chain_prev_digest": None, **overrides,
+    }
+    with connect("runtime") as conn:
+        return pg.append_evidence(pg.PgStore(conn, "fixture-target"), run, **values)
+
+
+def test_populated_upgrade_without_provisioning_then_later_install(estate, monkeypatch):
+    roles, connect, login = estate
+    migrate(estate, 35)
+    run = registered_run(estate)
+    append_ordinary(connect, run)
+    before = work_rows(connect)
+    assert before["run"] and before["evidence_item"]
+
+    monkeypatch.delenv(schema.IMPORT_ROLE_ENV)
+    monkeypatch.delenv(schema.RUNTIME_ROLE_ENV)
+    # The namespace alone is a request, so missing roles still refuse.
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="role coordinates"):
+        migrate(estate)
+    assert version(estate) == 35
+    with connect("migration") as conn:
+        conn.execute("DROP SCHEMA work_evidence")
+
+    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == []
+    assert work_rows(connect) == before
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+    assert h["compatible"]
+    assert not h["capabilities"]["historical_import_storage"]["available"]
+    with pytest.raises(pg.EvidenceChainConflict, match="historical importer"):
+        append_ordinary(
+            connect, registered_run(estate), kind="historical-source/v1"
+        )
+
+    # Roles without the namespace refuse; provisioning both installs at 36.
+    monkeypatch.setenv(schema.IMPORT_ROLE_ENV, roles["importer"])
+    monkeypatch.setenv(schema.RUNTIME_ROLE_ENV, roles["runtime"])
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
+        migrate(estate)
+    with connect("migration") as conn:
+        conn.execute("CREATE SCHEMA work_evidence")
+        assert pg_migrations.compatibility_handshake(
+            pg.PgStore(conn, "fixture-target")
+        )["compatible"]
+    assert migrate(estate)["applied_versions"] == []
+    row = materials()[0]
+    raw, digest = manifest(estate, registered_run(estate), [row])
+    approve(estate, raw, digest)
+    login(True)
+    import_row(estate, digest, 0, row)
+    assert counts(estate) == (1, 1, 1, 1, 1)
+
+
+def test_populated_upgrade_with_storage_keeps_every_existing_row(estate):
+    _, connect, _ = estate
+    migrate(estate, 35)
+    append_ordinary(connect, registered_run(estate))
+    before = work_rows(connect)
+    assert migrate(estate)["applied_versions"] == [36]
+    assert work_rows(connect) == before
+
+
+def test_lost_storage_is_refused_and_not_silently_recreated(estate):
+    _, connect, _ = estate
+    migrate(estate)
+    with connect("migration") as conn:
+        conn.execute("DROP SCHEMA work_evidence CASCADE")
+        conn.execute("CREATE SCHEMA work_evidence")
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+    assert not h["compatible"] and h["reason"] == "historical-import-storage-missing"
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="restore it from backup"):
+        migrate(estate)
+
+
+def test_interrupted_import_leaves_nothing_and_exact_retry_commits_once(estate):
+    import psycopg
+
+    _, connect, login = estate
+    migrate(estate)
+    row = materials()[0]
+    run = registered_run(estate)
+    raw, digest = manifest(estate, run, [row])
+    approve(estate, raw, digest)
+    login(True)
+    before = work_rows(connect)
+
+    # Fail the last write, after identity, material and chain item were written.
+    with connect("migration") as conn:
+        conn.execute(
+            "ALTER TABLE work_evidence.historical_receipt ADD CONSTRAINT fixture_fault CHECK(false)"
+        )
+    deny(
+        estate,
+        "importer",
+        "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+        (digest, content_digest(row), row),
+        "23514",
+    )
+    with connect("migration") as conn:
+        conn.execute("ALTER TABLE work_evidence.historical_receipt DROP CONSTRAINT fixture_fault")
+    assert counts(estate) == (1, 1, 0, 0, 0)
+
+    # Kill the importer's server process after the writes, before its commit.
+    conn = connect("importer")
+    conn.execute(
+        "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+        (digest, content_digest(row), row),
+    )
+    os.kill(conn.info.backend_pid, 15)
+    with pytest.raises(psycopg.OperationalError):
+        conn.commit()
+        conn.execute("SELECT 1")
+    conn.close()
+    assert counts(estate) == (1, 1, 0, 0, 0)
+    assert work_rows(connect) == before
+
+    receipt = import_row(estate, digest, 0, row)
+    assert import_row(estate, digest, 0, row) == receipt
+    assert counts(estate) == (1, 1, 1, 1, 1)
+
+
+def test_interrupted_migration_leaves_schema35(estate):
+    import psycopg
+
+    _, connect, _ = estate
+    migrate(estate, 35)
+    conn = connect("migration")
+    schema.install_if_provisioned(conn.cursor())
+    conn.execute("UPDATE schema_version SET version=36")
+    os.kill(conn.info.backend_pid, 15)
+    with pytest.raises(psycopg.OperationalError):
+        conn.commit()
+        conn.execute("SELECT 1")
+    conn.close()
+    assert version(estate) == 35
+    assert migrate(estate)["applied_versions"] == [36]
+
+
+def test_concurrent_import_of_one_material_through_two_manifests(estate):
+    import psycopg
+
+    _, _, login = estate
+    migrate(estate)
+    row = materials()[0]
+    digests = []
+    for _ in range(2):
+        raw, digest = manifest(estate, registered_run(estate), [row])
+        approve(estate, raw, digest)
+        digests.append(digest)
+    login(True)
+    barrier = threading.Barrier(2)
+    committed, refused = [], []
+
+    def worker(digest):
+        barrier.wait(timeout=10)
+        try:
+            committed.append(import_row(estate, digest, 0, row))
+        except psycopg.Error as exc:
+            refused.append(exc.sqlstate)
+
+    threads = [threading.Thread(target=worker, args=(d,)) for d in digests]
+    for job in threads:
+        job.start()
+    for job in threads:
+        job.join(timeout=15)
+    assert len(committed) == 1 and refused == ["23505"]
+    assert counts(estate) == (2, 2, 1, 1, 1)
+
+
+def test_history_is_immutable_even_to_its_owner(estate):
+    _, connect, login = estate
+    migrate(estate)
+    row = materials()[0]
+    raw, digest = manifest(estate, registered_run(estate), [row])
+    approve(estate, raw, digest)
+    login(True)
+    import_row(estate, digest, 0, row)
+    with connect("migration") as conn:
+        conn.execute("SELECT work_evidence.close_historical_manifest(%s,'fixture')", (digest,))
+        first_column = {
+            r["relname"]: r["attname"]
+            for r in conn.execute(
+                "SELECT c.relname,a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid "
+                "WHERE c.relnamespace='work_evidence'::regnamespace AND c.relkind='r' AND a.attnum=1"
+            )
+        }
+    assert set(first_column) == set(schema.TABLES)
+    for table, column in first_column.items():
+        for statement in (
+            f"UPDATE work_evidence.{table} SET {column}={column}",
+            f"DELETE FROM work_evidence.{table}",
+            f"TRUNCATE work_evidence.{table} CASCADE",
+        ):
+            deny(estate, "migration", statement, code="23514")
+
+
+def test_importer_reaches_only_its_two_functions(estate):
+    _, connect, login = estate
+    migrate(estate)
+    login(True)
+    with connect("importer") as conn:
+        relations = conn.execute(
+            "SELECT count(*) AS n FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname IN ('work','work_evidence') AND c.relkind='r' AND "
+            "has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')"
+        ).fetchone()["n"]
+        functions = {
+            r["proname"]
+            for r in conn.execute(
+                "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+                "WHERE n.nspname='work_evidence' AND has_function_privilege(p.oid,'EXECUTE')"
+            )
+        }
+    assert relations == 0 and functions == set(schema.IMPORT_FUNCTIONS)
+    for statement in (
+        "SELECT * FROM work.run",
+        "SELECT * FROM work.decision",
+        "INSERT INTO work.evidence_item(repo_id) VALUES('x')",
+        "SELECT * FROM work_evidence.historical_manifest",
+        "SELECT work_evidence.close_historical_manifest('x','y')",
+        "CREATE TABLE work_evidence.mine(id int)",
+        "CREATE SCHEMA mine",
+    ):
+        deny(estate, "importer", statement, code="42501")

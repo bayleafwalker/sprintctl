@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+- Add PostgreSQL schema 36: private, append-only storage for imported historical evidence, written only by a dedicated importer role against an approved manifest. Imported records never count as decisions, execution facts or authority.
+- The storage is installed only where a deployment provisions the `work_evidence` namespace and importer role. Other deployments run `remote-schema migrate` as before and need no new role. See `docs/reference/postgres-schema-compatibility.md`.
+- Runtimes accept schemas 32–36. Releases up to 0.34.0 refuse schema 36, so upgrade every service that shares a database before migrating it.
+- Evidence kind `historical-source/v1` and references starting `historical-material:` are reserved for the importer.
+- Add `remote-schema migrate --target-version` to stage an older supported schema (35 or later).
+
+## 0.34.0
+
+- **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.
+- Add `item impact`: what depends on an item, what is stopped and by what, and which decisions declared a named assumption. Links and stops it could not determine are listed as unknown. See `docs/reference/objectives.md`.
+- `maintain carryover` keeps dependencies on the copies, except those of finished dependents. Before, carrying a blocked item or its blocker to another sprint released it. Items carried earlier are not repaired.
+- `item dep remove` writes a `dep-removed` event with the actor and the blocker's state; add `--actor` for direct backends.
+- On PostgreSQL, superseding an item by its own blocker no longer deadlocks with a concurrent carryover of that blocker.
+- Refusals name at most five blockers and count the rest.
+- `item show` and `item dep list` show how a done blocker was closed.
+- No migration or operation catalog change; PostgreSQL Work35 and runtime compatibility with schemas 32–35 are unchanged.
+
+## 0.33.0
+
+- `authority reconcile` lists retired records under `retired`, and `--apply` now settles current commands beside them instead of refusing. `conflicts` still names the record that stops a stream (`stream-blocked`); `stream_blockers` gives the next command.
+- `authority quarantine` and `authority rollover` list every record they leave behind undelivered. With `--apply` they now require `--acknowledge-undelivered <digest>`, from the dry run, when one of those is valid.
+- `authority rollover` archives a copy and starts the new stream in the live outbox under the producer lock, so a concurrent append is never lost. Pending native requests stay queued.
+- `authority rollover` never replaces an existing archive, stops if an older sprintctl replaces the outbox while it runs, and reports a full disk without a traceback.
+- `authority sync` delivers everything before a record that can never be sent, instead of failing the whole batch.
+- `authority sync` and `authority reconcile` name an observation recorded as another actor (`foreign-actor`). `sync` sends the records before it and any the server has already moved past, lists it under `foreign_actor_event_ids` and exits 1.
+- `item status` and `sprint status` name the record that blocks the stream and record no new request while it is known to be stuck. A `sprint status` retry sends the same request again.
+- Reconcile no longer marks a request absent when it is admitted while the served ledger is being read.
+- Upgrade every sprintctl that shares an outbox. An older `rollover` still renames the file without a lock.
+- No migration or operation catalog change; PostgreSQL Work35 and runtime compatibility with schemas 32–35 are unchanged.
+
+## 0.32.0
+
+- Add revision-bound operator request deferral until a UTC deadline or a recorded blocker source change, with explicit clearing and replay-safe writes.
+- Expose request attention through a separate read. Changed work, stale instructions, and later activity resurface for review without altering the existing request snapshot.
+- Coordinate exclusive operator step starts across dependants with `work.request.steps-v1` and `work.request.progress-v2`. Both progress versions enforce ownership here. Use v2 to fail safely on older owners. Refreshes retain progress and uncertain steps require reconciliation.
+- Keep PostgreSQL Work35 and runtime compatibility with schemas 32–35. No migration is required.
+
 ## 0.31.4
 
 - Match operator-request catalog key validation to the owner parser and the generated TypeSpec contract.

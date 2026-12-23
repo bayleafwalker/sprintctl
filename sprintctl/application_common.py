@@ -27,6 +27,7 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from . import context_candidates, context_contract, contracts, db, handoff, maintain, outbox, sprint_detail
+from . import depcore as _depcore
 from .context_contract import _stale_after_hours
 from .maintenance_capability import (
     MaintenanceCapabilityError,
@@ -100,6 +101,8 @@ _ADMIN_SHUTDOWN_READ_OPERATIONS = frozenset(
         "work.run.delegation-get-v1",
         "work.approval.get-v1",
         "work.run.predecessor-context-v1",
+        "work.request.steps-v1",
+        "work.request.attention-v1",
         "work.request.get-v1",
         "work.request.list-v1",
         "work.request.events-v1",
@@ -318,20 +321,10 @@ def _parse_utc_timestamp(value: str | None) -> datetime | None:
 
 
 def _dependency_waiting_items(backend: Any, store: Any, sprint_id: int) -> list[dict]:
-    waiting: list[dict] = []
-    for item in backend.list_work_items(store, sprint_id=sprint_id, status="pending"):
-        unresolved = [
-            blocker for blocker in backend.list_deps_blocking(store, item["id"])
-            if blocker["blocker_status"] != "done"
-        ]
-        if unresolved:
-            waiting.append({
-                "id": item["id"], "title": item["title"], "track": item["track_name"],
-                "assignee": item.get("assignee"), "unresolved_blockers": len(unresolved),
-                "unresolved_blocker_ids": [row["item_id"] for row in unresolved],
-                "unresolved_blocker_titles": [row["blocker_title"] for row in unresolved],
-            })
-    return waiting
+    return _depcore.waiting_items(
+        backend.list_work_items(store, sprint_id=sprint_id, status="pending"),
+        lambda ident: backend.list_deps_blocking(store, ident),
+    )
 
 
 def _derive_next_work_conflicts(
@@ -343,6 +336,7 @@ def _derive_next_work_conflicts(
         conflicts.append({"kind": "stale-reservation", "severity": "warning", "summary": f"{len(stale)} reservation(s) need review after {_stale_after_hours()} hours idle.", "reservation_ids": [row["id"] for row in stale], "item_ids": [row["work_item_id"] for row in stale]})
     if active_unreserved:
         conflicts.append({"kind": "unreserved-active-work", "severity": "warning", "summary": f"{len(active_unreserved)} active item(s) have no reservation.", "item_ids": [item["id"] for item in active_unreserved]})
+    waiting = _depcore.resumable(waiting)
     if waiting:
         conflicts.append({"kind": "dependency-blocked", "severity": "warning", "summary": f"{len(waiting)} pending item(s) are waiting on unresolved blockers.", "item_ids": [item["id"] for item in waiting], "blocker_ids": sorted({blocker for item in waiting for blocker in item["unresolved_blocker_ids"]})})
     return conflicts
@@ -356,7 +350,7 @@ def _next_work_action(active_reservations: list[dict], active_unreserved: list[d
         if first["kind"] == "unreserved-active-work":
             item = active_unreserved[0]
             return {"kind": "triage-unreserved-active-item", "summary": f"Triage active item #{item['id']} with no reservation.", "item_id": item["id"], "reason": first["summary"]}
-        waiting_item = waiting[0]
+        waiting_item = _depcore.resumable(waiting)[0]
         return {"kind": "unblock-dependent-work", "summary": f"Resolve blocker #{waiting_item['unresolved_blocker_ids'][0]} to unblock item #{waiting_item['id']}.", "item_id": waiting_item["id"], "blocker_item_id": waiting_item["unresolved_blocker_ids"][0], "reason": first["summary"]}
     if active_reservations:
         row = active_reservations[0]
@@ -365,8 +359,7 @@ def _next_work_action(active_reservations: list[dict], active_unreserved: list[d
         item = ready[0]
         return {"kind": "start-ready-item", "summary": f"Start ready item #{item['id']} because it is unblocked and no active reservations are open.", "item_id": item["id"], "reason": "Ready work is available now."}
     if waiting:
-        item = waiting[0]
-        return {"kind": "resolve-blocker", "summary": f"Resolve blocker #{item['unresolved_blocker_ids'][0]} to unblock item #{item['id']}.", "item_id": item["id"], "blocker_item_id": item["unresolved_blocker_ids"][0], "reason": "All pending work is currently waiting on dependencies."}
+        return _depcore.resolve_blocker_action(waiting)
     return {"kind": "no-action", "summary": "No immediate action is suggested from current sprint state.", "reason": "There is no ready, active, blocked, or stale work to prioritize."}
 
 

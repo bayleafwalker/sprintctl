@@ -3415,7 +3415,54 @@ def _operator_request_operation_contracts() -> tuple[WorkOperationContract, ...]
               "state": {"enum": ["continuation-ready", "needs-refresh"]}},
              required=("work_item_id", "session_id", "work_revision", "current_work_revision", "state"))}},
         required=("schema", "owner", "request_id", "request_revision", "resolution", "dependants"))
+    triggers = [
+        {"kind": {"const": "until"}, "until": {"type": "string", "format": "date-time",
+                                                "pattern": r"(Z|[+]00:00)$"}},
+        {"kind": {"const": "change"}, "source": {"type": "string", "minLength": 1, "maxLength": 1024},
+         "observed_revision": {"type": "string", "minLength": 1, "maxLength": 512}},
+    ]
+    trigger = {"anyOf": [_object_schema(t, required=tuple(t)) for t in triggers]}
+    deferrals = [{**t, "set_revision": revision, "recorded_at": {"type": "string", "format": "date-time"}}
+                 for t in triggers]
+    attention = _object_schema(
+        {"request_id": request_id, "request_revision": revision,
+         "review": {"enum": ["review", "deferred", "needs-refresh", "closed"]},
+         "deferral": {"anyOf": [{"type": "null"}] + [_object_schema(d, required=tuple(d)) for d in deferrals]}},
+        required=("request_id", "request_revision", "review", "deferral"))
+    edit = {"request_id": request_id, "expected_revision": revision, "idempotency_key": idem_key}
+    progress = _object_schema(
+        {"request_id": request_id, "expected_revision": revision,
+         "work_item_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+         "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
+         "step_id": {"type": "string", "minLength": 1, "maxLength": 128},
+         "status": {"enum": ["in-progress", "completed", "blocked", "uncertain"]},
+         "note": {"type": "string", "minLength": 1, "maxLength": 2048},
+         "idempotency_key": idem_key},
+        required=("request_id", "expected_revision", "work_item_id", "session_id", "step_id",
+                  "status", "note", "idempotency_key"))
+    step_state = _object_schema(
+        {"step_id": {"type": "string", "minLength": 1, "maxLength": 128},
+         "status": {"enum": ["unstarted", "in-progress", "blocked", "uncertain", "completed"]},
+         "ownership": {"enum": ["none", "self", "other", "conflict"]},
+         "event_revision": {"anyOf": [revision, {"type": "null"}]}},
+        required=("step_id", "status", "ownership", "event_revision"))
     return (
+        WorkOperationContract("work.request.steps-v1",
+            _object_schema({"request_id": request_id}, required=("request_id",)),
+            _object_schema({"request_id": request_id, "request_revision": revision, "material_revision": revision,
+                            "readiness": {"enum": ["open", "needs-refresh", "reported", "closed"]},
+                            "steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": step_state}},
+                           required=("request_id", "request_revision", "material_revision", "readiness", "steps")),
+            "work:read", "read", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.attention-v1",
+            _object_schema({"request_id": request_id}, required=("request_id",)),
+            attention, "work:read", "read", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.defer-v1",
+            _object_schema({**edit, "trigger": trigger}, required=(*edit, "trigger")),
+            mutation, "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.defer-clear-v1",
+            _object_schema(edit, required=tuple(edit)),
+            mutation, "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
         WorkOperationContract("work.request.continuation-receipt-v1",
             _object_schema({"request_id": receipt_request_id, "resolution_event_revision": revision,
                             "work_item_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
@@ -3481,17 +3528,10 @@ def _operator_request_operation_contracts() -> tuple[WorkOperationContract, ...]
                             "next_after_revision": {"type": "integer", "minimum": 0, "maximum": 2147483647}},
                            required=("request_id", "events", "next_after_revision")),
             "work:read", "read", "not-allowed", required_remote_schema_version=28),
-        WorkOperationContract("work.request.progress-v1",
-            _object_schema({"request_id": request_id, "expected_revision": revision,
-                            "work_item_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-                            "session_id": {"type": "string", "minLength": 1, "maxLength": 256},
-                            "step_id": {"type": "string", "minLength": 1, "maxLength": 128},
-                            "status": {"enum": ["in-progress", "completed", "blocked", "uncertain"]},
-                            "note": {"type": "string", "minLength": 1, "maxLength": 2048},
-                            "idempotency_key": idem_key},
-                           required=("request_id", "expected_revision", "work_item_id", "session_id", "step_id",
-                                     "status", "note", "idempotency_key")),
-            mutation, "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.progress-v1", progress, mutation,
+            "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
+        WorkOperationContract("work.request.progress-v2", progress, mutation,
+            "work:evidence", "write", "not-allowed", required_remote_schema_version=28),
         WorkOperationContract("work.request.report-performed-v1",
             _object_schema({"request_id": request_id, "expected_revision": revision,
                             "outcome": {"enum": ["performed", "partial", "uncertain"]},

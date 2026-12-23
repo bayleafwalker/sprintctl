@@ -209,3 +209,41 @@ def test_continuation_receipt_input_bounds_and_handler_refusal():
             jsonschema.validate(args | change, contract.input_schema)
         with pytest.raises(request.RequestRefused):
             request.continuation_receipt_arguments(args | change)
+
+
+def test_defer_contract_and_parser_have_exclusive_typed_triggers():
+    import jsonschema
+
+    schema = next(c.input_schema for c in WORK_OPERATION_CONTRACTS if c.name == request.OPERATION_DEFER)
+    args = {"request_id": "req_01JBC3D4E5F6G7H8J9K0MNPQRS", "expected_revision": 1,
+            "idempotency_key": "defer-key"}
+    until = {"kind": "until", "until": "2090-10-24T11:00:00Z"}
+    source = {"kind": "change", "source": "repo", "observed_revision": "a"}
+    for trigger in (until, source):
+        data = dict(args, trigger=trigger)
+        jsonschema.validate(data, schema)
+        assert request.defer_arguments(data) == data
+    for trigger in (None, {}, {**until, **source}, dict(until, until="2090-10-24T11:00:00+02:00"),
+                    dict(source, observed_revision=""), dict(source, source="s" * 1025)):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(dict(args, trigger=trigger), schema)
+        with pytest.raises(request.RequestRefused):
+            request.defer_arguments(dict(args, trigger=trigger))
+
+
+def test_steps_read_catalog_shape_is_closed_and_schema_gated():
+    import jsonschema
+    from sprintctl.vuoro_adapter import WORK_OPERATION_CONTRACTS
+
+    operation = next(c for c in WORK_OPERATION_CONTRACTS if c.name == request.OPERATION_STEPS)
+    assert (operation.required_remote_schema_version, operation.required_authority,
+            operation.execution_semantics, operation.idempotency) == (28, "work:read", "read", "not-allowed")
+    args = {"request_id": "req_01JBC3D4E5F6G7H8J9K0MNPQRT"}
+    jsonschema.validate(args, operation.input_schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**args, "principal_id": "someone-else"}, operation.input_schema)
+    state = {"step_id": "check", "status": "in-progress", "ownership": "self", "event_revision": 2}
+    result = {**args, "request_revision": 2, "material_revision": 1, "readiness": "open", "steps": [state]}
+    jsonschema.validate(result, operation.result_schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**result, "steps": [{**state, "actor": "raw"}]}, operation.result_schema)

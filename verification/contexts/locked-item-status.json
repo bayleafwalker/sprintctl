@@ -60,7 +60,7 @@
   },
   "invariants": [
     "locked status sequencing preserves missing/revision/transition/reason/blocker precedence and None return",
-    "activation retains existing done-status blocker semantics across terminal resolutions and backend callback order",
+    "activation treats a done blocker as resolved unless it was rejected or withdrawn (criterion revised by vuoro#2672; the retained result records the earlier rule at its own implementation_sha) and retains backend callback order",
     "pending release preserves session filtering, supplied reservation-ID ordering, Release bindings and PG-only lease-ID field including an empty list",
     "done invokes the existing Decision primitive and preserves PostgreSQL lease/report consequences without inventing verification",
     "ordinary after-write/Decision/release-event faults roll back actual effects before fixture cleanup and allow retry",

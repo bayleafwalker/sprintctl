@@ -7,6 +7,7 @@ runtime mapping, without importing cli.py.
 import json
 import os
 import re
+import shlex
 import sqlite3
 import socket
 import stat
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +29,7 @@ from .. import application as _application
 from .. import backend as _backend
 from .. import authority as _authority
 from .. import authority_config as _authority_config
+from .. import authority_recovery as _recovery
 from .. import commands as _commands
 from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
@@ -561,12 +564,12 @@ def _authority_repo_uuid(repo_root: Path) -> str:
 
 
 
-def _find_pending_served_item_status_record(
+def _find_pending_served_status_record(
     outbox_path: Path,
     *,
     record_type: str,
-    item_id: int,
-    to_status: str,
+    aggregate_id: int,
+    to_status: str | None,
     reason: str | None = None,
     aggregate_uuid: str | None = None,
     basis_revision: str | None = None,
@@ -604,14 +607,14 @@ def _find_pending_served_item_status_record(
             if _authority_config.is_terminal_authority_decision(paths, event_id=record.event_id):
                 continue
             if (
-                command.refs.get("aggregate_id") == item_id
+                command.refs.get("aggregate_id") == aggregate_id
                 and (aggregate_uuid is None or command.refs.get("aggregate_uuid") == aggregate_uuid)
                 and command.payload.get("to_status") == to_status
                 and (basis_revision is None or command.basis_revision == basis_revision)
             ):
                 if to_status == "pending" and command.payload.get("reason") != reason:
                     raise click.ClickException(
-                        f"a pending durable release request for item #{item_id} already exists "
+                        f"a pending durable release request for item #{aggregate_id} already exists "
                         f"with reason {command.payload.get('reason')!r} (event "
                         f"{record.event_id}); retry this exact command with that reason, "
                         "not a new one"
@@ -622,6 +625,103 @@ def _find_pending_served_item_status_record(
     return None
 
 
+
+
+def _read_local_stream(paths) -> tuple[list[_outbox.OutboxRecord], dict[str, str]]:
+    producer = _outbox.open_outbox(paths.outbox_path)
+    try:
+        records = _outbox.list_records(producer)
+    finally:
+        producer.close()
+    return records, _recovery.read_receipts(paths, records)
+
+
+def _served_stream_blocker(
+    paths, durable: _outbox.OutboxRecord, exc: Exception, actor: str | None = None,
+) -> str | None:
+    """Explain a served sequence gap that an earlier local record causes.
+
+    The served rejection reaches the client as text only, so the expected
+    sequence is read from it.  Returns ``None`` for any other failure: only
+    then can repeating the same command succeed.
+    """
+    expected = _recovery.expected_sequence(str(exc), durable)
+    if expected is None:
+        return None
+    records, receipts = _read_local_stream(paths)
+    blocker = _recovery.stream_blocker(
+        records, receipts, durable.origin_stream_id, expected - 1, actor
+    )
+    if blocker is None:
+        return None
+    if blocker["state"] == "settled":
+        # Usually another session settled it in the meantime, so this now works.
+        return (f"Sequence {expected} is settled locally. Retry this exact command; if it fails "
+                f"the same way, run '{_recovery.RECONCILE}'.")
+    return _stream_blocked_message(records, receipts, blocker)
+
+
+def _stream_blocked_message(records, receipts, blocker: dict[str, object]) -> str:
+    """Render a blocker for a status error.
+
+    Quarantine is not advised here: reconcile is what lists the records it
+    would strand.  Once quarantined, only rollover is left, so list them now.
+    """
+    lines = []
+    blocker = {**blocker, "blocked": True}
+    if _recovery.needs_recovery(blocker):
+        if len(blocker["next_commands"]) > 1:
+            blocker["next_commands"] = [_recovery.RECONCILE]
+        else:
+            lines = _recovery.render_undelivered(_recovery.undelivered_rows(
+                records, receipts, str(blocker["origin_stream_id"]),
+                high_water=int(blocker["origin_seq"]) - 1,
+            ))
+    elif blocker["next_commands"] == [_recovery.SYNC]:
+        blocker["next_commands"] = [_recovery.RECONCILE, _recovery.SYNC]
+    return "\n".join([
+        *lines, *_recovery.render_blocker(blocker),
+        "  Repeating this command cannot succeed until that is resolved.",
+    ])
+
+
+def _known_stream_blocker(
+    config, paths, durable: _outbox.OutboxRecord | None, actor: str,
+) -> str | None:
+    """Return why a status request cannot be admitted, before one is minted.
+
+    A request minted into a stream that is already stuck can never be sent and
+    makes ``authority rollover`` refuse.  The served cursor is read only when
+    the outbox holds a record that can never be sent.  If it cannot be read,
+    the authority's own answer decides.
+    """
+    records, receipts = _read_local_stream(paths)
+    stuck = [
+        r for r in records
+        if _recovery.record_state(r, receipts, actor) not in {"sendable", "settled"}
+        and (durable is None or (r.origin_stream_id == durable.origin_stream_id
+                                 and r.origin_seq < durable.origin_seq))
+    ]
+    if not stuck:
+        return None
+    try:
+        cursors = _served.read_records(
+            config.served_profile, repo_id=config.repo_id, after_offset=0, limit=1,
+        )["stream_high_water"]
+        high_water = int(cursors.get(stuck[-1].origin_stream_id, 0))
+    except Exception as exc:  # noqa: BLE001 - advisory read; arbitration reports real failures
+        click.echo(
+            f"Note: the served cursor could not be read ({_served_failure_detail(exc)}). Local "
+            f"sequence {stuck[-1].origin_seq} ({stuck[-1].event_type}) can never be sent and may "
+            f"block this request. If it fails, run '{_recovery.RECONCILE}'.", err=True,
+        )
+        return None
+    if stuck[-1].origin_seq <= high_water:
+        return None
+    blocker = _recovery.stream_blocker(
+        records, receipts, stuck[-1].origin_stream_id, high_water, actor
+    )
+    return None if blocker is None else _stream_blocked_message(records, receipts, blocker)
 
 
 def _authority_rollout_status() -> _authority_config.AuthorityCommandStatus:
@@ -849,10 +949,9 @@ def authority_doctor(obj, as_served, check_permissions, check_sequence,
 
 
 def _served_authority_pages(
-    read_page, *, page_size: int = 250, offset_key: str = "ingest_offset",
+    read_page, *, page_size: int = 250, offset_key: str = "ingest_offset", after: int = 0,
 ) -> list[dict[str, object]]:
     """Read an offset-paginated served authority stream to completion."""
-    after = 0
     values: list[dict[str, object]] = []
     while True:
         page = read_page(after, page_size)
@@ -870,7 +969,9 @@ def _served_authority_pages(
 
 @authority_commands.command("reconcile")
 @click.option("--apply", "apply_changes", is_flag=True, default=False,
-              help="Write local receipts from the served ledger after a clean audit.")
+              help="Write local receipts for the commands the served ledger settles. Refused if a "
+                   "command conflicts with the ledger; records that only block the stream are "
+                   "reported and left alone.")
 @click.option("--json", "as_json", is_flag=True, default=False)
 @click.pass_obj
 def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
@@ -881,25 +982,27 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     receipts: served decisions settle matching commands; an old local sequence
     below the served stream high-water but absent from that ledger is marked as
     absent, so it cannot block newer served work forever.
+
+    Records of a retired type are listed under ``retired`` and nothing else:
+    they are never settled, even when the served ledger decided them, and they
+    do not stop ``--apply`` from settling current records.
+
+    ``conflicts`` also names the first record of each stream that can never be
+    sent (``stream-blocked``), so an empty list means the stream can advance.
+    Such an entry does not refuse ``--apply``.
     """
     config = _served_config_or_none(obj)
     if config is None:
         raise click.ClickException("authority reconcile requires a served backend")
     paths = _authority_config.authority_command_paths(cwd=Path.cwd())
-    producer = _outbox.open_outbox(paths.outbox_path)
-    try:
-        # Terminal receipts are local dispositions, not retry candidates.  Keep
-        # immutable command rows for audit, but never report a quarantined or
-        # served-confirmed row as pending on a later reconciliation.
-        local = [
-            r for r in _outbox.list_records(producer)
-            if r.record_class == _outbox.AUTHORITY_COMMAND
-            and not _authority_config.is_terminal_authority_decision(
-                paths, event_id=r.event_id
-            )
-        ]
-    finally:
-        producer.close()
+    records, receipts = _read_local_stream(paths)
+    # Terminal receipts are local dispositions, not retry candidates.  Keep
+    # immutable command rows for audit, but never report a quarantined or
+    # served-confirmed row as pending on a later reconciliation.
+    local = [
+        r for r in records
+        if r.record_class == _outbox.AUTHORITY_COMMAND and r.event_id not in receipts
+    ]
 
     remote_stream_high_water: dict[str, int] = {}
 
@@ -927,6 +1030,21 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
         return response.get("records")
 
     remote_entries = _served_authority_pages(read_record_page)
+    if remote_stream_high_water:
+        # The server reads a page and its cursors in separate statements, so a
+        # cursor can cover a record committed after the page was read.  Reading
+        # on from the last offset fetches every such record; keep the earlier
+        # cursors, which this second read is guaranteed to cover.
+        cursors = dict(remote_stream_high_water)
+        try:
+            last_offset = max((int(e["ingest_offset"]) for e in remote_entries), default=0)
+            remote_entries += [
+                entry for entry in _served_authority_pages(read_record_page, after=last_offset)
+                if int(entry["ingest_offset"]) > last_offset
+            ]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise click.ClickException("served authority audit returned an invalid record") from exc
+        remote_stream_high_water = cursors
     decisions = _served_authority_pages(
         lambda after, limit: _run_served(
             "authority reconcile", _served.read_decisions,
@@ -961,11 +1079,27 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     absent: list[_outbox.OutboxRecord] = []
     conflicts: list[dict[str, object]] = []
     pending: list[_outbox.OutboxRecord] = []
+    retired: list[dict[str, object]] = []
     for record in local:
         # The outbox is immutable, so installations upgraded after live claim
         # commands were retired can still contain their old rows.  Those rows
         # must remain auditable, but reconciliation cannot fingerprint them as
         # current authority commands or turn them into pending replay work.
+        if _contracts.RETIRED_RECORD_TYPE_CLASSES.get(record.event_type) == record.record_class:
+            high_water = remote_high_water.get(record.origin_stream_id, 0)
+            if record.event_id in remote_by_event:
+                position = "in-served-ledger"
+            elif record.origin_seq <= high_water:
+                position = "below-served-high-water"
+            else:
+                position = "after-served-high-water"
+            retired.append({
+                "event_id": record.event_id, "origin_stream_id": record.origin_stream_id,
+                "origin_seq": record.origin_seq, "event_type": record.event_type,
+                "served_position": position,
+                "blocks_stream": record.origin_seq == high_water + 1,
+            })
+            continue
         try:
             classified = _contracts.record_class_for_type(record.event_type).value
         except ValueError:
@@ -984,6 +1118,14 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                 pending.append(record)
             continue
         remote_record, offset = remote
+        if (remote_record.event_type, remote_record.record_class) != (
+            record.event_type, record.record_class
+        ):
+            # The two records cannot match, and a served type that is not
+            # classified this way has no canonical fingerprint to compare.
+            conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                              "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
+            continue
         local_hash = _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256
         remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
         if local_hash != remote_hash:
@@ -1001,6 +1143,53 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                               "served_ingest_offset": offset, "reason": "served-decision-invalid"})
             continue
         confirmed.append((record, decision))
+
+    # Recovery comes after --apply, so judge it by the receipts --apply writes.
+    settling = {r.event_id: str(d["outcome"]) for r, d in confirmed}
+    settling.update({r.event_id: "absent-from-served-ledger" for r in absent})
+    if not conflicts:
+        receipts.update(settling)
+    stream_blockers = []
+    undelivered: list[dict[str, object]] = []
+    stream_conflicts: list[dict[str, object]] = []
+    conflicting = {row["event_id"] for row in conflicts}
+    actor = None
+    if any(r.record_class == _outbox.OBSERVATION
+           and r.origin_seq > remote_high_water.get(r.origin_stream_id, 0) for r in records):
+        # Only an unsent observation depends on who this profile is.
+        try:
+            actor = _served.identity_current(
+                config.served_profile, repo_id=config.repo_id
+            )["actor"]
+        except Exception as exc:  # noqa: BLE001 - the ledger audit stands without it
+            click.echo(
+                f"Note: the served identity could not be read ({_served_failure_detail(exc)}); "
+                "observations recorded as another actor are not detected.", err=True,
+            )
+    for stream_id in dict.fromkeys(r.origin_stream_id for r in records):
+        high_water = remote_high_water.get(stream_id, 0)
+        blocker = _recovery.stream_blocker(records, receipts, stream_id, high_water, actor)
+        if blocker is None:
+            continue
+        stream_blockers.append(blocker)
+        if _recovery.needs_recovery(blocker):
+            undelivered += _recovery.undelivered_rows(
+                records, receipts, stream_id, high_water=high_water, ledger=remote_by_event,
+                outcomes={r.event_id: str(d["outcome"]) for r, d in confirmed},
+            )
+        if settling and not apply_changes and not conflicts:
+            blocker["next_commands"] = [
+                "sprintctl authority reconcile --apply", *blocker["next_commands"]
+            ]
+        event_id = blocker["undeliverable_event_id"] or blocker["event_id"]
+        if blocker["blocked"] and event_id not in conflicting:
+            stream_conflicts.append({
+                "event_id": event_id,
+                "origin_seq": blocker["undeliverable_seq"] or blocker["origin_seq"],
+                "reason": "stream-blocked",
+            })
+
+    missing = _recovery.missing_observations(records, remote_high_water, remote_by_event)
 
     if apply_changes and conflicts:
         raise click.ClickException("served authority reconciliation has conflicts; no local receipts were written")
@@ -1028,7 +1217,11 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                                        for r in absent],
         "pending_after_served_high_water": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
                                               for r in pending],
-        "conflicts": conflicts,
+        "retired": retired,
+        "conflicts": conflicts + stream_conflicts,
+        "stream_blockers": stream_blockers,
+        "undelivered": undelivered,
+        "observations_missing_from_served_ledger": missing,
         "applied_confirmed": applied_confirmed,
         "applied_absent": applied_absent,
     }
@@ -1037,7 +1230,52 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     else:
         click.echo("Served-authoritative reconciliation: "
                    f"{len(confirmed)} confirmed, {len(absent)} absent, "
-                   f"{len(pending)} pending, {len(conflicts)} conflicts.")
+                   f"{len(pending)} pending, {len(retired)} retired, "
+                   f"{len(conflicts)} conflicts, {len(stream_conflicts)} blocked streams.")
+        for row in conflicts:
+            click.echo(f"  sequence {row['origin_seq']}: {row['reason']} ({row['event_id']})")
+        for row in retired:
+            click.echo(f"  sequence {row['origin_seq']}: retired {row['event_type']} "
+                       f"({row['event_id']}), {row['served_position']}")
+        for line in _recovery.render_missing_observations(missing):
+            click.echo(line)
+        for line in _recovery.render_undelivered(undelivered):
+            click.echo(line)
+        for blocker in stream_blockers:
+            for line in _recovery.render_blocker(blocker):
+                click.echo(line)
+
+
+def _acknowledge_undelivered_option(command):
+    return click.option(
+        _recovery.ACKNOWLEDGE_FLAG, "acknowledged", metavar="DIGEST", default=None,
+        help="With --apply, accept that the records listed by the dry run will never be sent. "
+             "DIGEST is the value the dry run printed; it is refused if the list has changed.",
+    )(command)
+
+
+def _require_undelivered_acknowledgement(
+    undelivered: list[dict[str, object]], acknowledged: str | None, digest: str
+) -> None:
+    if acknowledged is None and not any(row["valid"] for row in undelivered):
+        return
+    if acknowledged == digest:
+        return
+    problem = (
+        "valid records would be left behind" if acknowledged is None
+        else "the records left behind are not the ones that were acknowledged"
+    )
+    raise click.ClickException("\n".join([
+        f"{problem}; nothing was written",
+        *_recovery.render_undelivered(undelivered),
+        f"To accept this list, repeat with {_recovery.ACKNOWLEDGE_FLAG} {digest}.",
+    ]))
+
+
+def _echo_apply_command(command: list[str], undelivered, digest: str) -> None:
+    if any(row["valid"] for row in undelivered):
+        command = [*command, _recovery.ACKNOWLEDGE_FLAG, digest]
+    click.echo("To apply exactly this:\n    " + shlex.join(command))
 
 
 @authority_commands.command("quarantine")
@@ -1045,14 +1283,21 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
 @click.option("--reason", required=True, help="Auditable reason the stream cannot be reconciled.")
 @click.option("--apply", "apply_changes", is_flag=True, default=False,
               help="Write local quarantine receipts; without it, only audit the target.")
+@_acknowledge_undelivered_option
 @click.option("--json", "as_json", is_flag=True, default=False)
-def authority_quarantine(stream_id: str, reason: str, apply_changes: bool, as_json: bool) -> None:
+def authority_quarantine(
+    stream_id: str, reason: str, apply_changes: bool, acknowledged: str | None, as_json: bool,
+) -> None:
     """Quarantine one irreconcilable local authority stream without replaying it.
 
     This is intentionally local-only.  It neither reads nor writes served
     state, leaves immutable outbox rows untouched, and requires an explicit
     rationale recorded beside every terminal receipt.  Use only after a
     served-led reconciliation audit cannot establish a safe outcome.
+
+    Lists every record without proof of delivery that closing the stream leaves
+    behind.  If one is valid, ``--apply`` needs the digest the dry run printed.
+    The list is checked again under the producer write lock.
     """
     try:
         canonical_stream_id = str(uuid.UUID(stream_id))
@@ -1065,22 +1310,31 @@ def authority_quarantine(stream_id: str, reason: str, apply_changes: bool, as_js
     paths = _authority_config.authority_command_paths(cwd=Path.cwd())
     producer = _outbox.open_outbox(paths.outbox_path)
     try:
+        if apply_changes:
+            # Producers append under this lock, so the list cannot change
+            # between the check and the last receipt.
+            producer.execute("BEGIN IMMEDIATE")
+        local = _outbox.list_records(producer)
+        receipts = _recovery.read_receipts(paths, local)
         records = [
-            record for record in _outbox.list_records(producer)
+            record for record in local
             if record.record_class == _outbox.AUTHORITY_COMMAND
             and record.origin_stream_id == canonical_stream_id
-            and not _authority_config.is_terminal_authority_decision(paths, event_id=record.event_id)
+            and record.event_id not in receipts
         ]
+        if not records:
+            raise click.ClickException("no pending authority commands found for stream-id")
+        undelivered = _recovery.undelivered_rows(local, receipts, canonical_stream_id)
+        digest = _recovery.acknowledgement("quarantine", canonical_stream_id, undelivered)
+        if apply_changes:
+            _require_undelivered_acknowledgement(undelivered, acknowledged, digest)
+            for record in records:
+                _authority_config.mark_terminal_authority_decision(
+                    paths, event_id=record.event_id, outcome="quarantined-divergent-stream",
+                    quarantine_reason=reason,
+                )
     finally:
         producer.close()
-    if not records:
-        raise click.ClickException("no pending authority commands found for stream-id")
-    if apply_changes:
-        for record in records:
-            _authority_config.mark_terminal_authority_decision(
-                paths, event_id=record.event_id, outcome="quarantined-divergent-stream",
-                quarantine_reason=reason,
-            )
     payload = {
         "local_only": True,
         "stream_id": canonical_stream_id,
@@ -1090,6 +1344,8 @@ def authority_quarantine(stream_id: str, reason: str, apply_changes: bool, as_js
              "event_type": record.event_type}
             for record in records
         ],
+        "undelivered": undelivered,
+        "acknowledgement": digest,
         "applied": apply_changes,
     }
     if as_json:
@@ -1097,51 +1353,78 @@ def authority_quarantine(stream_id: str, reason: str, apply_changes: bool, as_js
     else:
         action = "Quarantined" if apply_changes else "Would quarantine"
         click.echo(f"{action} {len(records)} local authority command(s) in stream {canonical_stream_id}.")
+        for line in _recovery.render_undelivered(undelivered):
+            click.echo(line)
+        if apply_changes:
+            click.echo("Next: 'sprintctl authority rollover --reason <why>'.")
+        else:
+            _echo_apply_command(
+                ["sprintctl", "authority", "quarantine", "--stream-id", canonical_stream_id,
+                 "--reason", reason, "--apply"], undelivered, digest,
+            )
 
 
 @authority_commands.command("rollover")
 @click.option("--reason", required=True, help="Auditable reason the terminal stream is being retired.")
 @click.option("--apply", "apply_changes", is_flag=True, default=False,
               help="Archive the terminal local outbox; without it, only audit rollover fitness.")
+@_acknowledge_undelivered_option
 @click.option("--json", "as_json", is_flag=True, default=False)
-def authority_rollover(reason: str, apply_changes: bool, as_json: bool) -> None:
+def authority_rollover(
+    reason: str, apply_changes: bool, acknowledged: str | None, as_json: bool,
+) -> None:
     """Start a fresh producer stream after every command in the old one is terminal.
 
-    The old SQLite outbox is retained byte-for-byte under ``.sprintctl``.  This
+    A full copy of the old SQLite outbox is retained under ``.sprintctl``.  This
     is the only local recovery for a quarantined stream whose next sequence
     cannot be admitted by the served cursor; it never replays or mutates the
     old stream.
+
+    Lists every record without proof of delivery that the archive takes with
+    it.  If one is valid, ``--apply`` needs the digest the dry run printed.  The
+    list is checked again under the producer write lock, and a producer waiting
+    for that lock appends to the new stream.  Pending native requests are not
+    part of the stream and stay queued.
     """
     if not reason.strip():
         raise click.ClickException("reason must be non-empty")
     paths = _authority_config.authority_command_paths(cwd=Path.cwd())
-    producer = _outbox.open_outbox(paths.outbox_path)
+
+    def inspect(conn) -> tuple[str, list[_outbox.OutboxRecord], list[dict[str, object]], str]:
+        records = _outbox.list_records(conn)
+        stream_id = _outbox.get_origin_stream_id(conn)
+        if stream_id is None or not records:
+            raise click.ClickException("authority outbox has no stream to roll over")
+        if {record.origin_stream_id for record in records} != {stream_id}:
+            raise click.ClickException("authority outbox contains multiple command streams; manual recovery required")
+        commands = [r for r in records if r.record_class == _outbox.AUTHORITY_COMMAND]
+        receipts = _recovery.read_receipts(paths, commands)
+        if len(receipts) != len(commands):
+            raise click.ClickException("authority stream has pending commands; reconcile or quarantine them first")
+        rows = _recovery.undelivered_rows(records, receipts, stream_id)
+        return stream_id, commands, rows, _recovery.acknowledgement("rollover", stream_id, rows)
+
     try:
-        records = [record for record in _outbox.list_records(producer)
-                   if record.record_class == _outbox.AUTHORITY_COMMAND]
-        origin_stream_id = _outbox.get_origin_stream_id(producer)
-    finally:
-        producer.close()
-    if origin_stream_id is None or not records:
-        raise click.ClickException("authority outbox has no command stream to roll over")
-    streams = {record.origin_stream_id for record in records}
-    if streams != {origin_stream_id}:
-        raise click.ClickException("authority outbox contains multiple command streams; manual recovery required")
-    pending = [record for record in records if not _authority_config.is_terminal_authority_decision(
-        paths, event_id=record.event_id
-    )]
-    if pending:
-        raise click.ClickException("authority stream has pending commands; reconcile or quarantine them first")
+        with closing(_outbox.open_outbox(paths.outbox_path)) as producer:
+            origin_stream_id, records, undelivered, digest = inspect(producer)
+    except (OSError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"could not read the outbox ({exc}); nothing was changed. "
+            "It is safe to run rollover again."
+        ) from exc
     archive = paths.state_dir / f"authority-command-outbox.{origin_stream_id}.quarantined.db"
     if apply_changes:
+        def verify(conn) -> None:
+            nonlocal records, undelivered, digest
+            _stream_id, records, undelivered, digest = inspect(conn)
+            _require_undelivered_acknowledgement(undelivered, acknowledged, digest)
+
         try:
             archive = _authority_config.archive_terminal_authority_outbox(
-                paths, origin_stream_id=origin_stream_id, reason=reason,
+                paths, origin_stream_id=origin_stream_id, reason=reason, verify=verify,
             )
         except _authority_config.AuthorityCommandConfigError as exc:
             raise click.ClickException(str(exc)) from exc
-        fresh = _outbox.open_outbox(paths.outbox_path)
-        fresh.close()
     payload = {
         "local_only": True,
         "origin_stream_id": origin_stream_id,
@@ -1149,6 +1432,8 @@ def authority_rollover(reason: str, apply_changes: bool, as_json: bool) -> None:
         "terminal_command_count": len(records),
         "archive_path": str(archive),
         "fresh_outbox_path": str(paths.outbox_path),
+        "undelivered": undelivered,
+        "acknowledgement": digest,
         "applied": apply_changes,
     }
     if as_json:
@@ -1156,6 +1441,15 @@ def authority_rollover(reason: str, apply_changes: bool, as_json: bool) -> None:
     else:
         action = "Rolled over" if apply_changes else "Would roll over"
         click.echo(f"{action} terminal authority stream {origin_stream_id}.")
+        for line in _recovery.render_undelivered(undelivered):
+            click.echo(line)
+        if apply_changes:
+            click.echo(f"The old outbox is kept at {archive}.")
+        else:
+            _echo_apply_command(
+                ["sprintctl", "authority", "rollover", "--reason", reason, "--apply"],
+                undelivered, digest,
+            )
 
 
 @authority_commands.command("mode")
@@ -1331,6 +1625,11 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
     one record. Each is skipped without stopping anything after it and
     reported under ``unsupported_command_event_ids``.
 
+    A batch never spans a record that cannot be sent (a retired, unknown or
+    unsupported type, or a quarantined command). If the served cursor still
+    needs that record, everything before it is delivered, the pass stops there,
+    names it and exits 1.
+
     Nothing else stalls a pass. This path once stopped at the first command
     whose payload named a ``...credential_ref`` with no matching local proof
     sidecar, mirroring ``synchronize_outbox``'s stop-at-first-gap rule. No
@@ -1338,14 +1637,14 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
     (``_canonical_authority_payload`` in contracts.py), so that gap is now
     unreachable and ``pending_command_event_ids`` is always empty here.
 
-    Note on actor identity: the server rejects any record -- observation or
-    command -- whose ``actor`` does not match the authenticated served
-    identity (``_validate_record`` in application.py). An observation
-    durably recorded via ``event observation add --actor`` under a mismatched
-    actor is therefore permanently unflushable through served sync: every
-    retry hits the same ``actor-mismatch`` rejection forever. This is known,
-    accepted behavior for #1195 Group C -- not something this sync path
-    attempts to detect or repair.
+    Note on actor identity: the server refuses a whole batch if it holds an
+    observation whose ``actor`` is not the authenticated served identity
+    (``_validate_record`` in work_application.py).  Such an observation, e.g.
+    from ``event observation add --actor``, can never be sent by this profile.
+    When that happens this path sends the records around it.  If the served
+    cursor has not passed it, e.g. under an earlier identity, it is reported under
+    ``foreign_actor_event_ids`` and exits 1; ``authority reconcile`` names it if
+    it blocks the stream.
     """
     resolved_context = _resolved_context(config)
     rollout_paths = _authority_config.authority_command_paths(cwd=Path.cwd())
@@ -1372,19 +1671,22 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
 
     included: list[_outbox.OutboxRecord] = []
     unsupported_event_ids: list[str] = []
+    # A batch must not reach across a record that is never sent.  If the served
+    # cursor still needs that record, the gap would roll back the observations
+    # before it too, and no later pass could make progress.
+    segments: list[list[_outbox.OutboxRecord]] = [[]]
+    receipts = _recovery.read_receipts(rollout_paths, records)
 
     for record in records:
-        if record.record_class == _outbox.OBSERVATION:
+        state = _recovery.record_state(record, receipts)
+        if state == "sendable":
             included.append(record)
+            segments[-1].append(record)
             continue
         if record.event_type not in _application.SUPPORTED_BATCH_TYPES:
             unsupported_event_ids.append(record.event_id)
-            continue
-        if _authority_config.is_terminal_authority_decision(
-            rollout_paths, event_id=record.event_id
-        ):
-            continue
-        included.append(record)
+        if state != "settled" and segments[-1]:
+            segments.append([])
 
     commands_by_event_id = {
         record.event_id: record
@@ -1394,38 +1696,84 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
 
     uploaded_observation_count = 0
     decisions: list[dict[str, object]] = []
-    for start in range(0, len(included), batch_size):
-        chunk = included[start : start + batch_size]
-        if not chunk:
-            continue
-        key = _application.batch_idempotency_key(chunk)
-        result = _run_served(
-            "authority sync",
-            _served.batch_apply,
-            config.served_profile,
-            repo_id=config.repo_id,
-            records=[_served_record_argument(r) for r in chunk],
-            idempotency_key=key,
-            resolved_context=resolved_context,
-        )
-        for item in result.get("results", []):
-            if item.get("kind") == "decision":
-                decisions.append(item)
-            else:
-                uploaded_observation_count += 1
-
-    for decision in decisions:
-        event_id = decision.get("event_id")
-        record = commands_by_event_id.get(event_id)
-        if record is None:
-            raise click.ClickException(
-                "served authority sync returned a decision for a record that was not sent"
+    blocked_message = None
+    actor: str | None = None
+    foreign: list[_outbox.OutboxRecord] = []
+    cursor_notes: list[str] = []
+    chunks = [
+        segment[start : start + batch_size]
+        for segment in segments for start in range(0, len(segment), batch_size)
+    ]
+    while chunks:
+        chunk = chunks.pop(0)
+        try:
+            result = _served.batch_apply(
+                config.served_profile,
+                repo_id=config.repo_id,
+                records=[_served_record_argument(r) for r in chunk],
+                idempotency_key=_application.batch_idempotency_key(chunk),
             )
-        _authority_config.mark_terminal_authority_decision(
-            rollout_paths,
-            event_id=record.event_id,
-            outcome=decision.get("outcome"),
-        )
+        except Exception as exc:  # noqa: BLE001 - surface any served-mode failure uniformly
+            if actor is None and "actor" in str(exc):
+                # One foreign observation refuses its whole batch.  Send what
+                # is before and after it separately.
+                actor = _run_served(
+                    "authority sync", _served.identity_current, config.served_profile,
+                    repo_id=config.repo_id, resolved_context=resolved_context,
+                )["actor"]
+                remaining, chunks = [chunk, *chunks], []
+                for candidate in remaining:
+                    part: list[_outbox.OutboxRecord] = []
+                    for record in candidate:
+                        if _recovery.record_state(record, receipts, actor) != "foreign-actor":
+                            part.append(record)
+                            continue
+                        foreign.append(record)
+                        chunks.append(part)
+                        part = []
+                    chunks.append(part)
+                chunks = [part for part in chunks if part]
+                if foreign:
+                    continue
+            passed = _recovery.cursor_past(str(exc), chunk)
+            if passed is not None:
+                # The served cursor covers a record its ledger does not hold.
+                # Nothing below the cursor can be admitted, so send the rest.
+                stream_id, expected = passed
+                chunks = [
+                    kept for candidate in (chunk, *chunks)
+                    if (kept := [r for r in candidate if r.origin_stream_id != stream_id
+                                 or r.origin_seq >= expected])
+                ]
+                cursor_notes.append(
+                    f"Records below sequence {expected} were not sent again: the served cursor is "
+                    f"past them, but its ledger lacks at least one. Run '{_recovery.RECONCILE}'."
+                )
+                continue
+            refused = next(
+                (r for r in chunk if _recovery.expected_sequence(str(exc), r) is not None), chunk[0]
+            )
+            blocked_message = _served_stream_blocker(rollout_paths, refused, exc, actor)
+            if blocked_message is None:
+                click.echo(
+                    f"Error: served authority sync failed: {_served_failure_detail(exc)}\n"
+                    f"{_render_resolved_context(resolved_context)}", err=True,
+                )
+                sys.exit(1)
+            break
+        for item in result.get("results", []):
+            if item.get("kind") != "decision":
+                uploaded_observation_count += 1
+                continue
+            record = commands_by_event_id.get(item.get("event_id"))
+            if record is None:
+                raise click.ClickException(
+                    "served authority sync returned a decision for a record that was not sent"
+                )
+            decisions.append(item)
+            _authority_config.mark_terminal_authority_decision(
+                rollout_paths, event_id=record.event_id, outcome=item.get("outcome"),
+            )
 
     try:
         native_pending = _evidence_intake.status(rollout_paths.outbox_path)["pending_evidence_request_ids"]
@@ -1461,6 +1809,23 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         "pending_reserve_request_ids": reserve_pending,
         "pending_proposal_request_ids": proposal_pending,
     }
+    if foreign:
+        # Those the cursor already covers block nothing, e.g. observations
+        # delivered before this profile changed identity.
+        cursors = _run_served(
+            "authority sync", _served.read_records, config.served_profile, after_offset=0,
+            limit=1, repo_id=config.repo_id, resolved_context=resolved_context,
+        )["stream_high_water"]
+        foreign = [r for r in foreign if r.origin_seq > cursors.get(r.origin_stream_id, 0)]
+    if foreign:
+        payload["foreign_actor_event_ids"] = [record.event_id for record in foreign]
+        cursor_notes.append(
+            f"{len(foreign)} observation(s) recorded as another actor than {actor!r} were not sent; "
+            f"the server refuses them. First: sequence {foreign[0].origin_seq}, recorded as "
+            f"{foreign[0].actor!r}. Run '{_recovery.RECONCILE}'."
+        )
+    if blocked_message is not None:
+        payload["stream_blocked"] = True
     if native_status_error is not None:
         payload["native_evidence_status_error"] = native_status_error
     if reserve_status_error is not None:
@@ -1490,11 +1855,17 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
             click.echo(f"{len(proposal_pending)} native proposal requests pending; use authority proposal-sync.", err=True)
         if unsupported_event_ids:
             click.echo(
-                "these authority commands are not supported over the served batch "
+                "these records are not supported over the served batch "
                 f"operation; unsupported event ids: {', '.join(unsupported_event_ids)}",
                 err=True,
             )
         click.echo(_render_resolved_context(resolved_context))
+    for note in cursor_notes:
+        click.echo(f"Note: {note}", err=True)
+    if blocked_message is not None:
+        click.echo(f"Error: authority sync stopped before the end of the outbox.\n{blocked_message}", err=True)
+    if blocked_message is not None or foreign:
+        sys.exit(1)
 
 
 @authority_commands.command("reserve-queue")

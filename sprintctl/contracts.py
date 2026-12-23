@@ -120,6 +120,30 @@ SPRINTCTL_RECORD_TYPE_CLASSES: dict[str, RecordClass] = {
     "command.rejected": RecordClass.REMOTE_DECISION,
 }
 
+# Types the matrix once classified, with the class they carried.  An immutable
+# outbox or ledger can still hold them, so audits must be able to name them.
+# They are not part of the matrix: nothing may write, send or arbitrate one.
+RETIRED_RECORD_TYPE_CLASSES: dict[str, RecordClass] = {
+    "claim.acquire": RecordClass.AUTHORITY_COMMAND,
+    "claim.renew": RecordClass.AUTHORITY_COMMAND,
+    "claim.handoff": RecordClass.AUTHORITY_COMMAND,
+    "claim.release": RecordClass.AUTHORITY_COMMAND,
+    "item.done-from-claim": RecordClass.AUTHORITY_COMMAND,
+    "capability-receipt.accept": RecordClass.AUTHORITY_COMMAND,
+    "claim.granted": RecordClass.REMOTE_DECISION,
+    "claim.renewed": RecordClass.REMOTE_DECISION,
+    "claim.handed-off": RecordClass.REMOTE_DECISION,
+    "claim.released": RecordClass.REMOTE_DECISION,
+    "claim.expired": RecordClass.REMOTE_DECISION,
+    "claim.denied": RecordClass.REMOTE_DECISION,
+    "item.done-from-claim.completed": RecordClass.REMOTE_DECISION,
+    "capability-receipt.accepted": RecordClass.REMOTE_DECISION,
+}
+
+
+class RetiredRecordTypeError(ValueError):
+    """A record type that was once valid and is no longer classified."""
+
 
 def record_class_for_type(record_type: str) -> RecordClass:
     """Return the matrix-defined semantic class for a sprintctl record type."""
@@ -128,6 +152,10 @@ def record_class_for_type(record_type: str) -> RecordClass:
     try:
         return SPRINTCTL_RECORD_TYPE_CLASSES[record_type]
     except KeyError as exc:
+        if record_type in RETIRED_RECORD_TYPE_CLASSES:
+            raise RetiredRecordTypeError(
+                f"record_type is retired and not classified by the sprintctl matrix: {record_type}"
+            ) from exc
         raise ValueError(f"record_type is not classified by the sprintctl matrix: {record_type}") from exc
 
 

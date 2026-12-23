@@ -39,7 +39,7 @@ def receipt_store(pg_test_scope, store):
             cur.execute(f'SET search_path TO "{schema}"')
         conn.commit()
         store = pg.PgStore(conn=conn, repo_id=repo_id)
-        pg_migrations.migrate_schema(store, target_version=35)
+        pg_migrations.migrate_schema(store)
         yield store
     finally:
         conn.rollback()
@@ -493,7 +493,7 @@ def test_correlation_failure_rolls_back_run_ledger_and_receipts(receipt_store, m
 
 def test_schema23_catalog_is_exact_and_receipts_are_immutable(receipt_store):
     store = receipt_store
-    assert store.remote_schema_version == 35
+    assert store.remote_schema_version == 36
     handshake = pg_migrations.compatibility_handshake(store)
     capability = handshake["capabilities"]["run_invocation_storage"]
     assert handshake["compatible"] is True

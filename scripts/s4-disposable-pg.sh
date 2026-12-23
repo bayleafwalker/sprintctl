@@ -16,7 +16,7 @@ chmod 700 "$root"
 mkdir -m700 "$root/sock"
 "$pg_bin/initdb" -D "$root/data" -U pgadmin_s4_disposable --auth-local=trust --auth-host=reject --no-locale -E UTF8 >"$root/init.log"
 "$pg_bin/pg_ctl" -D "$root/data" -l "$root/server.log" -o "-k $root/sock -c listen_addresses='' -p 55483" start >/dev/null
-trap '"$pg_bin/pg_ctl" -D "$root/data" -m fast stop >/dev/null; printf "Disposable evidence: %s\n" "$root"' EXIT
+trap '"$pg_bin/pg_ctl" -D "$root/data" -m fast stop >/dev/null; rm -rf "$root"' EXIT
 env -i PATH="$PATH" HOME="$root" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
   SPRINTCTL_S4_DISPOSABLE_ROOT="$root" SPRINTCTL_S4_PG_BIN="$pg_bin" PYTHONPATH="$PWD" \
   "$test_python" -m pytest -q tests/test_historical_import_pg.py "$@" | tee "$root/pytest.log"

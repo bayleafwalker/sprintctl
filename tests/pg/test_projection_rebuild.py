@@ -35,7 +35,7 @@ def actor(repo_id, *, initialize=False):
         assert_disposable_connection(conn)
         store = pg.PgStore(conn=conn, repo_id=repo_id)
         if initialize:
-            pg.init_db(store, target_version=35)
+            pg.init_db(store)
         yield store
     finally:
         conn.close()

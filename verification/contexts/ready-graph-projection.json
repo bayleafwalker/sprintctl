@@ -55,7 +55,7 @@
   },
   "invariants": [
     "pending-only sprint-scoped graph projection preserves complete backend row fields and native types",
-    "a blocker with done status resolves its edge regardless of terminal resolution",
+    "a done blocker resolves its edge unless its resolution is rejected or withdrawn (criterion revised by vuoro#2672; the retained result records the earlier rule at its own implementation_sha)",
     "priority fallback/override and timestamp/id tie ordering are preserved",
     "PG parked items are filtered before blocker reads; SQLite gains no parking behavior",
     "input rows and blocker collections remain unchanged; result enrichment uses fresh dictionaries",
@@ -70,6 +70,7 @@
     "tests/pg/test_ready_projection.py"
   ],
   "implementation_anchors": [
+    "sprintctl/blockers.py::is_unresolved",
     "sprintctl/depcore.py::_ready_items",
     "sprintctl/db.py::get_ready_items",
     "sprintctl/pg.py::get_ready_items"

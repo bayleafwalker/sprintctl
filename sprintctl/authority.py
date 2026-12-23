@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from . import contracts, decisions, outbox, pg, releases
+from . import blockers as _blockers
 from . import reservation as _reservation
 from .db import (
     SPRINT_TRANSITIONS,
@@ -331,20 +332,22 @@ def _handle_item(
     if to_status == "active":
         cur.execute(
             """
-            SELECT d.item_id FROM dep d
+            SELECT d.id, d.item_id, d.blocked_item_id, blocker.status AS blocker_status,
+                   blocker.resolution AS blocker_resolution
+            FROM dep d
             JOIN work_item blocker
               ON blocker.repo_id = d.repo_id AND blocker.id = d.item_id
             WHERE d.repo_id = %s AND d.blocked_item_id = %s
-              AND blocker.status <> 'done'
             ORDER BY d.item_id
             """,
             (store.repo_id, item["id"]),
         )
-        blockers = [int(row["item_id"]) for row in cur.fetchall()]
-        if blockers:
+        unresolved = [row for row in cur.fetchall() if _blockers.is_unresolved(row)]
+        if unresolved:
             raise _RejectedCommand(
                 "unresolved-dependencies",
-                f"item has unresolved blockers: {blockers}",
+                f"item has unresolved blockers: {_blockers.blocker_ids(unresolved)}"
+                f"{_blockers.abandoned_note(unresolved)}",
                 current_revision=current_revision,
             )
 
@@ -426,6 +429,8 @@ def _handle_decision(
     envelope: contracts.AuthorityCommand,
 ) -> dict[str, Any]:
     """Arbitrate ``decision.record``: the first-class decision command."""
+    if envelope.payload.get("superseded_by_aggregate_uuid") is not None:
+        pg._lock_repo_for_claims(cur, store)  # before two items, as in record_decision_keyed
     item = _lock_item(cur, store, str(_required_ref(envelope, "aggregate_uuid")))
     current_revision = item_revision(item)
     _check_basis(envelope, current_revision)

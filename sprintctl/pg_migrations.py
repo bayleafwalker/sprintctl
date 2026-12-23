@@ -16,6 +16,8 @@ from typing import Any, Mapping
 
 WORK_API_VERSION = "sprintctl-work/v1"
 CURRENT_SCHEMA_VERSION = 36
+# Oldest schema a deployment may stage explicitly instead of the latest.
+MINIMUM_MIGRATION_TARGET = 35
 # The v0.3 release is a coordinated schema/runtime cutover, so the runtime
 # admits exactly the schema it was built against.  A wider window would be a
 # false promise: reservation storage only arrived in schema 8, the live
@@ -69,7 +71,9 @@ CURRENT_SCHEMA_VERSION = 36
 # 34 adds adjunct v2 capability revisions bound to an exact v1 declaration
 # revision; the v1 directory and declaration tables remain unchanged.
 # 35 records portable work restores and their source-only receipt history.
-# 36 adds owner-provisioned isolated historical material and manifest receipts.
+# 36 adds isolated historical material and manifest receipts. The storage is
+# installed only where the deployment provisioned it; elsewhere the ledger
+# advances without it, so later migrations never depend on an importer role.
 MINIMUM_SCHEMA_VERSION = 32
 MAXIMUM_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION
 STARTUP_MODE_ENV = "SPRINTCTL_REMOTE_SCHEMA_MODE"
@@ -266,7 +270,14 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
             from .agent_inbox_schema import inspect_catalog as inspect_agent_inbox
             agent_inbox = inspect_agent_inbox(cur)
             from .approval_schema import inspect_catalog as inspect_approval
-            approval = inspect_approval(cur, historical_guard=True) if state.version == 36 else inspect_approval(cur)
+            historical_storage = None
+            if state.version is not None and state.version >= 36:
+                from .historical_import_schema import inspect_catalog as inspect_historical
+                historical_storage = inspect_historical(cur)
+            approval = inspect_approval(
+                cur,
+                historical_guard=bool(historical_storage and historical_storage["available"]),
+            )
             from .delegation_schema import inspect_catalog as inspect_delegation
             if state.version is not None and state.version >= 31:
                 from . import work_currentness_schema
@@ -287,11 +298,7 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
             agent_capabilities = inspect_agent_capabilities(cur)
             cur.execute("SELECT to_regclass('work_archive_restore') IS NOT NULL AS available")
             archive_restore_available = bool(_value(cur.fetchone(), "available"))
-            historical_storage = None
-            if state.version == 36:
-                from .historical_import_schema import inspect_catalog as inspect_historical
-                historical_storage = inspect_historical(cur)
-            elif state.version is not None and MINIMUM_SCHEMA_VERSION <= state.version < 36:
+            if state.version is not None and MINIMUM_SCHEMA_VERSION <= state.version < 36:
                 # An empty preprovisioned namespace is allowed at the previous
                 # coordinate. Populated history under an old ledger is not a
                 # valid schema36 deployment and may not be silently served.
@@ -332,7 +339,7 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
         and agent_capabilities["complete"]
         and (state.version is None or state.version < 34 or agent_capabilities["available"])
         and (state.version is None or state.version < 35 or archive_restore_available)
-        and (historical_storage is None or (historical_storage["available"] and historical_storage["complete"]))
+        and (historical_storage is None or historical_storage["complete"])
         and continuation_receipts["complete"]
         and (state.version is None or state.version < 30 or continuation_receipts["available"])
     )
@@ -392,10 +399,12 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
         reason = "agent-capability-storage-missing"
     elif state.version >= 35 and not archive_restore_available:
         reason = "work-archive-restore-storage-missing"
-    elif historical_storage is not None and not historical_storage["available"]:
-        reason = "historical-import-storage-missing"
     elif historical_storage is not None and not historical_storage["complete"]:
-        reason = "historical-import-storage-invalid"
+        reason = (
+            "historical-import-storage-invalid"
+            if historical_storage["available"]
+            else "historical-import-storage-missing"
+        )
     else:
         reason = None
     return {
@@ -511,7 +520,7 @@ def require_compatible_schema(store: Any) -> dict[str, Any]:
 def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str, Any]:
     """Apply canonical migrations through an explicit supported target (latest by default)."""
     target = CURRENT_SCHEMA_VERSION if target_version is None else target_version
-    if type(target) is not int or target not in (35, CURRENT_SCHEMA_VERSION):
+    if type(target) is not int or not MINIMUM_MIGRATION_TARGET <= target <= CURRENT_SCHEMA_VERSION:
         raise RemoteSchemaMigrationError("unsupported explicit migration target")
     # Import lazily so importing the runtime compatibility probe never imports
     # or executes the DDL-bearing PostgreSQL backend module.
@@ -733,17 +742,21 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
                 install(cur)
                 cur.execute("UPDATE schema_version SET version = %s", (35,))
                 applied.append(35)
-            if target == 36 and state.version < 36:
-                from .historical_import_schema import install
-                install(cur)
-                cur.execute("UPDATE schema_version SET version = %s", (36,))
-                applied.append(36)
-                # Independently qualify all existing owner guards plus the new
-                # history boundary while the same DDL/ledger transaction can
-                # still roll back. Never publish a schema36 ledger that the
-                # composed read-only owner handshake would refuse.
-                if not compatibility_handshake(store)["compatible"]:
-                    raise RemoteSchemaMigrationError("schema36 complete owner compatibility qualification failed")
+            if target >= 36:
+                from . import historical_import_schema as historical
+
+                # Also runs above 36: a deployment may provision historical
+                # import long after its ledger passed this version.
+                installed = historical.install_if_provisioned(cur)
+                if state.version < 36:
+                    cur.execute("UPDATE schema_version SET version = %s", (36,))
+                    applied.append(36)
+                if installed and not compatibility_handshake(store)["compatible"]:
+                    # Qualify the whole owner catalog while the DDL can still
+                    # roll back: the store adds triggers to existing tables.
+                    raise RemoteSchemaMigrationError(
+                        "historical import storage failed the complete owner compatibility check"
+                    )
         store.conn.commit()
     except Exception:
         store.conn.rollback()

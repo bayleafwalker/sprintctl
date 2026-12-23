@@ -47,7 +47,7 @@ def _connect(**options) -> pg.PgStore:
     conn = psycopg.connect(_PG_URL, row_factory=dict_row, **options)
     assert_disposable_connection(conn)
     store = pg.PgStore(conn=conn, repo_id="itest-agent-inbox-bootstrap")
-    pg_migrations.migrate_schema(store, target_version=35)  # no-op past 25; records the handshake version
+    pg_migrations.migrate_schema(store)  # no-op past 25; records the handshake version
     return store
 
 
@@ -716,7 +716,7 @@ def test_append_only_records_refuse_update_and_delete(w):
 def test_schema_29_handshake_still_reports_the_agent_inbox_catalog(w):
     compatibility = pg_migrations.compatibility_handshake(w.c.store)
     storage = compatibility["capabilities"]["agent_inbox_storage"]
-    assert compatibility["compatible"] and compatibility["remote_schema"]["actual"] == 35
+    assert compatibility["compatible"] and compatibility["remote_schema"]["actual"] == 36
     assert storage["available"] and storage["complete"] and storage["table_count"] == 6
     assert storage["catalog_fingerprint"] == storage["expected_catalog_fingerprint"]
 

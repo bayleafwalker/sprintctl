@@ -1,9 +1,10 @@
-"""Deployment-owned schema 36: isolated, manifest-scoped historical import.
+"""Schema 36: isolated, manifest-scoped historical import storage.
 
 No normal Work runtime operation receives the importer role or raw data. The
-DDL owner installs this store only after the deployment owner provisions the
-empty isolated namespace and NOLOGIN importer. All effect authority remains
-with the ordinary Work owner.
+migration owner installs this store only where the deployment provisioned the
+empty ``work_evidence`` namespace and a NOLOGIN importer role. A deployment that
+imports no history provisions neither and runs at schema 36 without the store.
+All effect authority remains with the ordinary Work owner.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ IMPORT_ROLE_ENV = "SPRINTCTL_WORK_EVIDENCE_IMPORT_ROLE"
 RUNTIME_ROLE_ENV = "SPRINTCTL_WORK_RUNTIME_ROLE"
 NAMESPACE = "work_evidence"
 IMPORT_FUNCTIONS = ("import_historical_material", "historical_import_receipt")
+# On work.evidence_item, outside the store: losing the store is then detectable.
+INSTALLED_MARKER = "sprintctl-historical-import:installed"
 TABLES = (
     "import_policy",
     "historical_manifest",
@@ -124,6 +127,37 @@ def _role_boundary(
         ),
     )
     return rows == [[False, False, False, False, False, False]]
+
+
+def _installed_marker(cur) -> bool:
+    return _rows(
+        cur, "SELECT obj_description(to_regclass('evidence_item'),'pg_class')"
+    ) == [[INSTALLED_MARKER]]
+
+
+def install_if_provisioned(cur: Any) -> bool:
+    """Install the store when this deployment asks for it; return whether it did.
+
+    Either role coordinate or an existing namespace is a request, and every
+    partial or invalid request still refuses. Only a deployment with none of
+    them is left without the store.
+    """
+    namespace = _rows(
+        cur, "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname='work_evidence')"
+    ) == [[True]]
+    if not (
+        namespace or os.environ.get(IMPORT_ROLE_ENV) or os.environ.get(RUNTIME_ROLE_ENV)
+    ):
+        return False
+    state = inspect_catalog(cur)
+    if state["available"] and state["complete"]:
+        return False
+    _need(
+        not _installed_marker(cur),
+        "installed historical import storage is missing or altered; restore it from backup",
+    )
+    install(cur)
+    return True
 
 
 def install(cur: Any) -> None:
@@ -243,6 +277,11 @@ def install(cur: Any) -> None:
             )
         )
     )
+    cur.execute(
+        sql.SQL("COMMENT ON TABLE work.evidence_item IS {}").format(
+            sql.Literal(INSTALLED_MARKER)
+        )
+    )
     checked = inspect_catalog(cur)
     _need(
         checked["complete"] and checked["available"],
@@ -281,6 +320,15 @@ def _catalog_content(cur) -> dict:
     return {key: _rows(cur, q) for key, q in queries.items()}
 
 
+def _absent(cur) -> dict:
+    """No store: fine unless this database once had it."""
+    return {
+        "available": False,
+        "complete": not _installed_marker(cur),
+        "catalog_fingerprint": None,
+    }
+
+
 def inspect_catalog(cur: Any) -> dict:
     """Read-only exact structural and role ACL check; never reads private rows."""
     rows = _rows(
@@ -288,11 +336,11 @@ def inspect_catalog(cur: Any) -> dict:
         "SELECT pg_get_userbyid(nspowner),obj_description(oid,'pg_namespace') FROM pg_namespace WHERE nspname='work_evidence'",
     )
     if not rows:
-        return {"available": False, "complete": True, "catalog_fingerprint": None}
+        return _absent(cur)
     owner, description = rows[0]
     content = _catalog_content(cur)
     if not any(content.values()) and description is None:
-        return {"available": False, "complete": True, "catalog_fingerprint": None}
+        return _absent(cur)
     fingerprint = hashlib.sha256(
         json.dumps(content, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
