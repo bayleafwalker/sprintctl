@@ -51,6 +51,7 @@ def _assert_release_order(workflow: str) -> None:
     gateway_job = GATEWAY_WORKFLOW.read_text(encoding="utf-8")
     assert 'python-version: "3.12"' in gateway_job
     assert "--frozen --extra dev --extra remote --extra gateway-test" in gateway_job
+    assert "tests/test_served_onboarding.py" in gateway_job
     assert "vuoro_service.gateway_identity" in gateway_job
     assert "tests/test_recipient_admission_adapter.py" in gateway_job
     assert "test_private_adapter_rechecks_gateway_expiry_after_owner_lock_wait" in gateway_job

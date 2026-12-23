@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Behaviour change:** in served mode, `sprintctl doctor` fails if the server does not accept the credential for this repository. Before, it reported that in `identity_error` and exited 0.
+- `sprintctl doctor` tells served failures apart by finding and exit code: unreachable (3), not authenticated (4), revoked or expired (5), repository not covered (6), catalog incomplete (7). These replace `schema-unavailable` and `schema-version-mismatch` for served mode. The served checks take at most 20 seconds together.
+
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.

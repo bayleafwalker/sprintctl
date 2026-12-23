@@ -652,3 +652,110 @@ def test_probe_served_backend_skips_identity_without_a_repository(tmp_path, monk
 
     assert result["authenticated_actor"] is None
     assert result["identity_error"] == "repository is unresolved"
+
+
+class _Rejected(RuntimeError):
+    """The shape of vuoro_client's InvocationRejectedError."""
+
+    def __init__(self, code, status_code):
+        super().__init__(f"{code}: refused")
+        self.code, self.status_code = code, status_code
+
+
+class _HttpRefusal(RuntimeError):
+    """The shape of an httpx.HTTPStatusError from a refused handshake or catalog read."""
+
+    def __init__(self, status_code, body):
+        super().__init__(f"Client error {status_code}")
+
+        def read_json():
+            if body is None:
+                raise ValueError("not JSON")
+            return body
+
+        self.response = type("Response", (), {"status_code": status_code, "json": staticmethod(read_json)})()
+
+
+_REVOKED_BODY = {"error": {"code": "identity-revoked", "message": "expired or revoked"}}
+
+
+@pytest.mark.parametrize("stage", ["catalog_operation_names", "identity_current"])
+@pytest.mark.parametrize("error, code, expected_exit", [
+    (TimeoutError("late"), "served-unreachable", 3),
+    (ConnectionRefusedError("refused"), "served-unreachable", 3),
+    (_HttpRefusal(503, None), "served-unreachable", 3),
+    (_Rejected("identity-required", 401), "served-not-authenticated", 4),
+    (_HttpRefusal(401, None), "served-not-authenticated", 4),
+    (_HttpRefusal(401, {"detail": "no"}), "served-not-authenticated", 4),
+    (_Rejected("identity-revoked", 401), "served-credential-revoked", 5),
+    (_HttpRefusal(401, _REVOKED_BODY), "served-credential-revoked", 5),
+    (_Rejected("repo-unauthorized", 403), "served-repository-unauthorized", 6),
+    (_Rejected("authority-required", 403), "served-check-failed", 1),
+    (_HttpRefusal(500, None), "served-check-failed", 1),
+    (RuntimeError("something new"), "served-check-failed", 1),
+])
+def test_doctor_gives_each_served_failure_its_own_finding_and_exit(
+    tmp_path, monkeypatch, runner, stage, error, code, expected_exit
+):
+    profile = _current_served_profile(tmp_path, monkeypatch)
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "a"})
+    monkeypatch.setattr(doctor._served, stage, fail)
+    schema = doctor._probe_served_backend({}, profile, repo_id="agentops")
+    facts = _fixture("doctor-current.json")
+    facts["schema"] = schema
+    report = doctor.evaluate_facts(facts)
+
+    assert [f["code"] for f in report["findings"]] == [code]
+    assert report["findings"][0]["message"]
+    assert schema["authenticated_actor"] is None
+    monkeypatch.setattr(doctor, "collect_report", lambda: report)
+    result = runner.invoke(cli, ["doctor"])
+    assert result.exit_code == expected_exit
+    assert code in result.output
+
+
+def test_doctor_reports_an_incomplete_catalog_and_still_proves_the_identity(tmp_path, monkeypatch):
+    profile = _current_served_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        doctor._served, "catalog_operation_names",
+        lambda _: set(doctor._SERVED_EXPECTED_OPERATIONS) - {"work.item.create"},
+    )
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "owner"})
+    facts = _fixture("doctor-current.json")
+    facts["schema"] = doctor._probe_served_backend({}, profile, repo_id="agentops")
+    report = doctor.evaluate_facts(facts)
+    assert [f["code"] for f in report["findings"]] == ["served-catalog-incomplete"]
+    assert report["findings"][0]["message"].endswith(": work.item.create")
+    assert facts["schema"]["authenticated_actor"] == "owner"
+    assert doctor.exit_code(report) == 7
+
+
+def test_doctor_does_not_accept_an_answer_for_another_repository(tmp_path, monkeypatch):
+    profile = _current_served_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        doctor._served, "identity_current", lambda *_a, **_k: {"actor": "owner", "repo_id": "other"})
+    result = doctor._probe_served_backend({}, profile, repo_id="agentops")
+    assert result["authenticated_actor"] is None
+    assert [c["code"] for c in result["conditions"]] == ["served-check-failed"]
+
+
+def test_all_served_checks_share_one_deadline(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    profile = _current_served_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(doctor, "SERVED_PROBE_SECONDS", 0.2)
+    release = threading.Event()
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: release.wait(30))
+    started = time.monotonic()
+    try:
+        result = doctor._probe_served_backend({}, profile, repo_id="agentops")
+    finally:
+        release.set()
+    assert time.monotonic() - started < 10
+    assert [c["code"] for c in result["conditions"]] == ["served-unreachable"]
+    assert "within 0.2 seconds" in result["identity_error"]

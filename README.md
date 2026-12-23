@@ -236,6 +236,22 @@ sprintctl doctor --json
 The report compares the executable found on `PATH`, imported package metadata,
 and a checked-out source version. It also reports the `remote` extra, effective
 backend marker/configuration, and the configured database's schema capability.
+In served mode it also proves that the server accepts the credential for this
+repository and offers the operations sprintctl needs. The checks take at most 20
+seconds together. The exit code tells failures apart:
+
+| Exit | Finding | Meaning |
+|---|---|---|
+| 3 | `served-unreachable` | No answer, or no complete answer in time |
+| 4 | `served-not-authenticated` | No usable credential, or the server does not know it |
+| 5 | `served-credential-revoked` | The server says the credential is revoked or expired |
+| 6 | `served-repository-unauthorized` | The credential does not cover this `repo_id` |
+| 7 | `served-catalog-incomplete` | The server lacks operations that sprintctl needs |
+| 1 | any other error | See the findings |
+
+A server that does not record revocations answers 4 for a revoked credential.
+Replacing a credential never changes `.sprintctl/backend.json`.
+
 Remote URLs are never printed. Schema probes are read-only and the command does
 not install packages, migrate a database, or otherwise repair findings. Follow
 the emitted `pipx`, `uv`, or editable-source reinstall guidance explicitly.

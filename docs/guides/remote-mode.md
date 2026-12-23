@@ -37,7 +37,9 @@ alone does not select served mode. See the
 `SPRINTCTL_BACKEND=served` combined with `SPRINTCTL_URL` is refused. The
 repository marker must likewise name `served` and retain its immutable
 `repo_id`. `sprintctl doctor` validates the profile and catalog using the
-served client; it does not probe a legacy database. A server catalog gap fails
+served client, and proves that the credential is accepted for this repository;
+its exit code says which of these failed (see the
+[README](../../README.md)). It does not probe a legacy database. A server catalog gap fails
 as `served-operation-unavailable` rather than falling back to PostgreSQL.
 
 For exact repository selection, current coordinator operations and the

@@ -36,7 +36,7 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v6
       - name: Synchronize frozen gateway and PostgreSQL test dependencies
-        run: uv sync --frozen --extra dev --extra remote --extra gateway-test
+        run: uv sync --frozen --extra dev --extra remote --extra gateway-test --extra served
       - name: Require the pinned published gateway verifier
         run: >-
           uv run python -c "from importlib.metadata import version; import jwt;
@@ -54,6 +54,15 @@ jobs:
           if not re.search(r"\b[1-9]\d* passed\b", output) or re.search(r"\b\d+ skipped\b", output):
               raise SystemExit("signed gateway tests must pass and may not skip")
           PY
+      - name: Run two clean served clients against a disposable stack
+        shell: bash
+        run: |
+          set -o pipefail
+          uv run pytest -q -rs tests/test_served_onboarding.py | tee served-onboarding-pytest.out
+          if grep -Eq '[0-9]+ skipped' served-onboarding-pytest.out; then
+            echo "served onboarding tests may not skip" >&2
+            exit 1
+          fi
       - name: Create disposable test database role
         env:
           PGPASSWORD: postgres-admin-ci-only

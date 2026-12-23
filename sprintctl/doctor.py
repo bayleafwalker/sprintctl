@@ -6,14 +6,17 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import queue
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import tomllib
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from . import CLI_CAPABILITIES, __version__
 from . import backend as _backend
@@ -24,6 +27,31 @@ from .pg_migrations import CURRENT_SCHEMA_VERSION as REMOTE_SCHEMA_VERSION
 _SERVED_EXPECTED_OPERATIONS = _served.EXPECTED_OPERATIONS
 _VERSION_RE = re.compile(r"\bversion\s+([^\s]+)")
 _POSTGRES_CREDENTIAL_RE = re.compile(r"(postgres(?:ql)?://)[^\s@]+@", re.IGNORECASE)
+
+# All served checks together get this long, however slowly the server answers.
+SERVED_PROBE_SECONDS = 20.0
+
+# What the served checks can find wrong: the exit code, and what to do.  The
+# first that applies in this order sets the exit code.
+SERVED_CONDITIONS: dict[str, tuple[int, str]] = {
+    "served-unreachable": (
+        3, "Check the network and the profile's endpoint, then run sprintctl doctor again. "
+           "Nothing is known about the credential."),
+    "served-not-authenticated": (
+        4, "Put a credential issued for this server in the profile's credential file "
+           "(a regular file, mode 0600)."),
+    "served-credential-revoked": (
+        5, "Issue a replacement credential and put it in the profile's credential file. "
+           "Keep .sprintctl/backend.json: the repository identity does not change."),
+    "served-repository-unauthorized": (
+        6, "Check repo_id in .sprintctl/backend.json. If it is right, ask for a credential "
+           "that covers this repository."),
+    "served-catalog-incomplete": (
+        7, "Upgrade the server, or install the sprintctl version its operator supports."),
+    "served-check-failed": (
+        1, "The server answered, but this repository's access is not proven. "
+           "Resolve the reported error, then run sprintctl doctor again."),
+}
 
 REINSTALL_GUIDANCE = {
     "pipx": "pipx upgrade sprintctl",
@@ -286,6 +314,74 @@ def _probe_remote_schema(environ: Mapping[str, str]) -> dict[str, Any]:
     return result
 
 
+def _within(deadline: float, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Return ``func``'s result, or raise ``TimeoutError`` at ``deadline``.
+
+    The client bounds each network step but not their sum, so a server that
+    keeps trickling bytes could hold a diagnostic forever.
+    """
+    outcome: queue.SimpleQueue = queue.SimpleQueue()
+
+    def run() -> None:
+        try:
+            outcome.put((func(*args, **kwargs), None))
+        except Exception as exc:
+            outcome.put((None, exc))
+
+    threading.Thread(target=run, daemon=True, name="sprintctl-doctor-probe").start()
+    try:
+        value, error = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
+    except queue.Empty:
+        raise TimeoutError(
+            f"no complete answer within {SERVED_PROBE_SECONDS:g} seconds"
+        ) from None
+    if error is not None:
+        raise error
+    return value
+
+
+def _served_rejection(exc: Exception) -> tuple[str | None, int | None, str]:
+    """Return the server's error code, HTTP status and message, if it answered.
+
+    An invocation rejection carries the code itself.  A refused handshake or
+    catalog read is a plain HTTP error with the code in its JSON body.
+    """
+    code, status = getattr(exc, "code", None), getattr(exc, "status_code", None)
+    detail = str(exc) or type(exc).__name__
+    response = getattr(exc, "response", None)
+    if response is not None:
+        status = getattr(response, "status_code", None)
+        try:
+            error = response.json()["error"]
+            code, detail = error["code"], f"{error['code']}: {error['message']}"
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    return (code if isinstance(code, str) else None,
+            status if isinstance(status, int) else None, detail)
+
+
+def _served_condition(exc: Exception) -> tuple[str, str]:
+    """Classify a failed served call as one of ``SERVED_CONDITIONS``."""
+    code, status, detail = _served_rejection(exc)
+    if status is None:
+        try:
+            from httpx import TransportError
+        except ImportError:
+            TransportError = TimeoutError  # type: ignore[misc,assignment]
+        if isinstance(exc, (TimeoutError, ConnectionError, TransportError)):
+            return "served-unreachable", detail
+        return "served-check-failed", detail
+    if code == "identity-revoked":
+        return "served-credential-revoked", detail
+    if status == 401:
+        return "served-not-authenticated", detail
+    if code == "repo-unauthorized":
+        return "served-repository-unauthorized", detail
+    if status in {502, 503, 504}:
+        return "served-unreachable", detail
+    return "served-check-failed", detail
+
+
 def _probe_served_backend(
     environ: Mapping[str, str], served_profile: Any | None, *, repo_id: str | None = None
 ) -> dict[str, Any]:
@@ -294,13 +390,16 @@ def _probe_served_backend(
     caller having a ``served_profile``), and the catalog the profile points
     at exposes the operations ``sprintctl.served`` invokes.
 
-    Read-only. Beyond unauthenticated catalog discovery it invokes exactly
-    one authenticated operation, the ``work.identity.current`` read, once the
-    catalog is current and a repository is resolved, so the report names the
-    actor the server will record and bind reservations to (agentops #2422).
-    An identity failure is reported in ``identity_error`` and never changes
-    the schema status.
+    Read-only. Beyond catalog discovery it invokes exactly one operation, the
+    ``work.identity.current`` read. The server answers it only for a live
+    credential that covers this repository, so it proves both, and it names
+    the actor the server will record and bind reservations to (agentops #2422).
+
+    ``conditions`` lists what is wrong as ``{code, message}``, with codes from
+    ``SERVED_CONDITIONS``. An identity failure is also reported in
+    ``identity_error`` and never changes the schema status.
     """
+    conditions: list[dict[str, str]] = []
     result: dict[str, Any] = {
         "backend": "served",
         "expected_version": sorted(_SERVED_EXPECTED_OPERATIONS),
@@ -312,6 +411,7 @@ def _probe_served_backend(
         "profile": None,
         "authenticated_actor": None,
         "identity_error": None,
+        "conditions": conditions,
     }
     if served_profile is None:
         result["error"] = "served profile did not parse"
@@ -327,18 +427,25 @@ def _probe_served_backend(
 
     from . import vuoro_credentials
 
+    def found(code: str, message: str) -> None:
+        conditions.append({"code": code, "message": message})
+
     try:
         vuoro_credentials.resolve_file_credential(served_profile.credential_ref)
     except vuoro_credentials.CredentialResolutionError as exc:
         result["credential_resolved"] = False
         result["error"] = str(exc)
+        found("served-not-authenticated", str(exc))
         return result
     result["credential_resolved"] = True
 
+    deadline = time.monotonic() + SERVED_PROBE_SECONDS
     try:
-        operations = _served.catalog_operation_names(served_profile)
+        operations = _within(deadline, _served.catalog_operation_names, served_profile)
     except Exception as exc:  # transport, handshake, and schema failures vary by client
-        result["error"] = str(exc)
+        code, detail = _served_condition(exc)
+        result["error"] = detail
+        found(code, detail)
         return result
 
     actual = sorted(operations)
@@ -348,16 +455,31 @@ def _probe_served_backend(
     result["status"] = "current" if not missing else "mismatch"
     if missing:
         result["error"] = "catalog is missing expected operations: " + ", ".join(missing)
+        found("served-catalog-incomplete", result["error"])
+    if "work.identity.current" not in operations:
         return result
     if repo_id is None:
         result["identity_error"] = "repository is unresolved"
+        found("served-check-failed", result["identity_error"])
         return result
     try:
-        identity = _served.identity_current(served_profile, repo_id=repo_id)
+        identity = _within(deadline, _served.identity_current, served_profile, repo_id=repo_id)
+        if identity.get("repo_id", repo_id) != repo_id:
+            raise ValueError(f"the server answered for repository {identity['repo_id']!r}")
         result["authenticated_actor"] = identity["actor"]
     except Exception as exc:  # rejection, transport, and shape failures vary by client
-        result["identity_error"] = str(exc) or type(exc).__name__
+        code, detail = _served_condition(exc)
+        result["identity_error"] = detail
+        found(code, detail)
     return result
+
+
+def exit_code(report: Mapping[str, Any]) -> int:
+    """Return 0, the exit code of the first served condition, or 1."""
+    if report["status"] != "error":
+        return 0
+    found = {finding["code"] for finding in report["findings"]}
+    return next((code for name, (code, _) in SERVED_CONDITIONS.items() if name in found), 1)
 
 
 def _finding(code: str, severity: str, message: str, guidance: list[str]) -> dict[str, Any]:
@@ -480,7 +602,12 @@ def evaluate_facts(facts: Mapping[str, Any]) -> dict[str, Any]:
                 ["Install the 'served' extra: pip install 'sprintctl[served]'."],
             )
         )
-    if schema["status"] == "mismatch":
+    if schema.get("conditions"):
+        # These say more exactly what a schema finding would.
+        for condition in schema["conditions"]:
+            _, guidance = SERVED_CONDITIONS[condition["code"]]
+            findings.append(_finding(condition["code"], "error", condition["message"], [guidance]))
+    elif schema["status"] == "mismatch":
         findings.append(
             _finding(
                 "schema-version-mismatch",
