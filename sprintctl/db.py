@@ -2419,7 +2419,8 @@ def get_ready_items(
 ) -> list[dict]:
     """Return pending items in the sprint that have no unresolved blocking deps.
 
-    An item is ready if all its blockers (items that must complete first) are done.
+    An item is ready if all its blockers (items that must complete first) are done
+    and none was abandoned (:func:`blockers.is_unresolved`).
     Items with no deps at all are always ready.
     """
     items = list_work_items(conn, sprint_id=sprint_id, status="pending")

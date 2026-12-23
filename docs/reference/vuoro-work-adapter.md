@@ -300,7 +300,8 @@ default). A claim naming `ttl_seconds` is `invalid-arguments` (422).
 
 - `work.lease.acquire-v1` claims an item: missing work is `work-not-found`
   (404); settled work is `work-settled`; a `blocked` item or one waiting on
-  an unsettled blocker is `work-blocked`; an item a holder parked (see
+  an unsettled blocker, or on one that was withdrawn or rejected, is
+  `work-blocked` (see [objectives](objectives.md)); an item a holder parked (see
   `work.lease.report-outcome-v1`) is `work-parked`; any claim while a maintenance
   capability is active is `maintenance-active`; an item with an outcome
   report awaiting its verifier's decision is `work-awaiting-verification`,

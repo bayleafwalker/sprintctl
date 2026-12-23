@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
+from .blockers import is_abandoned, is_unresolved
 from .workitemcore import effective_priority
 
 
@@ -102,7 +103,8 @@ def list_deps_blocking(conn: DepConn, item_id: int) -> list[dict]:
     join_extra = conn.join_tenant_clause("d", "wi")
     sql = (
         "SELECT d.id, d.item_id, d.blocked_item_id, d.created_at,"
-        " wi.title AS blocker_title, wi.status AS blocker_status"
+        " wi.title AS blocker_title, wi.status AS blocker_status,"
+        " wi.resolution AS blocker_resolution"
         " FROM dep d"
         f" JOIN work_item wi ON d.item_id = wi.id{join_extra}"
         f"{_where(conn, f'd.blocked_item_id = {conn.ph}', alias='d')}"
@@ -143,12 +145,12 @@ def _ready_items(items: list[dict], blockers_for: Callable[[int], list[dict]]) -
 
     Selection, hosted parking, SQL normalization and read transactions remain
     backend-owned. This graph report does not authorize dispatch or effects.
-    A done blocker resolves an edge regardless of its terminal resolution.
+    A done blocker resolves its edge unless it was abandoned (:func:`is_unresolved`).
     """
     ready = []
     for item in items:
         blockers = blockers_for(item["id"])
-        unresolved = [b for b in blockers if b["blocker_status"] != "done"]
+        unresolved = [b for b in blockers if is_unresolved(b)]
         if not unresolved:
             ready.append({
                 **item,
@@ -163,3 +165,71 @@ def _ready_items(items: list[dict], blockers_for: Callable[[int], list[dict]]) -
         item["id"],
     ))
     return ready
+
+
+def waiting_items(
+    items: list[dict], blockers_for: Callable[[int], list[dict]]
+) -> list[dict]:
+    """Report the pending items held by an unresolved blocker, in input order.
+
+    ``stopped_by`` names the blockers that cannot complete: abandoned ones, and
+    pending ones in this report that are themselves stopped. It is empty while
+    completing the open blockers would release the item.
+    """
+    waiting = []
+    for item in items:
+        unresolved = [b for b in blockers_for(item["id"]) if is_unresolved(b)]
+        if unresolved:
+            waiting.append({
+                "id": item["id"],
+                "title": item["title"],
+                "track": item["track_name"],
+                "assignee": item.get("assignee"),
+                "unresolved_blockers": len(unresolved),
+                "unresolved_blocker_ids": [b["item_id"] for b in unresolved],
+                "unresolved_blocker_titles": [b["blocker_title"] for b in unresolved],
+                "stopped_by": [b["item_id"] for b in unresolved if is_abandoned(b)],
+            })
+    propagate_stops(waiting)
+    return waiting
+
+
+def propagate_stops(rows: list[dict]) -> None:
+    """Mark rows that wait on a stopped row as stopped too, in place."""
+    stopped = {row["id"] for row in rows if row["stopped_by"]}
+    changed = True
+    while changed:
+        changed = False
+        for row in rows:
+            if row["id"] in stopped:
+                continue
+            row["stopped_by"] = [i for i in row["unresolved_blocker_ids"] if i in stopped]
+            if row["stopped_by"]:
+                stopped.add(row["id"])
+                changed = True
+
+
+def resumable(waiting: list[dict]) -> list[dict]:
+    """The waiting items that completing open work would release."""
+    return [row for row in waiting if not row["stopped_by"]]
+
+
+def resolve_blocker_action(waiting: list[dict]) -> dict:
+    """The next action when every pending item waits; prefers resumable work."""
+    item = (resumable(waiting) or waiting)[0]
+    if item["stopped_by"]:
+        blocker = item["stopped_by"][0]
+        summary = (
+            f"Item #{item['id']} is stopped by #{blocker}, which cannot complete; "
+            "withdraw the item, or remove the dependency to continue."
+        )
+    else:
+        blocker = item["unresolved_blocker_ids"][0]
+        summary = f"Resolve blocker #{blocker} to unblock item #{item['id']}."
+    return {
+        "kind": "resolve-blocker",
+        "summary": summary,
+        "item_id": item["id"],
+        "blocker_item_id": blocker,
+        "reason": "All pending work is currently waiting on dependencies.",
+    }

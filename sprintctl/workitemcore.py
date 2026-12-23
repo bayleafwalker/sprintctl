@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
 from uuid import uuid4
 
+from . import blockers as _blockers
 from . import contracts as _contracts
 from . import decisions as _decisions
 
@@ -478,11 +479,11 @@ def _set_work_item_status_locked(
     elif reason is not None:
         raise invalid_transition("--reason is only accepted when the target status is pending")
     if new_status == "active":
-        unresolved = [b for b in p.blockers(item_id) if b["blocker_status"] != "done"]
+        unresolved = [b for b in p.blockers(item_id) if _blockers.is_unresolved(b)]
         if unresolved:
             raise invalid_transition(
                 f"cannot transition {current} -> active while blockers remain unresolved: "
-                f"{[b['item_id'] for b in unresolved]}"
+                f"{[b['item_id'] for b in unresolved]}{_blockers.abandoned_note(unresolved)}"
             )
     if new_status == "done":
         p.decide_accept(item, _decisions.normalize_decision("accept", actor=actor or "sprintctl"))

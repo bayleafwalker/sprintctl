@@ -18,6 +18,7 @@ from .application_common import *
 from . import agent_inbox as _inbox
 from . import operator_request as _operator_request_contract
 from . import approval as _approval
+from . import blockers as _blockers
 from . import contracts as _contracts
 from . import decisions as _decisions
 from . import effect_intent as _effect
@@ -1048,15 +1049,14 @@ class WorkApplication:
         }
 
     def _public_unresolved_blockers(self, item_id: int) -> list[int]:
-        """Work ids of dependencies not yet done, from the dep rows only.
+        """Work ids of unresolved dependencies, from the dep rows only.
 
-        Same rule as :func:`get_ready_items`: a blocker counts until its
-        status is ``done``.
+        Same rule as :func:`get_ready_items` (:func:`depcore.is_unresolved`).
         """
         return [
             int(dep["item_id"])
             for dep in self.backend.list_deps_blocking(self.store, item_id)
-            if dep["blocker_status"] != "done"
+            if _blockers.is_unresolved(dep)
         ]
 
     @staticmethod

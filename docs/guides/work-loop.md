@@ -156,6 +156,9 @@ sprintctl item ref add \
 sprintctl item dep add --id 3 --blocks-item-id 7
 ```
 
+Withdrawing or rejecting item 3 stops item 7; it does not release it. See
+[objectives](../reference/objectives.md).
+
 Knowledge-bearing event types (`decision`, `pattern-noted`, `lesson-learned`,
 `risk-accepted`) are recognized by kctl for extraction into the knowledge store.
 

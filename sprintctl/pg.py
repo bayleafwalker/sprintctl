@@ -47,6 +47,7 @@ from . import maintaincore as _maintaincore
 from . import decisions as _decisions
 from . import releases as _releases
 from . import releasecore as _releasecore
+from . import blockers as _blockers
 from . import depcore as _depcore
 from . import effect_intent as _effect_intent
 from . import effect_verification as _effect_verification
@@ -4361,7 +4362,7 @@ def review_outcome_snapshot(
                     "human-authorization" in config["requirements"]
                     and not set(config["requirements"]) - {"checks", "human-authorization"}
                     and not any(
-                        row["blocker_status"] != "done" for row in list_deps_blocking(snapshot, item_id)
+                        _blockers.is_unresolved(row) for row in list_deps_blocking(snapshot, item_id)
                     )
                 ):
                     candidate = next((
@@ -4434,7 +4435,7 @@ def accept_reviewed_outcome(
         or set(config["requirements"]) - {"checks", "human-authorization"}
     ):
         raise LeaseRefused("review-verification-unsatisfied", "The report requires different verification")
-    if any(row["blocker_status"] != "done" for row in list_deps_blocking(store, item_id)):
+    if any(_blockers.is_unresolved(row) for row in list_deps_blocking(store, item_id)):
         raise LeaseRefused("work-blocked", "The work still has unsettled blockers")
     normalized = _decisions.normalize_decision(
         "accept", actor=actor, rationale=rationale,
@@ -7523,14 +7524,13 @@ def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None
         raise LeaseRefused("work-settled", f"item #{work_item_id} is already settled")
     if item["status"] == "blocked":
         raise LeaseRefused("work-blocked", f"item #{work_item_id} is blocked")
-    unresolved = [
-        b["item_id"] for b in list_deps_blocking(store, work_item_id)
-        if b["blocker_status"] != "done"
-    ]
-    if unresolved:
+    blockers = [b for b in list_deps_blocking(store, work_item_id) if _blockers.is_unresolved(b)]
+    if blockers:
+        unresolved = [b["item_id"] for b in blockers]
         raise LeaseRefused(
             "work-blocked",
-            f"item #{work_item_id} waits on unsettled blockers {unresolved}",
+            f"item #{work_item_id} waits on unsettled blockers {unresolved}"
+            f"{_blockers.abandoned_note(blockers)}",
         )
     _refuse_parked(cur, store, work_item_id)
 
@@ -8494,7 +8494,7 @@ def complete_lease(
         if dead is None and outcome == "succeeded":
             unresolved = [
                 b["item_id"] for b in list_deps_blocking(store, int(item["id"]))
-                if b["blocker_status"] != "done"
+                if _blockers.is_unresolved(b)
             ]
             if unresolved:
                 dead = ("work-blocked", f"item #{int(item['id'])} waits on unsettled blockers {unresolved}")
@@ -9418,14 +9418,16 @@ def evaluate_work_completion_snapshot(
             cur.execute(
                 "SELECT count(*) AS n FROM dep d JOIN work_item blocker "
                 "ON blocker.repo_id=d.repo_id AND blocker.id=d.item_id "
-                "WHERE d.repo_id=%s AND d.blocked_item_id=%s AND blocker.status <> 'done'",
+                "WHERE d.repo_id=%s AND d.blocked_item_id=%s "
+                f"AND {_blockers.UNRESOLVED_BLOCKER_SQL}",
                 (store.repo_id, item_id),
             )
             blocker_count = int(cur.fetchone()["n"])
             cur.execute(
                 "SELECT blocker.id FROM dep d JOIN work_item blocker "
                 "ON blocker.repo_id=d.repo_id AND blocker.id=d.item_id "
-                "WHERE d.repo_id=%s AND d.blocked_item_id=%s AND blocker.status <> 'done' "
+                "WHERE d.repo_id=%s AND d.blocked_item_id=%s "
+                f"AND {_blockers.UNRESOLVED_BLOCKER_SQL} "
                 "ORDER BY blocker.id LIMIT %s",
                 (store.repo_id, item_id, assessment.MAX_HISTORY_ROWS + 1),
             )

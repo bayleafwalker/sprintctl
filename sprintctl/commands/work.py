@@ -36,6 +36,7 @@ from .. import contracts as _contracts
 from .. import db as _db
 from .. import unbound as _unbound
 from .. import doctor as _doctor
+from .. import impact as _impact
 from .. import maintain as _maintain
 from .. import observations as _observations
 from .. import outbox as _outbox
@@ -1861,6 +1862,116 @@ _UNBOUND_CATEGORY_TITLES = {
         "Accepted without evidence (review-required release, no evidence digests)"
     ),
 }
+
+
+@item.command("impact")
+@click.option("--id", "item_id", type=str, required=True, help="Objective or other work item (ID or repo#id)")
+@click.option(
+    "--assumption",
+    default=None,
+    help="Also list decisions that declared this assumption (refs labelled assumption:NAME[@REVISION])",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(1, _impact.MAX_LIMIT),
+    default=_impact.DEFAULT_LIMIT,
+    show_default=True,
+    help="Dependent items read, nearest first",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON")
+@click.pass_obj
+def item_impact(obj, item_id, assumption, limit, as_json) -> None:
+    """Show what depends on an item, and what an assumption change touches.
+
+    Read-only. Dependents of a withdrawn or rejected item are stopped until
+    they are withdrawn or the dependency is removed. With --assumption, items
+    in the same scope that do not declare it are listed as unknown links.
+    """
+    item_id = _apply_scoped_id(obj, item_id, field="item")
+    if assumption is not None:
+        try:
+            _impact.validate_assumption(assumption)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--assumption") from exc
+    config = _served_config_or_none(obj)
+    if config is not None:
+        def served(operation, ident):
+            return _run_served(
+                "item impact", operation, config.served_profile, repo_id=config.repo_id,
+                item_id=ident, resolved_context=_resolved_context(config),
+            )
+
+        def read_item(ident):
+            return served(_served.read_item, ident)
+
+        def read_decisions(ident):
+            return served(_served.read_item_decisions, ident)["decisions"]
+    else:
+        store, m = _get_store(obj)
+        if m.get_work_item(store, item_id) is None:
+            click.echo(f"Item #{item_id} not found.", err=True)
+            sys.exit(1)
+
+        def read_item(ident):
+            return {
+                "item": m.get_work_item(store, ident),
+                "refs": m.list_refs(store, ident),
+                "deps": {
+                    "blocked_by": m.list_deps_blocking(store, ident),
+                    "blocks": m.list_deps_blocked_by(store, ident),
+                },
+            }
+
+        def read_decisions(ident):
+            return m.list_decisions(store, ident)
+    result = _impact.build_impact(
+        read_item, read_decisions, item_id, assumption=assumption, limit=limit
+    )
+    if as_json:
+        click.echo(json.dumps(result, indent=2, default=str))
+        return
+    _echo_item_impact(result)
+
+
+def _echo_item_impact(result) -> None:
+    root = result["item"]
+    click.echo(f"#{root['id']} [{root['resolution'] or root['status']}] {root['title']}")
+    click.echo(f"\nDependents: {len(result['dependents'])}")
+    for row in result["dependents"]:
+        note = ""
+        if row["stopped_by"] is None:
+            note = "  stop state unknown (this server does not report blocker resolutions)"
+        elif row["stopped_by"]:
+            verb = "in progress; abandoned blocker" if row["status"] == "active" else "stopped by"
+            note = f"  {verb} {', '.join(f'#{i}' for i in row['stopped_by'])}"
+        elif row["unresolved_blocker_ids"]:
+            note = f"  waits on {', '.join(f'#{i}' for i in row['unresolved_blocker_ids'])}"
+        click.echo(f"  #{row['id']} [{row['resolution'] or row['status']}] {row['title']}{note}")
+    if result["truncated"]:
+        unread = ", ".join(f"#{i}" for i in result["unread_item_ids"])
+        click.echo(f"  not read (--limit): {unread} and anything behind them")
+    impact = result["assumption"]
+    if impact is None:
+        return
+    click.echo(f"\nDecisions that declared assumption {impact['name']}: {len(impact['affected_decisions'])}")
+    for row in impact["affected_decisions"]:
+        click.echo(
+            f"  decision {row['decision_id']} on #{row['item_id']}: {row['kind']} by {row['actor']}"
+            f"  {_impact_links(row['links'])}"
+        )
+    if impact["affected_undecided_items"]:
+        click.echo("Declared but not decided:")
+        for row in impact["affected_undecided_items"]:
+            click.echo(f"  #{row['item_id']} [{row['status']}]  {_impact_links(row['links'])}")
+    click.echo(f"Unknown links: {len(impact['unknown_links'])}")
+    for row in impact["unknown_links"]:
+        click.echo(f"  #{row['item_id']}  {row['reason']}")
+
+
+def _impact_links(links) -> str:
+    return ", ".join(
+        f"{link['url']}@{link['revision']}" if link["revision"] else link["url"] for link in links
+    )
 
 
 @item.command("unbound")

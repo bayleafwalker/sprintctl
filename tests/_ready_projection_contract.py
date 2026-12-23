@@ -58,17 +58,22 @@ class ReadyProjectionCases:
         d.api.add_dep(d.handle, blocker, target)
         assert d.api.get_ready_items(d.handle, d.sprint) == [d.expected(free)]
 
-    @pytest.mark.parametrize('kind', ['accept', 'reject', 'withdraw', 'supersede'])
-    def test_every_done_resolution_resolves_existing_graph_edge(self, ready_driver, kind):
+    # Until vuoro#2672 all four resolutions resolved the edge, so abandoning an
+    # objective released the work that depended on it.
+    @pytest.mark.parametrize('kind,resolves', [
+        ('accept', True), ('supersede', True), ('reject', False), ('withdraw', False),
+    ])
+    def test_only_an_abandoned_blocker_keeps_its_edge(self, ready_driver, kind, resolves):
         d = ready_driver
         other = d.other_sprint()
         blocker = d.item('terminal blocker', sprint=other)
         d.status(blocker, 'active')
         kwargs = {'superseded_by_item_id': d.item('successor', sprint=other)} if kind == 'supersede' else {}
         d.api.record_decision(d.handle, blocker, kind, actor='oracle', rationale='characterize existing graph rule', **kwargs)
-        target = d.item('eligible target')
+        target = d.item('dependent target')
         d.api.add_dep(d.handle, blocker, target)
-        assert d.api.get_ready_items(d.handle, d.sprint) == [d.expected(target, blockers=1)]
+        expected = [d.expected(target, blockers=1)] if resolves else []
+        assert d.api.get_ready_items(d.handle, d.sprint) == expected
 
     def test_multiple_resolved_blockers_are_counted(self, ready_driver):
         d = ready_driver

@@ -44,7 +44,7 @@ List item (all fields required, `additionalProperties: false`):
 | `title` | string, 1..160 | item `title`, truncated at 160 |
 | `priority` | integer 1..9 or null | item `priority` |
 | `status` | `pending\|active\|done\|blocked` | item `status` |
-| `blocked` | boolean | derived from `dep` rows: any blocker whose status is not `done` |
+| `blocked` | boolean | derived from `dep` rows: any blocker that is not `done`, or was closed as `rejected` or `withdrawn` |
 | `updated_at` | string | item `updated_at` |
 
 Item adds: `created_at` (string), `resolution` (string or null),
