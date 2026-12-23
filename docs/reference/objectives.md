@@ -37,6 +37,12 @@ sprintctl item dep add --id 52 --blocks-item-id 41
 sprintctl item dep remove --id 41 --dep-id 17
 ```
 
+A refusal names the dependency and prints this command. Removing a dependency
+writes a `dep-removed` event on the item that was waiting, in the same
+transaction, with the actor, both items and the blocker's status and resolution.
+Carrying items to another sprint keeps the stop (see
+[carryover](../protocols/carryover.md)).
+
 Nothing is reopened or released automatically. The stop does not block an
 explicit `item decide --kind accept` on work that is already active.
 
@@ -55,18 +61,23 @@ sprintctl item ref add --id 41 --type doc --url docs/plans/heating.md \
 sprintctl item impact --id 40 --assumption night-tariff --json
 ```
 
-`item impact` reads the objective and up to `--limit` dependents, nearest first.
+`item impact` reads the item and up to `--limit` others: its dependents, nearest
+first, then unstarted blockers outside them, to learn whether those are stopped.
 It changes nothing.
 
-- `dependents` gives each item's status, open blockers and `stopped_by`.
-  `stopped_by` is null when the server is too old to report it. Such a server
+- `item` and `dependents` give each item's status, open blockers and
+  `stopped_by`. An active blocker can still finish, so it does not stop others.
+- `stopped_by` is null when it is unknown. `unchecked_blocker_ids` names the
+  blockers whose state was not determined: they are past the limit, wait on one
+  that is, or come from a server too old to report resolutions. Such a server
   does not enforce the stop either.
 - `affected_decisions` lists every decision on an item that declares the
   assumption, with the declared revision.
 - `affected_undecided_items` declare it but have no decision yet.
 - `unknown_links` lists every other item in the scope: those that declare no
-  assumption, those that declare only others, and those past the limit
-  (`not-read`). They are unknown, not unaffected.
+  assumption, those that declare only others, those with a label that looks like
+  a declaration but does not parse (`malformed-declaration`), and those past the
+  limit (`not-read`). They are unknown, not unaffected.
 
 The scope is one repository and one objective's dependents. Items that rely on
 the assumption without a dependency path from the objective are not found. The

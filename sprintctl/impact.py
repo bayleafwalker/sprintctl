@@ -3,13 +3,15 @@
 An objective is an ordinary work item; its dependents are the items its
 dependency edges reach. The read answers two questions about them:
 
-- which are stopped because a blocker was withdrawn or rejected;
+- which are stopped because a blocker was withdrawn or rejected, the item
+  itself included;
 - for a named assumption, which recorded decisions declared it, and which items
   in the same scope leave the link unknown.
 
 An item declares an assumption with a ref labelled ``assumption:<name>`` or
 ``assumption:<name>@<revision>``. An item that does not is reported as unknown,
-never as unaffected. The read changes nothing: it reopens, schedules and
+never as unaffected; so is a stop that depends on a blocker the read did not
+reach. The read changes nothing: it reopens, schedules and
 decides no item. It makes several owner reads and is not one snapshot.
 """
 
@@ -19,14 +21,16 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .blockers import ABANDONED_RESOLUTIONS, is_abandoned, is_unresolved
-from .depcore import propagate_stops
+from .blockers import ABANDONED_RESOLUTIONS, is_unresolved, reports_resolution
+from .depcore import is_unstarted, stop_states
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 
 _NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _NAME_RE = re.compile(_NAME)
+#: Labels meant as declarations, including the ones _LABEL_RE does not accept.
+_INTENT_RE = re.compile(r"assumption\s*:", re.IGNORECASE)
 _LABEL_RE = re.compile(rf"assumption:({_NAME})(?:@(\S+))?")
 
 
@@ -51,6 +55,14 @@ def declared_assumptions(refs: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return declared
 
 
+def malformed_declarations(refs: list[Mapping[str, Any]]) -> list[str]:
+    """Labels that start like an assumption declaration but do not parse."""
+    labels = [(ref.get("label") or "").strip() for ref in refs]
+    return [
+        label for label in labels if _INTENT_RE.match(label) and not _LABEL_RE.fullmatch(label)
+    ]
+
+
 def build_impact(
     read_item: Callable[[int], Mapping[str, Any]],
     read_decisions: Callable[[int], list[Mapping[str, Any]]],
@@ -59,8 +71,10 @@ def build_impact(
     assumption: str | None = None,
     limit: int = DEFAULT_LIMIT,
 ) -> dict[str, Any]:
-    """Walk at most ``limit`` dependents of ``item_id``, nearest first.
+    """Read at most ``limit`` items besides ``item_id``.
 
+    Dependents come first, nearest first. What is left of the limit goes to
+    unstarted blockers outside that scope, to learn whether they are stopped.
     ``read_item`` returns the ``item``, ``refs`` and ``deps`` of an item, as
     ``work.read.item`` does.
     """
@@ -79,17 +93,39 @@ def build_impact(
             else:
                 scope.append((read_item(dependent), depth + 1))
 
-    dependents = [_dependent(entry, depth) for entry, depth in scope[1:]]
-    # An active item can still finish, so only unstarted work passes a stop on.
-    propagate_stops([
-        row for row in dependents
-        if row["status"] in ("pending", "blocked") and row["stopped_by"] is not None
-    ])
+    entries = {entry["item"]["id"]: entry for entry, _ in scope}
+    outside: dict[int, list[Mapping[str, Any]] | None] = {}
+
+    def blockers_for(ident: int) -> list[Mapping[str, Any]] | None:
+        if ident in entries:
+            entry = entries[ident]
+            return [] if entry["item"]["status"] == "done" else entry["deps"]["blocked_by"]
+        if ident not in outside:
+            within = len(scope) - 1 + len(outside) < limit
+            outside[ident] = read_item(ident)["deps"]["blocked_by"] if within else None
+        return outside[ident]
+
+    stops = stop_states(entries, blockers_for)
+
+    def row(entry: Mapping[str, Any], depth: int) -> dict[str, Any]:
+        blockers = blockers_for(entry["item"]["id"])
+        return {
+            **_summary(entry["item"]),
+            "depth": depth,
+            "unresolved_blocker_ids": [b["item_id"] for b in blockers if is_unresolved(b)],
+            "stopped_by": stops[entry["item"]["id"]],
+            "unchecked_blocker_ids": [
+                b["item_id"] for b in blockers
+                if not reports_resolution(b)
+                or (is_unstarted(b) and stops[b["item_id"]] is None)
+            ],
+        }
+
     result: dict[str, Any] = {
         "contract_version": "1",
-        "item": _summary(root["item"]),
+        "item": row(root, 0),
         "abandoned": root["item"].get("resolution") in ABANDONED_RESOLUTIONS,
-        "dependents": dependents,
+        "dependents": [row(entry, depth) for entry, depth in scope[1:]],
         "truncated": bool(unread),
         "unread_item_ids": unread,
         "assumption": None,
@@ -103,23 +139,6 @@ def build_impact(
 
 def _summary(item: Mapping[str, Any]) -> dict[str, Any]:
     return {key: item.get(key) for key in ("id", "title", "status", "resolution")}
-
-
-def _dependent(entry: Mapping[str, Any], depth: int) -> dict[str, Any]:
-    item, blockers = entry["item"], entry["deps"]["blocked_by"]
-    unresolved = [] if item["status"] == "done" else [b for b in blockers if is_unresolved(b)]
-    stopped_by: list[int] | None = [b["item_id"] for b in unresolved if is_abandoned(b)]
-    if item["status"] != "done" and any(
-        b["blocker_status"] == "done" and "blocker_resolution" not in b for b in blockers
-    ):
-        # An owner older than the stop rule neither reports nor enforces it.
-        stopped_by = None
-    return {
-        **_summary(item),
-        "depth": depth,
-        "unresolved_blocker_ids": [b["item_id"] for b in unresolved],
-        "stopped_by": stopped_by,
-    }
 
 
 def _assumption_impact(
@@ -137,6 +156,12 @@ def _assumption_impact(
             for row in declared if row["name"] == name
         ]
         if not links:
+            malformed = malformed_declarations(entry["refs"])
+            if malformed:
+                unknown.append({
+                    "item_id": item_id, "reason": "malformed-declaration", "labels": malformed,
+                })
+                continue
             reason = "declares-only-other-assumptions" if declared else "declares-no-assumptions"
             unknown.append({"item_id": item_id, "reason": reason})
             continue

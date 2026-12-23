@@ -1538,11 +1538,11 @@ class WorkApplication:
             raise ApplicationRejection("dependency-rejected", str(exc), 422) from exc
         return {"repo_id": self.repo_id, "item_id": item_id, "dep_id": dep_id}
 
-    def _item_dep_remove(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _item_dep_remove(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         item_id = _positive_int(arguments.get("item_id"), "item_id")
         dep_id = _positive_int(arguments.get("dep_id"), "dep_id")
         try:
-            self.backend.remove_dep(self.store, dep_id, item_id)
+            self.backend.remove_dep(self.store, dep_id, item_id, actor=context.identity.actor)
         except ValueError as exc:
             raise ApplicationRejection("dependency-rejected", str(exc), 422) from exc
         return {"repo_id": self.repo_id, "item_id": item_id, "dep_id": dep_id}

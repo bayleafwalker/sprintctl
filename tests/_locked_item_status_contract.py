@@ -283,7 +283,7 @@ class LockedStatusCases:
             d.backend.record_decision(d.store, blocker, kind, actor='reviewer', rationale='fixture terminal', **options)
             d.backend.add_dep(d.store, blocker, iid)
         before = d.snapshot(iid)
-        with pytest.raises(d.backend.InvalidTransition, match='was rejected, .* was withdrawn'):
+        with pytest.raises(d.backend.InvalidTransition, match='was rejected .* was withdrawn'):
             d.transition(iid, 'active')
         with d.independent() as other:
             assert d.snapshot(iid, other) == before

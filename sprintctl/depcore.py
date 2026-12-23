@@ -13,10 +13,11 @@ projection over backend-selected eligible rows.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from typing import Protocol
 
-from .blockers import is_abandoned, is_unresolved
+from .blockers import abandoned_reason, is_abandoned, is_unresolved, reports_resolution
 from .workitemcore import effective_priority
 
 
@@ -34,7 +35,16 @@ class DepConn(Protocol):
 
     def query_all(self, sql: str, params: tuple) -> list[dict]: ...
 
-    def mutate(self, sql: str, params: tuple) -> None: ...
+    lock_removal_sql: str
+    """Row locks for the edge ``d`` and its ``blocker``; empty on SQLite."""
+
+    def atomic(self) -> AbstractContextManager:
+        """Commit the block's writes together, or undo only them on error."""
+        ...
+
+    def execute(self, sql: str, params: tuple) -> None: ...
+
+    def insert_event(self, sprint_id: int, actor: str, event_type: str, **fields) -> int: ...
 
     def insert_ignore(
         self, columns: tuple[str, ...], values: tuple, conflict_cols: tuple[str, ...]
@@ -127,17 +137,53 @@ def list_deps_blocked_by(conn: DepConn, item_id: int) -> list[dict]:
     return conn.query_all(sql, conn.tenant_params() + (item_id,))
 
 
-def remove_dep(conn: DepConn, dep_id: int, item_id: int) -> None:
-    """Remove a dep. item_id must match either item_id or blocked_item_id."""
-    sql = (
-        "SELECT id FROM dep"
-        f"{_where(conn, f'id = {conn.ph}', f'(item_id = {conn.ph} OR blocked_item_id = {conn.ph})')}"
+DEP_REMOVED_EVENT_TYPE = "dep-removed"
+
+
+def remove_dep(conn: DepConn, dep_id: int, item_id: int, *, actor: str = "actor") -> None:
+    """Remove a dep and record who removed it, in one transaction.
+
+    ``item_id`` must match either side. Removing an edge can release a stopped
+    item, so the event is written on the item that was waiting and keeps the
+    blocker's state at the time.
+    """
+    if not isinstance(actor, str) or not actor.strip():
+        raise ValueError("actor must be a non-empty string")
+    ph = conn.ph
+    select = (
+        "SELECT d.item_id, d.blocked_item_id, blocker.status AS blocker_status,"
+        " blocker.resolution AS blocker_resolution, waiting.sprint_id AS sprint_id"
+        " FROM dep d"
+        f" JOIN work_item blocker ON d.item_id = blocker.id{conn.join_tenant_clause('d', 'blocker')}"
+        f" JOIN work_item waiting ON d.blocked_item_id = waiting.id{conn.join_tenant_clause('d', 'waiting')}"
+        f"{_where(conn, f'd.id = {ph}', f'(d.item_id = {ph} OR d.blocked_item_id = {ph})', alias='d')}"
+        f"{conn.lock_removal_sql}"
     )
-    row = conn.query_one(sql, conn.tenant_params() + (dep_id, item_id, item_id))
-    if row is None:
-        raise ValueError(f"Dep #{dep_id} not found for item #{item_id}")
-    sql = f"DELETE FROM dep{_where(conn, f'id = {conn.ph}')}"
-    conn.mutate(sql, conn.tenant_params() + (dep_id,))
+    with conn.atomic():
+        row = conn.query_one(select, conn.tenant_params() + (dep_id, item_id, item_id))
+        if row is None:
+            raise ValueError(f"Dep #{dep_id} not found for item #{item_id}")
+        conn.execute(
+            f"DELETE FROM dep{_where(conn, f'id = {ph}')}", conn.tenant_params() + (dep_id,)
+        )
+        conn.insert_event(
+            row["sprint_id"],
+            actor.strip(),
+            DEP_REMOVED_EVENT_TYPE,
+            source_type="actor",
+            work_item_id=row["blocked_item_id"],
+            payload={
+                "summary": (
+                    f"Dependency #{dep_id} removed: item #{row['blocked_item_id']} "
+                    f"no longer waits on #{row['item_id']}"
+                ),
+                "dep_id": dep_id,
+                "item_id": row["item_id"],
+                "blocked_item_id": row["blocked_item_id"],
+                "blocker_status": row["blocker_status"],
+                "blocker_resolution": row["blocker_resolution"],
+            },
+        )
 
 
 def _ready_items(items: list[dict], blockers_for: Callable[[int], list[dict]]) -> list[dict]:
@@ -167,19 +213,73 @@ def _ready_items(items: list[dict], blockers_for: Callable[[int], list[dict]]) -
     return ready
 
 
+def stop_states(
+    item_ids: Iterable[int], blockers_for: Callable[[int], list[dict] | None]
+) -> dict[int, list[int] | None]:
+    """For each item, the blockers that keep it from ever starting.
+
+    A blocker counts when it was abandoned, or has not started and is itself
+    stopped. An active one can still finish, so it does not. ``blockers_for``
+    returns None for an item it did not read; an item whose answer depends on
+    that, or on an owner that reports no resolutions, gets None: unknown.
+    """
+    rows: dict[int, list[dict] | None] = {}
+    todo = list(item_ids)
+    while todo:
+        ident = todo.pop()
+        if ident not in rows:
+            rows[ident] = blockers_for(ident)
+            todo.extend(b["item_id"] for b in rows[ident] or () if is_unstarted(b))
+
+    def reach(direct: Callable[[dict], bool], start: set[int]) -> set[int]:
+        found = set(start)
+        while True:
+            more = {
+                ident for ident, blockers in rows.items()
+                if ident not in found and any(
+                    direct(b) or (is_unstarted(b) and b["item_id"] in found) for b in blockers or ()
+                )
+            }
+            if not more:
+                return found
+            found |= more
+
+    stopped = reach(is_abandoned, set())
+    unknown = reach(
+        lambda b: not reports_resolution(b),
+        {ident for ident, blockers in rows.items() if blockers is None},
+    )
+    return {
+        ident: None if ident in unknown and ident not in stopped else [
+            b["item_id"] for b in blockers or ()
+            if is_abandoned(b) or (is_unstarted(b) and b["item_id"] in stopped)
+        ]
+        for ident, blockers in rows.items()
+    }
+
+
+def is_unstarted(blocker: dict) -> bool:
+    return blocker["blocker_status"] in ("pending", "blocked")
+
+
 def waiting_items(
     items: list[dict], blockers_for: Callable[[int], list[dict]]
 ) -> list[dict]:
     """Report the pending items held by an unresolved blocker, in input order.
 
-    ``stopped_by`` names the blockers that cannot complete: abandoned ones, and
-    pending ones in this report that are themselves stopped. It is empty while
+    ``stopped_by`` names the blockers that cannot complete (:func:`stop_states`)
+    and ``stop_reason`` says what to do. They are empty and None while
     completing the open blockers would release the item.
     """
+    blockers = {item["id"]: blockers_for(item["id"]) for item in items}
+    stops = stop_states(
+        blockers, lambda ident: blockers[ident] if ident in blockers else blockers_for(ident)
+    )
     waiting = []
     for item in items:
-        unresolved = [b for b in blockers_for(item["id"]) if is_unresolved(b)]
+        unresolved = [b for b in blockers[item["id"]] if is_unresolved(b)]
         if unresolved:
+            stopped_by = stops[item["id"]]
             waiting.append({
                 "id": item["id"],
                 "title": item["title"],
@@ -188,25 +288,18 @@ def waiting_items(
                 "unresolved_blockers": len(unresolved),
                 "unresolved_blocker_ids": [b["item_id"] for b in unresolved],
                 "unresolved_blocker_titles": [b["blocker_title"] for b in unresolved],
-                "stopped_by": [b["item_id"] for b in unresolved if is_abandoned(b)],
+                "stopped_by": stopped_by,
+                "stop_reason": _stop_reason(unresolved, stopped_by),
             })
-    propagate_stops(waiting)
     return waiting
 
 
-def propagate_stops(rows: list[dict]) -> None:
-    """Mark rows that wait on a stopped row as stopped too, in place."""
-    stopped = {row["id"] for row in rows if row["stopped_by"]}
-    changed = True
-    while changed:
-        changed = False
-        for row in rows:
-            if row["id"] in stopped:
-                continue
-            row["stopped_by"] = [i for i in row["unresolved_blocker_ids"] if i in stopped]
-            if row["stopped_by"]:
-                stopped.add(row["id"])
-                changed = True
+def _stop_reason(unresolved: list[dict], stopped_by: list[int]) -> str | None:
+    if not stopped_by:
+        return None
+    return abandoned_reason(unresolved) or (
+        f"#{stopped_by[0]} is itself stopped: sprintctl item impact --id {stopped_by[0]}"
+    )
 
 
 def resumable(waiting: list[dict]) -> list[dict]:
@@ -219,10 +312,7 @@ def resolve_blocker_action(waiting: list[dict]) -> dict:
     item = (resumable(waiting) or waiting)[0]
     if item["stopped_by"]:
         blocker = item["stopped_by"][0]
-        summary = (
-            f"Item #{item['id']} is stopped by #{blocker}, which cannot complete; "
-            "withdraw the item, or remove the dependency to continue."
-        )
+        summary = f"Item #{item['id']} is stopped and cannot start. {item['stop_reason']}"
     else:
         blocker = item["unresolved_blocker_ids"][0]
         summary = f"Resolve blocker #{blocker} to unblock item #{item['id']}."

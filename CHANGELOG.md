@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.
+- Add `item impact`: what depends on an item, what is stopped and by what, and which decisions declared a named assumption. Links and stops it could not determine are listed as unknown. See `docs/reference/objectives.md`.
+- `maintain carryover` keeps dependencies on the copies. Before, carrying a blocked item or its blocker to another sprint released it. Items carried earlier are not repaired.
+- `item dep remove` writes a `dep-removed` event with the actor and the blocker's state; add `--actor` for direct backends.
+- `item show` and `item dep list` show how a done blocker was closed.
+- No migration or operation catalog change; PostgreSQL Work35 and runtime compatibility with schemas 32–35 are unchanged.
+
 ## 0.33.0
 
 - `authority reconcile` lists retired records under `retired`, and `--apply` now settles current commands beside them instead of refusing. `conflicts` still names the record that stops a stream (`stream-blocked`); `stream_blockers` gives the next command.

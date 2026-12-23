@@ -60,7 +60,11 @@ def test_abandoned_objective_stops_dependents_and_keeps_history(runner, conn, pl
     revision = json.loads(_run(runner, "item", "show", "--id", plan["survey"], "--json"))["item"]["status_revision"]
     refused = _run(runner, "item", "status", "--id", plan["survey"], "--status", "active",
                    "--expected-revision", revision, code=1)
-    assert f"#{plan['objective']} was withdrawn" in refused
+    [edge] = db.list_deps_blocking(conn, plan["survey"])
+    assert f"#{plan['objective']} was withdrawn (dep #{edge['id']})" in refused
+    assert f"sprintctl item dep remove --id {plan['survey']} --dep-id {edge['id']}" in refused
+    for command in (("item", "show"), ("item", "dep", "list")):
+        assert "[done: withdrawn]" in _run(runner, *command, "--id", plan["survey"])
 
     after = _history(conn, plan)
     for name in before:
@@ -95,7 +99,15 @@ def test_next_work_does_not_ask_to_resolve_an_abandoned_blocker(runner, conn, pl
     action = json.loads(_run(runner, *args))["next_action"]
     assert action["kind"] == "resolve-blocker"
     assert action["blocker_item_id"] == plan["objective"]
-    assert "cannot complete" in action["summary"]
+    [edge] = db.list_deps_blocking(conn, action["item_id"])[:1]
+    command = f"sprintctl item dep remove --id {action['item_id']} --dep-id {edge['id']}"
+    assert command in action["summary"]
+    reasons = {
+        row["id"]: row["reason"]
+        for row in json.loads(_run(runner, *args))["dependency_waiting_items"]
+    }
+    assert command in reasons[action["item_id"]]
+    assert f"sprintctl item impact --id {plan['build']}" in reasons[plan["rollout"]]
 
 
 def test_assumption_change_lists_decisions_and_unknown_links(runner, conn, plan):
@@ -133,6 +145,75 @@ def test_impact_reports_stops_through_the_graph(runner, conn, plan):
         plan["rollout"]: [plan["build"]],
         plan["survey"]: [plan["objective"]],
     }
+
+
+def _rows(report):
+    return {row["id"]: row for row in [report["item"], *report["dependents"]]}
+
+
+def test_impact_reports_the_items_own_stop(runner, conn, plan):
+    _withdraw(runner, plan["objective"])
+    args = ("item", "impact", "--id", plan["build"])
+    rows = _rows(json.loads(_run(runner, *args, "--json")))
+    assert rows[plan["build"]]["stopped_by"] == [plan["objective"]]
+    assert rows[plan["rollout"]]["stopped_by"] == [plan["build"]]
+    text = _run(runner, *args).splitlines()
+    assert text[0].endswith(f"stopped by #{plan['objective']}")
+
+
+def test_impact_checks_blockers_outside_the_dependents(runner, conn, plan):
+    # rollout waits on build, which is not one of its dependents.
+    _withdraw(runner, plan["objective"])
+    args = ("item", "impact", "--id", plan["rollout"], "--json")
+    [row] = _rows(json.loads(_run(runner, *args))).values()
+    assert row["stopped_by"] == [plan["build"]] and row["unchecked_blocker_ids"] == []
+
+
+def test_a_blocker_past_the_limit_is_unknown_not_waiting(runner, conn, plan, active_sprint):
+    track = db.get_or_create_track(conn, active_sprint["id"], "plan")
+    gate = db.create_work_item(conn, active_sprint["id"], track, "gate")
+    db.add_dep(conn, gate, plan["rollout"])
+    args = ("item", "impact", "--id", plan["build"], "--limit", 1)
+    rows = _rows(json.loads(_run(runner, *args, "--json")))
+    # The limit went to rollout; the objective and the gate were not read.
+    assert rows[plan["build"]]["stopped_by"] is None
+    assert rows[plan["build"]]["unchecked_blocker_ids"] == [plan["objective"]]
+    assert rows[plan["rollout"]]["stopped_by"] is None
+    assert rows[plan["rollout"]]["unchecked_blocker_ids"] == [plan["build"], gate]
+    assert "stop state unknown, blockers not checked" in _run(runner, *args)
+    # A known stop is reported even when another blocker was not checked.
+    _withdraw(runner, plan["objective"])
+    rows = _rows(json.loads(_run(runner, *args, "--json")))
+    assert rows[plan["rollout"]]["stopped_by"] == [plan["build"]]
+    assert rows[plan["rollout"]]["unchecked_blocker_ids"] == [gate]
+
+
+def test_unknown_from_an_old_owner_reaches_indirect_dependents():
+    def edge(blocker, blocked, **state):
+        return {"id": blocked, "item_id": blocker, "blocked_item_id": blocked, **state}
+
+    items = {
+        1: ("done", [], [edge(1, 2)]),
+        2: ("pending", [edge(1, 2, blocker_status="done")], [edge(2, 3), edge(2, 4)]),
+        3: ("pending", [edge(2, 3, blocker_status="pending")], []),
+        4: ("done", [edge(2, 4, blocker_status="pending")], []),
+    }
+    report = impact.build_impact(lambda ident: {
+        "item": {"id": ident, "title": "t", "status": items[ident][0]}, "refs": [],
+        "deps": {"blocked_by": items[ident][1], "blocks": items[ident][2]},
+    }, lambda _: [], 1)
+    rows = _rows(report)
+    assert {ident: row["stopped_by"] for ident, row in rows.items()} == {1: [], 2: None, 3: None, 4: []}
+    assert rows[3]["unchecked_blocker_ids"] == [2]
+
+
+def test_malformed_declaration_is_named(runner, conn, plan):
+    db.add_ref(conn, plan["rollout"], "doc", "docs/plans/heating.md", "Assumption: tariff")
+    args = ("item", "impact", "--id", plan["objective"], "--assumption", "tariff")
+    unknown = json.loads(_run(runner, *args, "--json"))["assumption"]["unknown_links"]
+    assert {"item_id": plan["rollout"], "reason": "malformed-declaration",
+            "labels": ["Assumption: tariff"]} in unknown
+    assert "malformed-declaration: 'Assumption: tariff'" in _run(runner, *args)
 
 
 def test_items_past_the_limit_are_unknown_not_unaffected(runner, plan):
@@ -195,6 +276,8 @@ def test_served_impact_uses_owner_reads(runner, tmp_path, monkeypatch, reports_r
         "decisions", lambda _: {"decisions": [{"id": 3, "kind": "revise", "actor": "a", "created_at": "t"}]}))
     report = json.loads(_run(runner, "item", "impact", "--id", 7, "--assumption", "a", "--json"))
     assert report["dependents"][0]["stopped_by"] == ([7] if reports_resolution else None)
+    if not reports_resolution:
+        assert report["dependents"][0]["unchecked_blocker_ids"] == [7]
     assert [row["decision_id"] for row in report["assumption"]["affected_decisions"]] == [3]
     assert calls == [("item", "served-guard-test", 7), ("item", "served-guard-test", 8),
                      ("decisions", "served-guard-test", 8)]

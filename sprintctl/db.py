@@ -1557,6 +1557,7 @@ def _carryover_transaction(conn: sqlite3.Connection):
         conn.execute("BEGIN IMMEDIATE")
         wi = _WorkItemSqlite(conn, commit_insert=False)
         track = _TrackSqlite(conn, commit_insert=False)
+        dep = _DepSqlite(conn, commit_insert=False)
         yield _maintaincore.CarryoverParticipant(
             get_sprint=lambda sid: get_sprint(conn, sid),
             lock_item=lambda iid: wi.lock_for_update("work_item", iid),
@@ -1566,6 +1567,9 @@ def _carryover_transaction(conn: sqlite3.Connection):
             insert_event=lambda *args, **kwargs: _insert_event(conn, *args, **kwargs),
             decide=lambda item, decision: _decide_locked(conn, item, decision),
             get_item=lambda iid: get_work_item(conn, iid),
+            list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
+            list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
+            add_dep=lambda blocker, blocked: _depcore.add_dep(dep, blocker, blocked),
         )
         conn.commit()
     except Exception:
@@ -2349,9 +2353,11 @@ class _DepSqlite:
     """SQLite execution adapter for ``depcore`` dep operations."""
 
     ph = "?"
+    lock_removal_sql = ""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, commit_insert: bool = True) -> None:
         self._conn = conn
+        self._commit_insert = commit_insert
 
     def tenant_params(self) -> tuple:
         return ()
@@ -2363,9 +2369,28 @@ class _DepSqlite:
     def query_all(self, sql: str, params: tuple) -> list[dict]:
         return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
 
-    def mutate(self, sql: str, params: tuple) -> None:
+    @contextmanager
+    def atomic(self):
+        # A caller's open transaction keeps its writes if this block fails and,
+        # as with the other dep writes, is committed when it succeeds.
+        nested = self._conn.in_transaction
+        self._conn.execute("SAVEPOINT dep_write" if nested else "BEGIN IMMEDIATE")
+        try:
+            yield
+            self._conn.commit()
+        except Exception:
+            if nested:
+                self._conn.execute("ROLLBACK TO dep_write")
+                self._conn.execute("RELEASE dep_write")
+            else:
+                self._conn.rollback()
+            raise
+
+    def execute(self, sql: str, params: tuple) -> None:
         self._conn.execute(sql, params)
-        self._conn.commit()
+
+    def insert_event(self, *args, **fields) -> int:
+        return _insert_event(self._conn, *args, **fields)
 
     def insert_ignore(
         self, columns: tuple[str, ...], values: tuple, conflict_cols: tuple[str, ...]
@@ -2376,7 +2401,8 @@ class _DepSqlite:
             f"INSERT OR IGNORE INTO dep ({col_list}) VALUES ({placeholders})",
             values,
         )
-        self._conn.commit()
+        if self._commit_insert:
+            self._conn.commit()
 
     def join_tenant_clause(self, left_alias: str, right_alias: str) -> str:
         return ""
@@ -2408,9 +2434,11 @@ def list_deps_blocked_by(conn: sqlite3.Connection, item_id: int) -> list[dict]:
     return _depcore.list_deps_blocked_by(_DepSqlite(conn), item_id)
 
 
-def remove_dep(conn: sqlite3.Connection, dep_id: int, item_id: int) -> None:
-    """Remove a dep. item_id must match either item_id or blocked_item_id."""
-    _depcore.remove_dep(_DepSqlite(conn), dep_id, item_id)
+def remove_dep(
+    conn: sqlite3.Connection, dep_id: int, item_id: int, *, actor: str = "actor"
+) -> None:
+    """Remove a dep and record its removal. item_id may be either side."""
+    _depcore.remove_dep(_DepSqlite(conn), dep_id, item_id, actor=actor)
 
 
 def get_ready_items(

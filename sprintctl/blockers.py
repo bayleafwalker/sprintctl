@@ -35,13 +35,33 @@ def is_unresolved(blocker: Mapping) -> bool:
     return blocker["blocker_status"] != "done" or is_abandoned(blocker)
 
 
-def abandoned_note(blockers: Iterable[Mapping]) -> str:
-    """Suffix for a refusal, naming blockers that can no longer complete."""
-    abandoned = [
-        f"#{b['item_id']} was {b['blocker_resolution']}" for b in blockers if is_abandoned(b)
-    ]
+def reports_resolution(blocker: Mapping) -> bool:
+    """False for a done blocker read from an owner older than the stop rule."""
+    return blocker["blocker_status"] != "done" or "blocker_resolution" in blocker
+
+
+def blocker_state(blocker: Mapping) -> str:
+    """The blocker's status, with how it was closed when that is known."""
+    resolution = blocker.get("blocker_resolution")
+    return f"{blocker['blocker_status']}: {resolution}" if resolution else blocker["blocker_status"]
+
+
+def abandoned_reason(blockers: Iterable[Mapping]) -> str:
+    """Name each abandoned blocker and how to continue, or return ``""``."""
+    abandoned = [b for b in blockers if is_abandoned(b)]
     if not abandoned:
         return ""
-    return (
-        f" ({', '.join(abandoned)}; withdraw this item, or remove the dependency to continue)"
+    closed = ", ".join(
+        f"#{b['item_id']} was {b['blocker_resolution']} (dep #{b['id']})" for b in abandoned
     )
+    commands = "; ".join(
+        f"sprintctl item dep remove --id {b['blocked_item_id']} --dep-id {b['id']}"
+        for b in abandoned
+    )
+    return f"{closed}. Withdraw this item, or continue without the blocker: {commands}"
+
+
+def abandoned_note(blockers: Iterable[Mapping]) -> str:
+    """:func:`abandoned_reason` as a suffix for a refusal message."""
+    reason = abandoned_reason(blockers)
+    return f". {reason}" if reason else ""

@@ -3834,7 +3834,11 @@ def _carryover_transaction(store: PgStore):
         with store.conn.transaction():
             wi = _WorkItemPg(store, commit_insert=False)
             track = _TrackPg(store, commit_insert=False)
+            dep = _DepPg(store, commit_insert=False)
             with store.conn.cursor() as cur:
+                # Copied edges lock the items at their other end, so carries
+                # serialize per repository, in the claim paths' lock order.
+                _lock_repo_for_claims(cur, store)
                 yield _maintaincore.CarryoverParticipant(
                     get_sprint=lambda sid: get_sprint(store, sid),
                     lock_item=lambda iid: wi.lock_for_update("work_item", iid),
@@ -3844,6 +3848,9 @@ def _carryover_transaction(store: PgStore):
                     insert_event=lambda *args, **kwargs: _insert_event(store, *args, **kwargs),
                     decide=lambda item, decision: _decide_locked(cur, store.repo_id, item, decision),
                     get_item=lambda iid: get_work_item(store, iid),
+                    list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
+                    list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
+                    add_dep=lambda blocker, blocked: _depcore.add_dep(dep, blocker, blocked),
                 )
     except Exception:
         store.conn.rollback()
@@ -4435,8 +4442,12 @@ def accept_reviewed_outcome(
         or set(config["requirements"]) - {"checks", "human-authorization"}
     ):
         raise LeaseRefused("review-verification-unsatisfied", "The report requires different verification")
-    if any(_blockers.is_unresolved(row) for row in list_deps_blocking(store, item_id)):
-        raise LeaseRefused("work-blocked", "The work still has unsettled blockers")
+    unresolved = [row for row in list_deps_blocking(store, item_id) if _blockers.is_unresolved(row)]
+    if unresolved:
+        raise LeaseRefused(
+            "work-blocked",
+            f"The work still has unsettled blockers{_blockers.abandoned_note(unresolved)}",
+        )
     normalized = _decisions.normalize_decision(
         "accept", actor=actor, rationale=rationale,
         evidence_digests=[payload_digest], release_digest=release_digest,
@@ -5501,9 +5512,11 @@ class _DepPg:
     """PostgreSQL execution adapter for ``depcore`` dep operations."""
 
     ph = "%s"
+    lock_removal_sql = " FOR UPDATE OF d FOR SHARE OF blocker"
 
-    def __init__(self, store: PgStore) -> None:
+    def __init__(self, store: PgStore, *, commit_insert: bool = True) -> None:
         self._store = store
+        self._commit_insert = commit_insert
 
     def tenant_params(self) -> tuple:
         return (self._store.repo_id,)
@@ -5520,10 +5533,19 @@ class _DepPg:
             rows = cur.fetchall()
         return [_norm(r) for r in rows]
 
-    def mutate(self, sql: str, params: tuple) -> None:
+    @contextmanager
+    def atomic(self):
+        # A savepoint when a transaction is already open; see _DepSqlite.
+        with self._store.conn.transaction():
+            yield
+        self._store.conn.commit()
+
+    def execute(self, sql: str, params: tuple) -> None:
         with self._store.conn.cursor() as cur:
             cur.execute(sql, params)
-        self._store.conn.commit()
+
+    def insert_event(self, *args, **fields) -> int:
+        return _insert_event(self._store, *args, **fields)
 
     def insert_ignore(
         self, columns: tuple[str, ...], values: tuple, conflict_cols: tuple[str, ...]
@@ -5537,7 +5559,8 @@ class _DepPg:
                 f" ON CONFLICT ({conflict_list}) DO NOTHING",
                 values,
             )
-        self._store.conn.commit()
+        if self._commit_insert:
+            self._store.conn.commit()
 
     def join_tenant_clause(self, left_alias: str, right_alias: str) -> str:
         return f" AND {left_alias}.repo_id = {right_alias}.repo_id"
@@ -5558,8 +5581,8 @@ def list_deps_blocked_by(store: PgStore, item_id: int) -> list[dict]:
     return _depcore.list_deps_blocked_by(_DepPg(store), item_id)
 
 
-def remove_dep(store: PgStore, dep_id: int, item_id: int) -> None:
-    _depcore.remove_dep(_DepPg(store), dep_id, item_id)
+def remove_dep(store: PgStore, dep_id: int, item_id: int, *, actor: str = "actor") -> None:
+    _depcore.remove_dep(_DepPg(store), dep_id, item_id, actor=actor)
 
 
 def get_ready_items(store: PgStore, sprint_id: int) -> list[dict]:
@@ -8492,12 +8515,15 @@ def complete_lease(
         decision = None
         detail = None
         if dead is None and outcome == "succeeded":
-            unresolved = [
-                b["item_id"] for b in list_deps_blocking(store, int(item["id"]))
-                if _blockers.is_unresolved(b)
+            blockers = [
+                b for b in list_deps_blocking(store, int(item["id"])) if _blockers.is_unresolved(b)
             ]
-            if unresolved:
-                dead = ("work-blocked", f"item #{int(item['id'])} waits on unsettled blockers {unresolved}")
+            if blockers:
+                dead = (
+                    "work-blocked",
+                    f"item #{int(item['id'])} waits on unsettled blockers "
+                    f"{[b['item_id'] for b in blockers]}{_blockers.abandoned_note(blockers)}",
+                )
         details = None
         if dead is not None:
             disposition, reason_code, detail = "rejected", dead[0], dead[1]

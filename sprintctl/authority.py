@@ -332,7 +332,7 @@ def _handle_item(
     if to_status == "active":
         cur.execute(
             """
-            SELECT d.item_id, blocker.status AS blocker_status,
+            SELECT d.id, d.item_id, d.blocked_item_id, blocker.status AS blocker_status,
                    blocker.resolution AS blocker_resolution
             FROM dep d
             JOIN work_item blocker

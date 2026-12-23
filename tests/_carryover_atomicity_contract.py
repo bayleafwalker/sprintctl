@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from sprintctl import contracts, maintain, maintaincore, trackcore, workitemcore
+from sprintctl import contracts, depcore, maintain, maintaincore, trackcore, workitemcore
 
 
 class InjectedCarryoverFailure(RuntimeError):
@@ -50,6 +50,104 @@ class CarryoverDriver:
 
 
 class CarryoverAtomicityCases:
+    def carry(self, d, source=None, target=None):
+        """Carry everything open; map each original item to its copy."""
+        copies = maintain.carryover(d.store, source or d.source, target or d.target, _m=d.backend)
+        return {
+            json.loads(event["payload"])["original_item_id"]: event["work_item_id"]
+            for event in d.backend.list_events(d.store, target or d.target)
+            if event["event_type"] == "carryover" and event["work_item_id"] in {c["id"] for c in copies}
+        }
+
+    def add_items(self, d, *titles, sprint=None):
+        sprint = sprint or d.source
+        track = d.backend.get_or_create_track(d.store, sprint, "carry track")
+        return [d.backend.create_work_item(d.store, sprint, track, title) for title in titles]
+
+    def ready(self, d, sprint):
+        return {row["id"] for row in d.backend.get_ready_items(d.store, sprint)}
+
+    def blockers(self, d, item):
+        return {row["item_id"] for row in d.backend.list_deps_blocking(d.store, item)}
+
+    @pytest.mark.parametrize("kind", ["withdraw", "reject"])
+    def test_carry_does_not_release_stopped_work(self, carryover_driver, kind):
+        d = carryover_driver
+        [middle, last] = self.add_items(d, "middle", "last")
+        d.backend.add_dep(d.store, d.item, middle)
+        d.backend.add_dep(d.store, middle, last)
+        d.backend.record_decision(d.store, d.item, kind, actor="owner", rationale="abandoned")
+        copies = self.carry(d)
+        assert set(copies) == {middle, last}
+        assert self.ready(d, d.target) == set()
+        assert self.blockers(d, copies[middle]) == {d.item}
+        assert copies[middle] in self.blockers(d, copies[last])
+        with pytest.raises(d.backend.InvalidTransition, match="blockers remain unresolved"):
+            d.backend.set_work_item_status(d.store, copies[middle], "active")
+
+    def test_carried_objective_keeps_holding_a_dependent_in_another_sprint(self, carryover_driver):
+        d = carryover_driver
+        other = d.backend.create_sprint(d.store, "other sprint", status="active")
+        [dependent] = self.add_items(d, "dependent elsewhere", sprint=other)
+        d.backend.add_dep(d.store, d.item, dependent)
+        copy = self.carry(d)[d.item]
+        assert self.ready(d, other) == set()
+        assert self.blockers(d, dependent) == {d.item, copy}  # the old edge stays as history
+        d.backend.set_work_item_status(d.store, copy, "active")
+        d.backend.set_work_item_status(d.store, copy, "done")
+        assert self.ready(d, other) == {dependent}
+
+    @pytest.mark.parametrize("dependent_first", [False, True])
+    def test_edge_between_two_carried_items_holds_in_either_order(self, carryover_driver, dependent_first):
+        d = carryover_driver
+        [other] = self.add_items(d, "other")
+        blocker, dependent = (other, d.item) if dependent_first else (d.item, other)
+        d.backend.add_dep(d.store, blocker, dependent)
+        copies = self.carry(d)
+        assert self.ready(d, d.target) == {copies[blocker]}
+        # A second carry keeps the relation too.
+        third = d.backend.create_sprint(d.store, "third")
+        again = self.carry(d, d.target, third)
+        assert self.ready(d, third) == {again[copies[blocker]]}
+
+    def test_settled_blockers_are_not_carried(self, carryover_driver):
+        d = carryover_driver
+        [blocker] = self.add_items(d, "settled")
+        d.backend.add_dep(d.store, blocker, d.item)
+        d.backend.set_work_item_status(d.store, blocker, "active")
+        d.backend.set_work_item_status(d.store, blocker, "done")
+        copy = self.carry(d)[d.item]
+        assert self.blockers(d, copy) == set()
+        assert self.ready(d, d.target) == {copy}
+
+    @pytest.mark.parametrize("failing_call", [1, 2])
+    def test_edge_failure_rolls_back_the_carried_item(self, carryover_driver, monkeypatch, failing_call):
+        d = carryover_driver
+        elsewhere = d.backend.create_sprint(d.store, "elsewhere")
+        [blocker, dependent] = self.add_items(d, "blocker", "dependent", sprint=elsewhere)
+        d.backend.add_dep(d.store, blocker, d.item)
+        d.backend.add_dep(d.store, d.item, dependent)
+        before = d.snapshot(d.store)
+        original, calls = depcore.add_dep, []
+
+        def fail_after(*args):
+            result = original(*args)
+            calls.append(args)
+            if len(calls) == failing_call:
+                raise InjectedCarryoverFailure("edge")
+            return result
+
+        with monkeypatch.context() as injected:
+            injected.setattr(depcore, "add_dep", fail_after)
+            with pytest.raises(InjectedCarryoverFailure):
+                maintain.carryover(d.store, d.source, d.target, _m=d.backend)
+        with d.independent() as other:
+            assert d.snapshot(other) == before
+            assert {r["item_id"] for r in d.backend.list_deps_blocking(other, dependent)} == {d.item}
+        copy = self.carry(d)[d.item]
+        assert self.blockers(d, copy) == {blocker}
+        assert self.blockers(d, dependent) == {d.item, copy}
+
     def test_actual_blocked_writer_cannot_create_before_source_lock(self, carryover_driver):
         d = carryover_driver
         ready = threading.Event()

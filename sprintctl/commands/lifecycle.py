@@ -611,7 +611,7 @@ def _collect_next_work_explained_payload(
         {
             **item,
             "reason_code": "waiting-on-dependencies",
-            "reason": "One or more blocking dependencies are not done.",
+            "reason": item["stop_reason"] or "One or more blocking dependencies are not done.",
         }
         for item in dependency_waiting_items
     ]

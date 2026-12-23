@@ -140,3 +140,22 @@ def test_two_phase_pg_transaction_is_refused_before_copy(carryover_driver):
         connection.tpc_rollback()
     with d.independent() as other:
         assert pg.get_work_item(other, d.item)["description"] == "Keep detail"
+
+
+def test_edges_stay_inside_one_repository(carryover_driver, pg_test_scope):
+    """The store cannot hold a cross-repository edge, so carryover has none to move."""
+    d = carryover_driver
+    foreign = replace(d.store, repo_id=pg_test_scope("carry-foreign"))
+    sprint = pg.create_sprint(foreign, "foreign", status="active")
+    track = pg.get_or_create_track(foreign, sprint, "t")
+    blocker, dependent = (pg.create_work_item(foreign, sprint, track, t) for t in ("a", "b"))
+    pg.add_dep(foreign, blocker, dependent)
+    before = pg.list_deps_blocking(foreign, dependent)
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        d.store.conn.execute(
+            "INSERT INTO dep (repo_id, item_id, blocked_item_id) VALUES (%s, %s, %s)",
+            (d.store.repo_id, d.item, dependent),
+        )
+    d.store.conn.rollback()
+    maintain.carryover(d.store, d.source, d.target, _m=pg)
+    assert pg.list_deps_blocking(foreign, dependent) == before

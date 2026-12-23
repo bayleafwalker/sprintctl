@@ -26,6 +26,10 @@ def _close(store, item_id, kind):
     pg.record_decision(store, item_id, kind, actor="owner", rationale="objective closed")
 
 
+def _removal(item_id, dep_id):
+    return f"sprintctl item dep remove --id {item_id} --dep-id {dep_id}"
+
+
 def _activate(store, item_id, path):
     if path == "status":
         pg.set_work_item_status(store, item_id, "active")
@@ -50,13 +54,17 @@ def test_abandoned_objective_refuses_every_start(store, pair, tmp_path, kind):
     resolution = {"withdraw": "withdrawn", "reject": "rejected"}[kind]
     release_digest = pg.reserve(store, dependent, actor="a", session_id="s")["release_digest"]
     before = pg.get_work_item(store, dependent)
+    [edge] = pg.list_deps_blocking(store, dependent)
+    removal = _removal(dependent, edge["id"])
 
     claim = _refused(lambda: _claim(store, A, dependent, _run(store, A), f"stopped-{kind}"))
     assert claim.code == "work-blocked" and f"#{objective} was {resolution}" in str(claim)
-    with pytest.raises(pg.InvalidTransition, match=f"was {resolution}"):
+    assert removal in str(claim)
+    with pytest.raises(pg.InvalidTransition, match=removal):
         _activate(store, dependent, "status")
     decision = _activate(store, dependent, tmp_path / "outbox.db")
     assert decision.outcome == "rejected" and decision.reason_code == "unresolved-dependencies"
+    assert removal in decision.reason_detail
 
     public = _invoke(store, "work.public.item-v1", {"work_id": dependent}, A)["item"]
     assert public["blocked"] is True and public["blocked_by"] == [objective]
@@ -82,10 +90,11 @@ def test_running_dependent_cannot_settle_after_the_objective_is_abandoned(store,
     pg.remove_dep(store, edge["id"], dependent)
     run = _run(store, A)
     lease = _claim(store, A, dependent, run, "running-claim")["lease"]
-    pg.add_dep(store, objective, dependent)
+    dep = pg.add_dep(store, objective, dependent)
     _close(store, objective, "withdraw")
     refused = _refused(lambda: _complete(store, A, lease["lease_id"], run, "late-report"))
     assert refused.code == "work-blocked"
+    assert _removal(dependent, dep) in str(refused)
     assert pg.get_work_item(store, dependent)["status"] == "active"
 
 
@@ -115,10 +124,11 @@ def test_reviewer_cannot_accept_a_result_the_objective_no_longer_wants(store, pa
 
     assert reviewable() == report["report_id"]
     _close(store, objective, "withdraw")
-    pg.add_dep(store, objective, item)
+    dep = pg.add_dep(store, objective, item)
     assert reviewable() is None
     refused = _refused(lambda: _invoke(store, "work.outcome.accept-v1", accept, reviewer))
     assert refused.code == "work-blocked"
+    assert _removal(item, dep) in str(refused)
     assert pg.list_decisions(store, item) == []
 
 

@@ -30,6 +30,7 @@ from .. import orientation as _orientation
 from .. import authority as _authority
 from .. import authority_config as _authority_config
 from .. import commands as _commands
+from .. import blockers as _blockers
 from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
 from .. import contracts as _contracts
@@ -1167,7 +1168,7 @@ def item_show(obj, item_id: str, as_json) -> None:
     if blocking:
         click.echo("\nBlocked by:")
         for d in blocking:
-            click.echo(f"  #{d['item_id']}  [{d['blocker_status']}]  {d['blocker_title']}")
+            click.echo(f"  #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}")
     if blocked_by_me:
         click.echo("\nBlocks:")
         for d in blocked_by_me:
@@ -1876,7 +1877,7 @@ _UNBOUND_CATEGORY_TITLES = {
     type=click.IntRange(1, _impact.MAX_LIMIT),
     default=_impact.DEFAULT_LIMIT,
     show_default=True,
-    help="Dependent items read, nearest first",
+    help="Items read besides --id: dependents nearest first, then blockers outside them",
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON")
 @click.pass_obj
@@ -1935,18 +1936,10 @@ def item_impact(obj, item_id, assumption, limit, as_json) -> None:
 
 def _echo_item_impact(result) -> None:
     root = result["item"]
-    click.echo(f"#{root['id']} [{root['resolution'] or root['status']}] {root['title']}")
+    click.echo(_impact_line(root))
     click.echo(f"\nDependents: {len(result['dependents'])}")
     for row in result["dependents"]:
-        note = ""
-        if row["stopped_by"] is None:
-            note = "  stop state unknown (this server does not report blocker resolutions)"
-        elif row["stopped_by"]:
-            verb = "in progress; abandoned blocker" if row["status"] == "active" else "stopped by"
-            note = f"  {verb} {', '.join(f'#{i}' for i in row['stopped_by'])}"
-        elif row["unresolved_blocker_ids"]:
-            note = f"  waits on {', '.join(f'#{i}' for i in row['unresolved_blocker_ids'])}"
-        click.echo(f"  #{row['id']} [{row['resolution'] or row['status']}] {row['title']}{note}")
+        click.echo(f"  {_impact_line(row)}")
     if result["truncated"]:
         unread = ", ".join(f"#{i}" for i in result["unread_item_ids"])
         click.echo(f"  not read (--limit): {unread} and anything behind them")
@@ -1965,7 +1958,26 @@ def _echo_item_impact(result) -> None:
             click.echo(f"  #{row['item_id']} [{row['status']}]  {_impact_links(row['links'])}")
     click.echo(f"Unknown links: {len(impact['unknown_links'])}")
     for row in impact["unknown_links"]:
-        click.echo(f"  #{row['item_id']}  {row['reason']}")
+        labels = ", ".join(repr(label) for label in row.get("labels", ()))
+        click.echo(f"  #{row['item_id']}  {row['reason']}{f': {labels}' if labels else ''}")
+
+
+def _impact_line(row) -> str:
+    def ids(key):
+        return ", ".join(f"#{i}" for i in row[key])
+
+    notes = []
+    if row["stopped_by"]:
+        verb = "in progress; abandoned blocker" if row["status"] == "active" else "stopped by"
+        notes.append(f"{verb} {ids('stopped_by')}")
+    elif row["unresolved_blocker_ids"]:
+        notes.append(f"waits on {ids('unresolved_blocker_ids')}")
+    if row["stopped_by"] is None:
+        notes.append(f"stop state unknown, blockers not checked: {ids('unchecked_blocker_ids')}")
+    elif row["unchecked_blocker_ids"]:
+        notes.append(f"blockers not checked: {ids('unchecked_blocker_ids')}")
+    text = f"#{row['id']} [{row['resolution'] or row['status']}] {row['title']}"
+    return "  ".join([text, "; ".join(notes)]) if notes else text
 
 
 def _impact_links(links) -> str:
@@ -2214,7 +2226,7 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
         if as_json: click.echo(json.dumps({"blocked_by": blocking, "blocks": blocked_by_me}, indent=2))
         elif not blocking and not blocked_by_me: click.echo(f"No dependencies on item #{item_id}.")
         else:
-            for d in blocking: click.echo(f"Item #{item_id} is blocked by: #{d['item_id']}  [{d['blocker_status']}]  {d['blocker_title']}  (dep #{d['id']})")
+            for d in blocking: click.echo(f"Item #{item_id} is blocked by: #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}  (dep #{d['id']})")
             for d in blocked_by_me: click.echo(f"Item #{item_id} blocks: #{d['blocked_item_id']}  [{d['waiting_status']}]  {d['waiting_title']}  (dep #{d['id']})")
         return
     store, m = _get_store(obj)
@@ -2232,7 +2244,7 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
     if blocking:
         click.echo(f"Item #{item_id} is blocked by:")
         for d in blocking:
-            click.echo(f"  #{d['item_id']}  [{d['blocker_status']}]  {d['blocker_title']}  (dep #{d['id']})")
+            click.echo(f"  #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}  (dep #{d['id']})")
     if blocked_by_me:
         click.echo(f"Item #{item_id} blocks:")
         for d in blocked_by_me:
@@ -2242,19 +2254,25 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
 @item_dep.command("remove")
 @click.option("--id", "item_id", type=str, required=True, help="Work item ID or repo#id (either side of the dep)")
 @click.option("--dep-id", type=int, required=True, help="Dep ID to remove")
+@click.option("--actor", default=None, help="Actor name for direct backends (default: actor; served mode uses the authenticated identity)")
 @click.pass_obj
-def item_dep_remove(obj, item_id: str, dep_id) -> None:
-    """Remove a dependency."""
+def item_dep_remove(obj, item_id: str, dep_id, actor) -> None:
+    """Remove a dependency and record a dep-removed event on the waiting item."""
     item_id = _apply_scoped_id(obj, item_id, field="item")
     config = _served_config_or_none(obj)
     if config is not None:
+        if actor is not None:
+            click.echo(
+                "Note: served mode records the authenticated identity; "
+                f"--actor {actor!r} was not sent and is ignored.", err=True,
+            )
         _run_served("item dep remove", _served.item_dep_remove, config.served_profile,
             repo_id=config.repo_id, item_id=item_id, dep_id=dep_id, resolved_context=_resolved_context(config))
         click.echo(f"Dep #{dep_id} removed.")
         return
     store, m = _get_store(obj)
     try:
-        m.remove_dep(store, dep_id, item_id)
+        m.remove_dep(store, dep_id, item_id, actor=actor or "actor")
     except ValueError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)

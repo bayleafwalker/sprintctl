@@ -327,6 +327,7 @@ def carryover(conn, from_sprint_id: int, to_sprint_id: int, *, _m=None) -> list[
     target sprint. Each original item is closed by a ``supersede`` decision
     naming its new item (TS-5: only a decision writes terminal status).
     New items are created in the target sprint preserving track name and title.
+    They keep the original's unresolved blockers and its dependents.
 
     Returns a list of new item dicts created in the target sprint.
     """
