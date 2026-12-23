@@ -137,7 +137,7 @@ def evaluate(
         status, reason = "unknown", "owner-history-incomplete"
     elif item["status"] == "done" or item["resolution"] is not None:
         status, reason = "conflict", "terminal-owner-state-does-not-match-current-release"
-    elif item["status"] == "blocked" or blockers:
+    elif item["status"] == "blocked" or blockers or snapshot.get("remote_blocker_count"):
         status, reason = "blocked", "work-item-has-unsettled-blockers"
     elif any(
         report["disposition"] == "awaiting-verification"
@@ -186,6 +186,9 @@ def evaluate(
             "active_lease": active_lease,
             "outcome_reports": reports,
             "blocker_item_ids": blockers,
+            **{
+                key: snapshot[key] for key in ("remote_blocker_count",) if key in snapshot
+            },
             "source_completeness": completeness,
             "observed_at": snapshot["observed_at"],
         },

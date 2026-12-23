@@ -8,7 +8,7 @@ from sprintctl import pg, pg_migrations, run_invocation_schema, effect_verificat
 from sprintctl import (
     agent_inbox_schema, approval_schema, historical_import_schema, delegation_schema, lease_basis_schema,
     operator_request_schema, continuation_receipt_schema, work_currentness_schema, recipient_binding_schema,
-    recipient_delivery_schema, agent_capability_schema,
+    recipient_delivery_schema, agent_capability_schema, project_dep_schema,
 )
 
 
@@ -76,6 +76,8 @@ class _SchemaCursor:
             self._conn.agent_capability_installed = True
         if "CREATE TABLE IF NOT EXISTS work_archive_restore" in query:
             self._conn.archive_restore_installed = True
+        if query == project_dep_schema.DDL:
+            self._conn.project_deps_installed = True
         if query == continuation_receipt_schema.DDL:
             self._conn.continuation_receipt_installed = True
         return self
@@ -149,6 +151,8 @@ class _SchemaCursor:
             }
         if "SELECT version FROM sprintctl_schema_capability" in self._query:
             return {"version": self._conn.marker_version}
+        if "AS relation_count FROM unnest" in self._query:
+            return {"relation_count": 3 if self._conn.project_deps_installed else 0}
         if "to_regclass('work_archive_restore')" in self._query:
             return {"available": self._conn.archive_restore_installed}
         if "to_regclass" in self._query:
@@ -180,6 +184,7 @@ class _SchemaConnection:
         self.recipient_delivery_installed = version is not None and version >= 33
         self.agent_capability_installed = version is not None and version >= 34
         self.archive_restore_installed = version is not None and version >= 35
+        self.project_deps_installed = version is not None and version >= project_dep_schema.SCHEMA_VERSION
         self.currentness_scope_installed = version is not None and version >= 31
         self.calls = []
         self.version = version

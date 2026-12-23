@@ -2,8 +2,9 @@
 
 One rule for every reader and writer in both backends: readiness reports,
 activation, claims, outcome reports and completion assessment. Rows are those
-of ``depcore.list_deps_blocking``. This module reads nothing and decides no
-item's status.
+of ``depcore.list_deps_blocking``; on PostgreSQL ``project_deps.list_blockers``
+adds the edges from other repositories. This module reads nothing and decides
+no item's status.
 """
 
 from __future__ import annotations
@@ -38,6 +39,11 @@ def is_unresolved(blocker: Mapping) -> bool:
     return blocker["blocker_status"] != "done" or is_abandoned(blocker)
 
 
+def is_remote(blocker: Mapping) -> bool:
+    """True for a blocker in another repository; its ``item_id`` is not local."""
+    return "blocker_repo_id" in blocker
+
+
 def reports_resolution(blocker: Mapping) -> bool:
     """False for a done blocker read from an owner older than the stop rule."""
     return blocker["blocker_status"] != "done" or "blocker_resolution" in blocker
@@ -54,14 +60,26 @@ def _and_more(total: int) -> str:
 
 
 def blocker_ids(blockers: Iterable[Mapping]) -> str:
-    """The blockers' item ids for a message, naming a few and counting the rest."""
-    ids = [int(b["item_id"]) for b in blockers]
-    return f"{ids[:NAMED_BLOCKERS]}{_and_more(len(ids))}"
+    """The blockers' item ids for a message, naming a few and counting the rest.
+
+    A refusal can be stored and read by others, so it only counts blockers in
+    other repositories. The command it names shows what the reader may see.
+    """
+    blockers = list(blockers)
+    ids = [int(b["item_id"]) for b in blockers if not is_remote(b)]
+    remote = [b for b in blockers if is_remote(b)]
+    parts = [f"{ids[:NAMED_BLOCKERS]}{_and_more(len(ids))}"] if ids or not remote else []
+    if remote:
+        parts.append(
+            f"{len(remote)} in other repositories "
+            f"(sprintctl item dep list --id {remote[0]['blocked_item_id']})"
+        )
+    return " and ".join(parts)
 
 
 def abandoned_reason(blockers: Iterable[Mapping]) -> str:
     """Name the first abandoned blockers and how to continue, or return ``""``."""
-    abandoned = [b for b in blockers if is_abandoned(b)]
+    abandoned = [b for b in blockers if is_abandoned(b) and not is_remote(b)]
     if not abandoned:
         return ""
     named = abandoned[:NAMED_BLOCKERS]

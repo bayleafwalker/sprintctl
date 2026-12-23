@@ -45,7 +45,7 @@ def _summarize_event(event: dict[str, Any]) -> dict[str, Any]:
 def _waiting(store: Any, sprint_id: int, backend: Any) -> list[dict[str, Any]]:
     return _depcore.waiting_items(
         backend.list_work_items(store, sprint_id=sprint_id, status="pending"),
-        lambda ident: backend.list_deps_blocking(store, ident),
+        lambda ident: backend.list_blockers(store, ident),
     )
 
 
@@ -70,7 +70,7 @@ def _conflicts(*, active_reservations, active_unreserved_items, blocked_items, s
         conflicts.append({"kind": "unreserved-active-work", "reason_code": "active-item-without-reservation", "severity": "warning", "summary": f"{len(active_unreserved_items)} active item(s) have no reservation and need resume, reassignment, or status triage.", "item_ids": [row["id"] for row in active_unreserved_items]})
     waiting = _depcore.resumable(waiting)
     if waiting:
-        conflicts.append({"kind": "dependency-blocked", "severity": "warning", "summary": f"{len(waiting)} pending item(s) are waiting on unresolved blockers.", "item_ids": [row["id"] for row in waiting], "blocker_ids": sorted({bid for row in waiting for bid in row["unresolved_blocker_ids"]})})
+        conflicts.append({"kind": "dependency-blocked", "severity": "warning", "summary": f"{len(waiting)} pending item(s) are waiting on unresolved blockers.", "item_ids": [row["id"] for row in waiting], **_depcore.blocker_fields(waiting)})
     if blocked_items:
         conflicts.append({"kind": "blocked-work", "severity": "warning", "summary": f"{len(blocked_items)} item(s) are explicitly blocked and need triage.", "item_ids": [row["id"] for row in blocked_items]})
     if stale_items:
@@ -87,8 +87,7 @@ def _next_action(*, active_reservations, active_unreserved_items, conflicts, rea
             item = active_unreserved_items[0]
             return {"kind": "resume-unreserved-active-item", "summary": f"Resume or triage active item #{item['id']} because it has no reservation.", "item_id": item["id"], "reason": first["summary"]}
         if first["kind"] == "dependency-blocked":
-            item = _depcore.resumable(waiting)[0]
-            return {"kind": "unblock-dependent-work", "summary": f"Resolve blocker #{item['unresolved_blocker_ids'][0]} to unblock item #{item['id']}.", "item_id": item["id"], "blocker_item_id": item["unresolved_blocker_ids"][0], "reason": first["summary"]}
+            return _depcore.unblock_action(waiting, first["summary"])
         if first["kind"] == "blocked-work":
             item = blocked_items[0]
             return {"kind": "triage-blocked-item", "summary": f"Triage blocked item #{item['id']} before pulling new work.", "item_id": item["id"], "reason": first["summary"]}

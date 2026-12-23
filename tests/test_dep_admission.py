@@ -34,6 +34,12 @@ def dep_driver(conn,db_path,active_sprint):
     return DepDriver(db,conn,(a,b,c),independent,fault,lambda proxy:proxy,False)
 
 
+@pytest.fixture(autouse=True)
+def _no_other_repositories(monkeypatch):
+    """The wrapper cases pass stand-in handles; edges between repositories are tested on PostgreSQL."""
+    monkeypatch.setattr(pg._project_deps,'available',lambda store:False)
+
+
 class TestSqliteDepAdmission(DepAdmissionCases):
     pass
 

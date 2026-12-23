@@ -3,7 +3,7 @@
 This inventory covers the current CLI and existing served owner operations.
 It delivers the note-output and invocation subset of sprintctl#2097 under
 child sprintctl#2761. The remaining project workflow interfaces stay open
-under #2075 and #2215; this inventory does not qualify those interfaces.
+under #2075; this inventory does not qualify those interfaces.
 The original appservice#2080 pre-cutover condition is historical, not a new
 deployment gate.
 
@@ -33,8 +33,8 @@ recorded actor. A scoped reference selects the same repository as `--repo-id`
 and conflicts are refused. Neither the opt-in flag nor a scoped reference can
 override a different repository marker or a conflicting inferred git identity.
 Do not edit a marker or guess a repository from a numeric ID. Two item
-references in one command must select the same repository; they do not create
-a cross-repository edge.
+references in one command must select the same repository, except in
+`item dep add --project`, which records a dependency between two repositories.
 
 ## Existing operations
 
@@ -61,6 +61,9 @@ IDs.
 | Read/remove refs | `item ref list --id appservice#42 --json`; `item ref remove --id appservice#42 --ref-id 3` | `work.read.item`; `work.item.ref.remove` |
 | Read/add repository dependencies | `item dep list --id appservice#42 --json`; `item dep add --id appservice#42 --blocks-item-id appservice#43` | `work.read.item`; `work.item.dep.add` |
 | Remove repository dependency | `item dep remove --id appservice#42 --dep-id 3` | `work.item.dep.remove` |
+| Add a dependency between repositories | `item dep add --project --id agentops#7 --blocks-item-id appservice#42` | `work.project.dep.add-v1` |
+| List dependencies between repositories | `item dep list --project --json`; `item dep list --project --id appservice#42 --json` | `work.project.dep.list-v1` |
+| Remove a dependency between repositories | `item dep remove --project --id appservice#42 --dep-id 9` | `work.project.dep.remove-v1` |
 | Read/change ordinary status | `item status --id appservice#42 --status active --json` | `work.lifecycle.arbitrate` after owner basis/identity reads |
 | Record terminal outcome | `item decide --id appservice#42 --kind accept --rationale 'Verified result' --evidence <sha256> --json` | `work.decision.record` |
 | Coordinate work visibly | `reservation reserve --item-id appservice#42 --role execution --session-id <session> --json` | `work.reservation.reserve` |
@@ -119,9 +122,9 @@ apply to the invoking CLI.
   current supported explain invocation is per repository, as above. The
   project aggregate CLI delivery remains #2075, including its #2095 readiness
   prerequisite.
-- Existing `item dep` commands are repository-scoped. They do not provide
-  cross-repository dependency semantics. That owner interface remains #2215
-  behind the qualified foundation gate.
+- `item dep` without `--project` stays repository-scoped. With it, the command
+  records an edge between two member repositories; see
+  [dependencies between repositories](project-scope.md#dependencies-between-repositories).
 - A complete current project coordinator workflow still needs those owner
   interfaces and workflow qualification. Parent #2097 stays open; accepting
   the note JSON/inventory child does not accept the remaining workflow.

@@ -4,9 +4,13 @@
 
 - Add PostgreSQL schema 36: private, append-only storage for imported historical evidence, written only by a dedicated importer role against an approved manifest. Imported records never count as decisions, execution facts or authority.
 - The storage is installed only where a deployment provisions the `work_evidence` namespace and importer role. Other deployments run `remote-schema migrate` as before and need no new role. See `docs/reference/postgres-schema-compatibility.md`.
-- Runtimes accept schemas 32–36. Releases up to 0.34.0 refuse schema 36, so upgrade every service that shares a database before migrating it.
+- Runtimes accept schemas 32–37. Releases up to 0.34.0 refuse schema 36, so upgrade every service that shares a database before migrating it.
 - Evidence kind `historical-source/v1` and references starting `historical-material:` are reserved for the importer.
 - Add `remote-schema migrate --target-version` to stage an older supported schema (35 or later).
+- **Upgrade effect:** PostgreSQL schema 37 stores dependencies between repositories. A runtime without it refuses the schema, so upgrade every service before migrating.
+- Items can depend on items of another repository in the project: `item dep add|list|remove --project` with `repo#id`, served by `work.project.dep.add-v1`, `list-v1` and `remove-v1` from schema 37. The waiting item leaves ready work and cannot be claimed, started or settled until the blocker is accepted or superseded. `next-work`, `item show`, `item dep list` and `item impact` name the blocker, or say that it is in a repository you cannot read.
+- `item dep add` refuses a dependency that would close a cycle through another repository. Cycles inside one repository are accepted as before.
+- `maintain carryover` copies dependencies on and from other repositories.
 
 ## 0.34.0
 

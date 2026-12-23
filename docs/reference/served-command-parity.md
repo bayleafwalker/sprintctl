@@ -15,6 +15,7 @@ store.  `Unavailable` likewise never opens a store: it exits with the stable
 | `item show` | Served | `work.read.item`, includes refs, dependencies, and active reservations. |
 | `item ref list`, `item dep list` | Served | `work.read.item` supplies the exact item-scoped reference/dependency views. |
 | `item ref add/remove`, `item dep add/remove` | Served | `work.item.ref.*` and `work.item.dep.*` are repository-scoped shaping writes. |
+| `item dep add/list/remove --project` | Served only | `work.project.dep.add-v1`, `work.project.dep.list-v1`, `work.project.dep.remove-v1`: dependencies between member repositories, from schema 37. |
 | `next-work` | Served; project `--explain` unavailable | `work.read.next-work` preserves the list contract; `work.read.next-work-explain` returns the complete atomic explanation contract. |
 | `reservation reserve/touch/reassign/release` | Served | `work.reservation.reserve/touch/reassign/release`. Direct operations with no arbitration ledger: `reserve` always commits and returns the conflict set, and `--interrupt-existing` is an explicit takeover rather than an authorization bypass. |
 | `reservation list`, `reservation show` | Served | `work.read.reservations` supports item-scoped inspection; `work.read.reservation` is deliberately non-secret. |

@@ -17,6 +17,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from . import contracts, decisions, outbox, pg, releases
 from . import blockers as _blockers
+from . import project_deps as _project_deps
 from . import reservation as _reservation
 from .db import (
     SPRINT_TRANSITIONS,
@@ -342,7 +343,8 @@ def _handle_item(
             """,
             (store.repo_id, item["id"]),
         )
-        unresolved = [row for row in cur.fetchall() if _blockers.is_unresolved(row)]
+        edges = [*cur.fetchall(), *_project_deps.list_blockers(store, int(item["id"]))]
+        unresolved = [row for row in edges if _blockers.is_unresolved(row)]
         if unresolved:
             raise _RejectedCommand(
                 "unresolved-dependencies",

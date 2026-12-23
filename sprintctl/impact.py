@@ -21,7 +21,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .blockers import ABANDONED_RESOLUTIONS, is_unresolved, reports_resolution
+from .blockers import ABANDONED_RESOLUTIONS, is_remote, is_unresolved, reports_resolution
 from .depcore import is_unstarted, stop_states
 
 DEFAULT_LIMIT = 50
@@ -78,6 +78,9 @@ def build_impact(
     ``read_item`` returns the ``item``, ``refs`` and ``deps`` of an item, as
     ``work.read.item`` does.
     """
+    def blocked_by(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        return [*entry["deps"]["blocked_by"], *map(_remote_edge, entry["deps"].get("remote_blocked_by", ()))]
+
     root = read_item(item_id)
     scope = [(root, 0)]
     seen = {item_id}
@@ -99,16 +102,20 @@ def build_impact(
     def blockers_for(ident: int) -> list[Mapping[str, Any]] | None:
         if ident in entries:
             entry = entries[ident]
-            return [] if entry["item"]["status"] == "done" else entry["deps"]["blocked_by"]
+            return [] if entry["item"]["status"] == "done" else blocked_by(entry)
         if ident not in outside:
             within = len(scope) - 1 + len(outside) < limit
-            outside[ident] = read_item(ident)["deps"]["blocked_by"] if within else None
+            outside[ident] = blocked_by(read_item(ident)) if within else None
         return outside[ident]
 
     stops = stop_states(entries, blockers_for)
 
     def row(entry: Mapping[str, Any], depth: int) -> dict[str, Any]:
-        blockers = blockers_for(entry["item"]["id"])
+        blockers = [b for b in blockers_for(entry["item"]["id"]) if not is_remote(b)]
+        remote = [
+            view for view in entry["deps"].get("remote_blocked_by", ()) if not view["resolved"]
+        ] if entry["item"]["status"] != "done" else []
+        beyond = entry["deps"].get("remote_blocks")
         return {
             **_summary(entry["item"]),
             "depth": depth,
@@ -119,6 +126,12 @@ def build_impact(
                 if not reports_resolution(b)
                 or (is_unstarted(b) and stops[b["item_id"]] is None)
             ],
+            # Other repositories are named, not walked: their items are not dependents here.
+            **({
+                "unresolved_remote_blockers": remote,
+                "stopped_by_remote": [view["ref"] for view in remote if view.get("status") == "done"],
+            } if remote else {}),
+            **({"remote_blocks": beyond} if beyond else {}),
         }
 
     result: dict[str, Any] = {
@@ -135,6 +148,15 @@ def build_impact(
             validate_assumption(assumption), [entry for entry, _ in scope], unread, read_decisions
         )
     return result
+
+
+def _remote_edge(view: Mapping[str, Any]) -> dict[str, Any]:
+    """A ``remote_blocked_by`` view in the row shape of the stop rule."""
+    return {
+        "blocker_repo_id": view["ref"], "item_id": None, "id": view["project_dep_id"],
+        "blocker_status": view.get("status") or ("done" if view["resolved"] else "unknown"),
+        "blocker_resolution": view.get("resolution"),
+    }
 
 
 def _summary(item: Mapping[str, Any]) -> dict[str, Any]:

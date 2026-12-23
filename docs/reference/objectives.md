@@ -44,6 +44,9 @@ transaction, with the actor, both items and the blocker's status and resolution.
 Carrying items to another sprint keeps the stop (see
 [carryover](../protocols/carryover.md)).
 
+A blocker in another repository of the project stops its dependents the same
+way; see [dependencies between repositories](../guides/project-scope.md#dependencies-between-repositories).
+
 Nothing is reopened or released automatically. The stop does not block an
 explicit `item decide --kind accept` on work that is already active.
 

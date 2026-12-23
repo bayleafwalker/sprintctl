@@ -29,6 +29,7 @@ no migration or DDL.
 | Evidence | `work.evidence.ingest` | key equals canonical record-batch digest |
 | Batching | `work.batch.apply` | key equals canonical ordered-project-batch digest |
 | Project | `work.project.context`, `work.project.sprints`, `work.project.items`, `work.project.next-work`, `work.project.batch` | aggregates require a canonical binding and authorization for every member; writes use canonical ordered-project-batch digest |
+| Project dependencies | `work.project.dep.add-v1`, `work.project.dep.remove-v1`, `work.project.dep.list-v1` | add and remove need `work:lifecycle`, access to both repositories and a caller-supplied key: the same key and body return the first result, a changed body is refused, and access is checked before a replay; list forbids a key |
 | Maintenance capability | `work.read.maintenance-capability`, `work.maintenance.prepare`, `work.maintenance.transition` | read forbids a key; mutations require the invocation key to equal the immutable request ID |
 | Maintenance recovery evidence | `work.maintenance.recovery-record` | key equals the immutable recovery record ID; the result always declares `authority=none` |
 | Cutover evidence | `work.pilot.cutover-evidence` | key forbidden |

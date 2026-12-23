@@ -364,6 +364,15 @@ def _served_reservation_holders(config, sprint_id: int) -> dict[int, dict]:
     return _orientation.reserved_by(snapshot)
 
 
+def _echo_waiting_on_other_repositories(result) -> None:
+    for row in result.get("waiting_on_other_repositories", ()):
+        refs = ", ".join(
+            view["ref"] or "an item in a repository you cannot read"
+            for view in row["unresolved_remote_blockers"]
+        )
+        click.echo(f"  Not ready: #{row['id']} {row['title']} waits on {refs}")
+
+
 @click.command("next-work")
 @click.option("--sprint-id", type=str, default=None, help="Sprint ID or repo#id (defaults to active)")
 @click.option(
@@ -438,6 +447,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 return
             if not ready:
                 click.echo(f"No pending items ready to start in sprint #{s['id']} ({s['name']}).")
+                _echo_waiting_on_other_repositories(result)
                 click.echo(_render_resolved_context(context))
                 return
             click.echo(f"Ready to start in sprint #{s['id']} ({s['name']}):")
@@ -451,6 +461,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_waiting_on_other_repositories(result)
             click.echo(_render_resolved_context(context))
             return
 
@@ -477,6 +488,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                     f"No pending items ready to start in sprint #{sprint_row['id']} "
                     f"({sprint_row['name']})."
                 )
+                _echo_waiting_on_other_repositories(entry)
                 continue
             rows = []
             for item_row in tagged_ready:
@@ -491,6 +503,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_waiting_on_other_repositories(entry)
         click.echo(_render_resolved_context(context))
         return
 
