@@ -376,3 +376,89 @@ def test_cli_local_marker_mismatch_errors_before_sqlite_open(tmp_path, monkeypat
     assert result.exit_code == 1
     assert "SPRINTCTL_BACKEND=remote is retired" in result.output
     assert not (marker_dir / "sprintctl.db").exists()
+
+
+def _leaf_commands(group, path=()):
+    for name, command in group.commands.items():
+        if hasattr(command, "commands"):
+            yield from _leaf_commands(command, (*path, name))
+        else:
+            yield (*path, name), command
+
+
+def _required_arguments(command, tmp_path):
+    arguments = []
+    for parameter in command.params:
+        if not parameter.required:
+            continue
+        kind = parameter.type
+        if getattr(kind, "choices", None):
+            value = list(kind.choices)[0]
+        elif parameter.type.name in {"integer", "integer range"} or parameter.name.endswith("id"):
+            value = "1"
+        else:
+            value = str(tmp_path / "value")
+        arguments += [value] if parameter.param_type_name == "argument" else [parameter.opts[0], value]
+    return arguments
+
+
+@pytest.mark.parametrize("source", ["environment", "marker"])
+def test_no_command_opens_postgres_from_a_legacy_remote_configuration(tmp_path, monkeypatch, runner, source):
+    """An old client's env or marker reaches no driver outside the named owner tools."""
+    owner_tools = {
+        ("remote-schema", "check"), ("remote-schema", "migrate"), ("remote-schema", "stage-maintenance-bridge"),
+        ("migrate-to-remote",), ("remote-backfill",), ("db", "recover-from-remote"),
+    }
+    (tmp_path / ".git").mkdir()
+    marker_dir = tmp_path / ".sprintctl"
+    marker_dir.mkdir()
+    (marker_dir / "backend.json").write_text(
+        json.dumps({"backend": "remote", "repo_id": tmp_path.name}), encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SPRINTCTL_URL", "postgresql://user:pw-5f1c@example.invalid/work")
+    if source == "environment":
+        monkeypatch.setenv("SPRINTCTL_BACKEND", "remote")
+    else:
+        monkeypatch.delenv("SPRINTCTL_BACKEND", raising=False)
+
+    import psycopg
+    opened = []
+
+    def refuse(*args, **_kwargs):
+        opened.append(args)
+        raise RuntimeError("opened PostgreSQL")
+
+    monkeypatch.setattr(psycopg, "connect", refuse)
+    leaves = dict(_leaf_commands(cli))
+    assert owner_tools <= set(leaves)
+    refused = 0
+    for path, command in leaves.items():
+        if path in owner_tools:
+            continue
+        result = runner.invoke(cli, [*path, *_required_arguments(command, tmp_path)], input="")
+        assert not opened, f"{' '.join(path)} opened PostgreSQL"
+        assert "pw-5f1c" not in result.output, path
+        refused += "SPRINTCTL_BACKEND=remote is retired" in result.output
+    assert refused > 40
+    assert not (marker_dir / "sprintctl.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["sync"], "in served mode run `sprintctl authority sync`"),
+        (["repo", "list"], "used the retired direct PostgreSQL client"),
+    ],
+)
+def test_commands_that_only_the_direct_client_served_say_so(tmp_path, monkeypatch, runner, args, message):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SPRINTCTL_BACKEND", "local")
+    monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "sprintctl.db"))
+
+    result = runner.invoke(cli, args)
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert "SPRINTCTL_BACKEND=remote" not in result.output

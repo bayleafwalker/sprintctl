@@ -86,54 +86,6 @@ def test_local_schema_probe_is_read_only_and_reports_mismatch(tmp_path):
         ]
 
 
-def test_remote_schema_probe_enforces_read_only_connection(monkeypatch):
-    psycopg = pytest.importorskip("psycopg")
-
-    observed = {}
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def execute(self, query):
-            observed.setdefault("queries", []).append(query)
-
-        def fetchone(self):
-            return {
-                0: (doctor.REMOTE_SCHEMA_VERSION,),
-                1: (True,),
-                2: (None,),
-            }[len(observed["queries"]) - 1]
-
-    class Connection:
-        def cursor(self):
-            return Cursor()
-
-        def close(self):
-            observed["closed"] = True
-
-    def connect(url, **kwargs):
-        observed.update({"url": url, "kwargs": kwargs})
-        return Connection()
-
-    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setattr(psycopg, "connect", connect)
-
-    result = doctor._probe_remote_schema({"SPRINTCTL_URL": "postgresql://example/db"})
-
-    assert result["status"] == "current"
-    assert observed["kwargs"]["options"] == "-c default_transaction_read_only=on"
-    assert observed["queries"] == [
-        "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
-        "SELECT EXISTS (SELECT 1 FROM sprint WHERE status = 'active')",
-        "SELECT to_regclass('superseded_marker')",
-    ]
-    assert observed["closed"] is True
-
-
 def test_doctor_does_not_label_retired_remote_target_as_reachable():
     facts = _fixture("doctor-current.json")
     facts["backend"] = {
@@ -151,24 +103,6 @@ def test_doctor_does_not_label_retired_remote_target_as_reachable():
     assert "direct PostgreSQL client" in findings["legacy-direct-remote-retired"]["message"]
     assert "backend-reachable-but-empty" not in findings
     assert "backend-superseded" not in findings
-
-
-def test_remote_schema_error_redacts_credentials(monkeypatch):
-    psycopg = pytest.importorskip("psycopg")
-
-    url = "postgresql://user:password@example.invalid/db"
-    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda name: object())
-
-    def fail_connect(value, **_kwargs):
-        raise RuntimeError(f"could not connect to {value}")
-
-    monkeypatch.setattr(psycopg, "connect", fail_connect)
-
-    result = doctor._probe_remote_schema({"SPRINTCTL_URL": url})
-
-    assert result["status"] == "unavailable"
-    assert result["error"] == "could not connect to <redacted SPRINTCTL_URL>"
-    assert "password" not in result["error"]
 
 
 def test_doctor_json_reports_config_without_exposing_remote_url(tmp_path, monkeypatch, runner):

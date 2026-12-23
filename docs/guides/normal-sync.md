@@ -8,24 +8,26 @@ projection cache beneath `.sprintctl`:
 - `sync-projection.db` caches remote observations and authority decisions.
 
 Observations append to the outbox as normal work memory; no rollout flag is
-needed. Run synchronization against a configured served backend to upload a
-bounded batch and atomically advance both cached watermarks:
+needed. In served mode, upload them with:
 
 ```bash
-sprintctl sync --batch-size 100 --json
+sprintctl authority sync --batch-size 100 --json
 ```
+
+`sprintctl sync` belonged to the retired direct PostgreSQL client. It remains
+only to say so. Nothing in served or local mode fills `sync-projection.db`, so
+reads come from the authority.
 
 The command is safe to retry. Remote ingest deduplicates producer stream
 records, so an interrupted response cannot create a second observation.
-Authority requests remain durable when their outcome is unknown. Normal sync
-may pull a decision that already exists, but it never originates or retries an
-authority effect; use the explicit authority reconciliation command to do so.
+Authority requests remain durable when their outcome is unknown. See
+[authority commands](authority-commands.md) for how requests in the same outbox
+are decided and reconciled.
 
 ## Vuoro-Release trailer harvest
 
-Before uploading, both `sprintctl sync` and `sprintctl authority sync` (served
-mode) scan the checkout that owns `.sprintctl` for `Vuoro-Release:` commit
-trailers. They enqueue one `release.commit-observed` observation per
+Before uploading, `sprintctl authority sync` (served mode) scans the checkout
+that owns `.sprintctl` for `Vuoro-Release:` commit trailers. It enqueues one `release.commit-observed` observation per
 (commit, digest) with `{release_digest, commit_sha, ref, remote_hint}`:
 
 - The scan follows the ref `HEAD` points at (`refs/heads/<branch>`, or `HEAD`

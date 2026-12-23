@@ -78,7 +78,7 @@ A `sha256:` prefix on the digest is also accepted. To find the digest:
 - the served `work.read.release` operation returns the item's current release.
 
 A commit may carry several `Vuoro-Release:` trailers when it delivers several
-releases. `sprintctl sync` and `sprintctl authority sync` harvest the trailers
+releases. `sprintctl authority sync` harvests the trailers
 (see [normal synchronization](normal-sync.md#vuoro-release-trailer-harvest)).
 Malformed values are reported and skipped, never uploaded.
 

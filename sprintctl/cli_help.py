@@ -44,7 +44,7 @@ SHORT_HELP = {
     "effect": "read effect acceptance facts",
     "result": "inspect offline owner read artifacts",
     "agent-protocol": "print the reservation protocol",
-    "sync": "synchronize local observations (writes)",
+    "sync": "retired; use `authority sync`",
     "export": "export a sprint to a JSON file",
     "import": "import a sprint from an export file (writes)",
     "maintain": "stale-item checks, sweeps, carryover",

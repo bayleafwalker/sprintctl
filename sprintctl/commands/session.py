@@ -519,11 +519,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 ready_items=ready,
                 now=datetime.now(timezone.utc),
                 m=m,
-                repo_id=(
-                    obj["backend_config"].repo_id
-                    if obj["backend_config"].mode == "remote"
-                    else None
-                ),
+                repo_id=None,
             )
             payload["projection"] = projection_status
         # Interrupted items surface here too (2450-S6c, agentops#2475): a plain

@@ -454,13 +454,6 @@ def load_backend_config(
     )
 
 
-def require_local_backend() -> BackendConfig:
-    config = load_backend_config()
-    if config.mode == "remote":
-        raise BackendConfigError("Error: remote backend is not implemented yet.")
-    return config
-
-
 def require_remote_backend() -> BackendConfig:
     """Return the retired direct backend for a named recovery operation only.
 

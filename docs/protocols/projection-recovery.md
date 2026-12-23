@@ -76,8 +76,8 @@ output:
   its watermark has never advanced -- see `apply_ingested_records`),
   `"stale"` (watermark age exceeds the threshold), `"schema-upgrade-required"`
   (the cache's `cached_projection_meta.schema_version` does not match
-  `projection.PROJECTION_SCHEMA_VERSION` -- run `sprintctl sync` against
-  a rebuilt cache, or delete and resynchronize the projection file), or
+  `projection.PROJECTION_SCHEMA_VERSION` -- delete
+  the projection file; no current client command fills it again), or
   `"unsupported-read-surface"` (the cache is healthy but this particular
   surface has no projection-backed content -- see below).
 - `watermark_offset`, `watermark_age_seconds`, `schema_version`: always
