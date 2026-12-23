@@ -13,7 +13,7 @@ not add a second request ledger or a second state machine.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
@@ -28,6 +28,7 @@ from uuid import uuid4
 
 from . import context_candidates, context_contract, contracts, db, handoff, maintain, outbox, sprint_detail
 from . import depcore as _depcore
+from . import dispatchcore as _dispatchcore
 from .context_contract import _stale_after_hours
 from .maintenance_capability import (
     MaintenanceCapabilityError,
@@ -499,15 +500,27 @@ def _checkpointed_unacked_items(backend: Any, store: Any, sprint_id: int, now: d
     return result
 
 
-def _next_work_explain_contract(backend: Any, store: Any, sprint: dict, *, repo_id: str | None, now: datetime) -> dict:
-    ready = backend.get_ready_items(store, sprint["id"])
-    waiting = _dependency_waiting_items(backend, store, sprint["id"])
+def _next_work_explain_contract(
+    backend: Any, store: Any, sprint: dict, *, repo_id: str | None, now: datetime,
+    authorities: Collection[str] | None = None,
+) -> dict:
+    ready = _dispatchcore.assess(
+        backend, store, backend.get_ready_items(store, sprint["id"]), authorities=authorities
+    )
+    waiting = _dispatchcore.assess(
+        backend, store, _dependency_waiting_items(backend, store, sprint["id"]), authorities=authorities
+    )
     active_reservations = backend.list_reservations_by_sprint(store, sprint["id"], active_only=True)
     active_items = [{"id": item["id"], "title": item["title"], "track": item["track_name"]} for item in backend.list_work_items(store, sprint_id=sprint["id"], status="active")]
     reserved_ids = {row["work_item_id"] for row in active_reservations}
     active_unreserved = [item for item in active_items if item["id"] not in reserved_ids]
     conflicts = _derive_next_work_conflicts(active_reservations, active_unreserved, waiting, now)
-    action = _next_work_action(active_reservations, active_unreserved, conflicts, ready, waiting)
+    action = _dispatchcore.name_holds(
+        _next_work_action(
+            active_reservations, active_unreserved, conflicts, _dispatchcore.without_holds(ready), waiting
+        ),
+        ready,
+    )
     commands = _next_work_commands(sprint["id"], action, repo_id)
     refs = backend.list_refs_for_items(store, [item["id"] for item in ready])
     checkpointed_unacked = _checkpointed_unacked_items(backend, store, sprint["id"], now)

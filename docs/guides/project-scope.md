@@ -77,10 +77,64 @@ keeps available suggestions but reports `graph_ready: false`,
 `dispatch_admissible: "unknown"` and `dispatch_reason: "member-unavailable"`.
 Member results retain their own graph and dispatch fields.
 
-The CLI's plain `next-work --json` output remains the suggestion list. Before
-dispatch, check the item's current restrictions, authority, operation support,
-basis and referenced artifacts. These graph reads do not implement the full
-contextual dispatch assessment tracked by sprintctl#2095.
+Those fields describe the graph of a repository or project. Read the assessment
+on each item to see whether it may be started.
+
+### What is known against each item
+
+Every item in `ready_items`, `dependency_waiting_items` and
+`waiting_on_other_repositories` carries:
+
+```json
+{
+  "graph_ready": true,
+  "dispatch_admissible": false,
+  "reasons": [
+    {"kind": "do-not-dispatch", "source": "event:812", "summary": "Wait for the cutover",
+     "hold_id": "5f0c...", "set_by": "coordinator"}
+  ]
+}
+```
+
+`dispatch_admissible` is `false` when the store holds a reason not to start, and
+`"unknown"` otherwise. It is never `true`.
+
+| Kind | Reported when | Source |
+| --- | --- | --- |
+| `do-not-dispatch` | A dispatch hold of that kind is active | `event:<id>` |
+| `external-dependency` | A hold of that kind is active, or a blocker in another repository is open | `event:<id>` or `project-dep:<id>` |
+| `unresolved-dependency` | A blocker in the same repository is open | `item:<id>` |
+| `missing-governing-artifact` | The item, and any item it was carried over from, has neither a `doc` ref nor a decision note starting `No doc:` | `item:<id>` |
+| `missing-authority` | The served caller has neither `work:lifecycle` nor `work:claim`, one of which is needed to start work | `caller` |
+| `dispatch-context-required` | None of the above; the result is `"unknown"` | `store` |
+
+Not checked, so never a reason: whether a named document exists, the intent and
+basis revision of the work, and anything written only in titles or notes. Unmet
+evidence obligations appear after acceptance, so they say nothing about starting.
+The suggested next action skips held items. It can still name an item without a
+governing document, which needs shaping first.
+
+### Dispatch holds
+
+Record a gate that no dependency can express as a hold on the item:
+
+```bash
+sprintctl event add --sprint-id 17 --item-id 42 --type dispatch-hold \
+  --payload '{"action": "set", "kind": "do-not-dispatch", "summary": "Wait for the cutover"}'
+sprintctl event add --sprint-id 17 --item-id 42 --type dispatch-hold \
+  --payload '{"action": "clear", "hold_id": "<hold_id from the reason>", "summary": "Cutover done"}'
+```
+
+Add `--actor` for a local store. Text output does not show `hold_id`;
+use `--json`. The kinds are `do-not-dispatch` and
+`external-dependency`; `detail` is optional. Any identity that may add events can
+set or clear a hold, and `item show --json` keeps both events with their actors.
+A clear ends only the hold it names, so a hold set at the same moment stays. A
+done item takes no holds. Carryover copies active holds with their `hold_id`.
+
+A hold is advice to whoever dispatches. It does not refuse a reservation, a
+lease or a status change. Releases up to 0.34.0 list the events but do not
+report, check or carry over holds.
 
 ## Dependencies between repositories
 

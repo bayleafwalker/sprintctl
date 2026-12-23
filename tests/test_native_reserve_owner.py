@@ -116,6 +116,7 @@ def test_native_reserve_is_only_catalog_addition_with_all_legacy_bytes_preserved
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
         "work.read.next-work",  # optional waiting_on_other_repositories (#2215)
+        "work.project.next-work-explain",  # optional summary (#2075)
     }
     preserved = set(expected) - budgeted
     assert {name: actual[name] for name in preserved} == {

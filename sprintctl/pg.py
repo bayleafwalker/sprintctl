@@ -49,6 +49,7 @@ from . import releases as _releases
 from . import releasecore as _releasecore
 from . import blockers as _blockers
 from . import depcore as _depcore
+from . import dispatchcore as _dispatchcore
 from . import effect_intent as _effect_intent
 from . import effect_verification as _effect_verification
 from . import eventcore as _eventcore
@@ -3859,6 +3860,7 @@ def _carryover_transaction(store: PgStore):
                     list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
                     list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
                     add_dep=lambda blocker, blocked: _depcore.add_dep(dep, blocker, blocked),
+                    list_holds=lambda iid: _dispatchcore.active_holds(_list_hold_events(store, iid)),
                     copy_remote_edges=lambda source, copy: _project_deps.copy_edges(
                         cur, store.repo_id, source, copy, actor="maintain-carryover"
                     ) if remote_edges else 0,
@@ -4908,6 +4910,22 @@ def _insert_event(
     )
 
 
+def _prepare_dispatch_hold(
+    store: PgStore, sprint_id: int, item_id: int | None, payload: dict | None
+) -> dict:
+    item = None
+    if item_id is not None:
+        item = _WorkItemPg(store).lock_for_update("work_item", item_id)
+    return _dispatchcore.prepare_hold(
+        payload, sprint_id, item, _list_hold_events(store, item_id)
+    )
+
+
+def _list_hold_events(store: PgStore, item_id: int | None) -> list[dict]:
+    item_ids = [] if item_id is None else [item_id]
+    return list_item_events(store, item_ids, [_dispatchcore.HOLD_EVENT_TYPE])
+
+
 def create_event(
     store: PgStore,
     sprint_id: int,
@@ -4919,6 +4937,8 @@ def create_event(
 ) -> int:
     try:
         _contracts.require_generic_event_write_allowed(event_type)
+        if event_type == _dispatchcore.HOLD_EVENT_TYPE:
+            payload = _prepare_dispatch_hold(store, sprint_id, work_item_id, payload)
         canonical_payload = _contracts.canonicalize_event_payload(event_type, payload)
         event_id = _insert_event(
             store,
@@ -4992,6 +5012,10 @@ def close_sprint_with_boundary_event(
 
 def list_events(store: PgStore, sprint_id: int) -> list[dict]:
     return _eventcore.list_events(_EventPg(store), sprint_id)
+
+
+def list_item_events(store: PgStore, item_ids: list[int], event_types: list[str]) -> list[dict]:
+    return _eventcore.list_item_events(_EventPg(store), item_ids, event_types)
 
 
 def list_events_limited(store: PgStore, sprint_id: int, limit: int = 50) -> list[dict]:

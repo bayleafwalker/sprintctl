@@ -31,6 +31,7 @@ from .. import context_contract as _context_contract
 from .. import contracts as _contracts
 from .. import db as _db
 from .. import depcore as _depcore
+from .. import dispatchcore as _dispatchcore
 from .. import doctor as _doctor
 from .. import maintain as _maintain
 from .. import observations as _observations
@@ -563,8 +564,11 @@ def _collect_next_work_explained_payload(
     m=None,
     repo_id: str | None = None,
 ) -> dict:
+    """``ready_items`` are already assessed by ``dispatchcore.assess``."""
     m = m or _db
-    dependency_waiting_items = _dependency_waiting_items(conn, sprint["id"], m=m)
+    dependency_waiting_items = _dispatchcore.assess(
+        m, conn, _dependency_waiting_items(conn, sprint["id"], m=m)
+    )
     active_reservations = m.list_reservations_by_sprint(conn, sprint["id"], active_only=True)
     active_items = [
         {"id": item["id"], "title": item["title"], "track": item["track_name"]}
@@ -579,15 +583,15 @@ def _collect_next_work_explained_payload(
         dependency_waiting_items=dependency_waiting_items,
         now=now,
     )
-    next_action = _derive_next_action(
+    next_action = _dispatchcore.name_holds(_derive_next_action(
         active_reservations=active_reservations,
         active_unreserved_items=active_unreserved_items,
         conflicts=conflicts,
-        ready_items=ready_items,
+        ready_items=_dispatchcore.without_holds(ready_items),
         blocked_items=[],
         stale_items=[],
         dependency_waiting_items=dependency_waiting_items,
-    )
+    ), ready_items)
     recommended_commands = _recommended_commands_for_next_action(
         sprint_id=sprint["id"],
         next_action=next_action,
@@ -698,6 +702,12 @@ def _render_next_work_explained_text(payload: dict) -> str:
         lines.append("  (none)")
     lines.append("")
 
+    denials = _dispatchcore.denial_lines(ready_items)
+    if denials:
+        lines.append(f"Ready but not admissible for dispatch ({len(denials)}):")
+        lines.extend(f"  {line}" for line in denials)
+        lines.append("")
+
     waiting_items = payload["dependency_waiting_items"]
     lines.append(f"Dependency waiting items ({len(waiting_items)}):")
     if waiting_items:
@@ -789,7 +799,7 @@ def _collect_session_resume_payload(*, conn, sprint: dict, now: datetime, m=None
     context = _collect_context_contract(conn, sprint, now, m=m)
     current_runtime_session_id = _detect_runtime_session_id(None)
     current_instance_id = os.environ.get("SPRINTCTL_INSTANCE_ID")
-    ready_items = m.get_ready_items(conn, sprint["id"])
+    ready_items = _dispatchcore.assess(m, conn, m.get_ready_items(conn, sprint["id"]))
     next_work = _collect_next_work_explained_payload(
         conn=conn,
         sprint=sprint,

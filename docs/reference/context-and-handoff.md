@@ -57,8 +57,10 @@ top-level contract.
 `next-work --explain` enriches readiness output with exclusion reasons,
 conflicts, and a next-step recommendation. In served mode it invokes the
 single `work.read.next-work-explain` catalog aggregate; the client only
-renders that response and never reads a local store. Project `--explain`
-remains unavailable until a project aggregate is published.
+renders that response and never reads a local store. With `--project` it invokes
+`work.project.next-work-explain`. Each ready and waiting item also carries
+`graph_ready`, `dispatch_admissible` and `reasons`; see
+[what is known against each item](../guides/project-scope.md#what-is-known-against-each-item).
 
 - text mode (`next-work --explain`) renders a human-readable summary
 - JSON mode (`next-work --json --explain`) emits the full typed contract below
@@ -130,7 +132,7 @@ Command bundle schema:
 
 Compatibility note:
 
-- `next-work --json` (without `--explain`) preserves the legacy list-only output shape.
+- `next-work --json` (without `--explain`) preserves the legacy list-only output shape. Items carry the three dispatch fields as additions.
 
 ## `context-candidates --json`
 

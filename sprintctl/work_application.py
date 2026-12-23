@@ -1876,9 +1876,9 @@ class WorkApplication:
         return active
 
     def _read_next_work(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        return self.next_work(arguments.get("sprint_id"))
+        return self.next_work(arguments.get("sprint_id"), identity=context.identity)
 
     def _note_implicit_activity(
         self, operation: str, arguments: Mapping[str, Any], result: Mapping[str, Any]
@@ -4144,7 +4144,7 @@ class WorkApplication:
 
 
     def _read_next_work_explain(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
         """Return the complete, server-assembled next-work explain contract.
 
@@ -4153,21 +4153,36 @@ class WorkApplication:
         sequence of independently-versioned read calls.
         """
         sprint = self._resolve_sprint(arguments.get("sprint_id"))
+        return self.explain_next_work(sprint, identity=context.identity)
+
+    def explain_next_work(self, sprint: dict[str, Any], *, identity: Any) -> dict[str, Any]:
         return _next_work_explain_contract(
             self.backend, self.store, sprint, repo_id=self.repo_id,
             now=datetime.now(timezone.utc),
+            authorities=getattr(identity, "authorities", None),
         )
 
     def next_work(
-        self, sprint_id: Any = None, *, prefer_backlog: bool = False
+        self, sprint_id: Any = None, *, prefer_backlog: bool = False, identity: Any = None
     ) -> dict[str, Any]:
         sprint = self._resolve_sprint(sprint_id, prefer_backlog=prefer_backlog)
-        ready = self.backend.get_ready_items(self.store, sprint["id"])
+        authorities = getattr(identity, "authorities", None)
+        ready = _dispatchcore.assess(
+            self.backend, self.store, self.backend.get_ready_items(self.store, sprint["id"]),
+            authorities=authorities,
+        )
         graph_ready = bool(ready)
+        shown = ("id", "title", "unresolved_remote_blockers", *_dispatchcore.ASSESSMENT_FIELDS)
         remote = [
-            {key: row[key] for key in ("id", "title", "unresolved_remote_blockers")}
-            for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
-            if "unresolved_remote_blockers" in row
+            {key: row[key] for key in shown}
+            for row in _dispatchcore.assess(
+                self.backend, self.store,
+                [
+                    row for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
+                    if "unresolved_remote_blockers" in row
+                ],
+                authorities=authorities,
+            )
         ]
         return {
             **({"waiting_on_other_repositories": remote} if remote else {}),

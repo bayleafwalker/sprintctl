@@ -1148,7 +1148,9 @@ def test_click_next_work_and_application_handler_share_backend_semantics(
     db.create_work_item(conn, backlog_id, backlog_track, "Not direct next-work")
 
     app = _application(store=conn, backend=db)
-    payload = app.invoke("work.read.next-work", {}, _context())
+    context = _context()
+    context.identity.authorities = frozenset({"work:claim", "work:lifecycle"})
+    payload = app.invoke("work.read.next-work", {}, context)
     result = runner.invoke(cli, ["next-work", "--json"])
 
     assert result.exit_code == 0

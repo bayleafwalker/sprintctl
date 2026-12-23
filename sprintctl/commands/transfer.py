@@ -246,6 +246,7 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
                 source_type=event.get("source_type", "system"),
                 work_item_id=new_item_id,
                 payload=prepared["payload"],
+                imported=True,
             )
 
     # Re-insert refs, remapping old item IDs to new item IDs

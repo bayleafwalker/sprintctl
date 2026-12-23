@@ -68,6 +68,10 @@ class TestNextWorkExplainTextFormatting:
                 "  Refs:",
                 "    (none — ready items carry no doc refs; see 'item ref add --type doc')",
                 "",
+                "Ready but not admissible for dispatch (1):",
+                f"  #{item_id} Ready task: No doc ref and no 'No doc:' decision is recorded. "
+                f"(missing-governing-artifact, item:{item_id})",
+                "",
                 "Dependency waiting items (0):",
                 "  (none)",
                 "",

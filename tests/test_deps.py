@@ -442,7 +442,8 @@ class TestNextWork:
         result = runner.invoke(cli, ["next-work", "--sprint-id", str(active_sprint["id"]), "--json"])
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
-        assert data == expected
+        assert [{k: v for k, v in row.items() if k in expected[0]} for row in data] == expected
+        assert set(data[0]) - set(expected[0]) == {"graph_ready", "dispatch_admissible", "reasons"}
 
     def test_next_work_json_explain_output(self, runner, conn, active_sprint, db_path):
         iid_ready = _item(conn, active_sprint["id"], "Ready task")
