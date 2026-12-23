@@ -1,4 +1,6 @@
 import json
+import sys
+import types
 
 import pytest
 
@@ -423,14 +425,21 @@ def test_no_command_opens_postgres_from_a_legacy_remote_configuration(tmp_path, 
     else:
         monkeypatch.delenv("SPRINTCTL_BACKEND", raising=False)
 
-    import psycopg
+    from sprintctl import pg
+
+    try:
+        import psycopg
+    except ImportError:  # the driver is optional; stand in for it so no call goes unseen
+        psycopg = types.ModuleType("psycopg")
+        monkeypatch.setitem(sys.modules, "psycopg", psycopg)
     opened = []
 
     def refuse(*args, **_kwargs):
         opened.append(args)
         raise RuntimeError("opened PostgreSQL")
 
-    monkeypatch.setattr(psycopg, "connect", refuse)
+    monkeypatch.setattr(psycopg, "connect", refuse, raising=False)
+    monkeypatch.setattr(pg, "get_connection", refuse)
     leaves = dict(_leaf_commands(cli))
     assert owner_tools <= set(leaves)
     refused = 0
