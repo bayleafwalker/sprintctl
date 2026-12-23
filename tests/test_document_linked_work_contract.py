@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+from sprintctl import pg_migrations
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,7 +55,15 @@ def test_reservation_protocol_states_overlap_is_reported_not_enforced():
 
     # Activity and staleness are heuristics owned by policy, not the model.
     assert "not a heartbeat and not proof of ownership" in protocol
-    assert "MINIMUM_SCHEMA_VERSION == CURRENT_SCHEMA_VERSION`, 16 since S3" in protocol
+
+
+def test_schema_compatibility_reference_states_the_shipped_range():
+    reference = " ".join(
+        (ROOT / "docs/reference/postgres-schema-compatibility.md").read_text(encoding="utf-8").split()
+    )
+    low, high = pg_migrations.MINIMUM_SCHEMA_VERSION, pg_migrations.MAXIMUM_SCHEMA_VERSION
+    assert f"accepts remote schema versions {low} through {high}," in reference
+    assert f"`MAXIMUM_SCHEMA_VERSION` is {high}" in reference
 
 
 def test_remote_ingest_context_covers_retry_gap_and_cursor_protocol():

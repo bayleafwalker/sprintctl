@@ -63,7 +63,7 @@ input only and return `authority: none`. They cannot prepare, attest, activate,
 advance, reconcile, abort, revoke, or expire a capability. Reconciliation must
 retain command/effect/review/publication/JIT/start-gate/abort receipts, correlate
 the incident and actor, export an append-only or content-addressed history, and
-redact credentials, claim tokens, and capability secrets.
+redact credentials and capability secrets.
 
 PostgreSQL parity tests must use disposable repository scopes. Fault and
 concurrency tests must never run against the shared served backend.

@@ -101,7 +101,7 @@ guarded read can honestly reconstruct:
 | `item show` | The item's event/notes history (`events`), reconstructed from cached observation records filtered by `refs.work_item_id` | Item core fields (status, title, assignee, sprint), refs, claims, deps |
 | `item list` | none | The full listing (requires materialized item-table state the cache does not have) |
 | `next-work` | none | Ready-item suggestions (requires item/dependency state) |
-| `usage --context` | none | Sprint summary, claims, ready/blocked/stale items, recent decisions |
+| `usage --context` | none | Sprint summary, reservations, ready/blocked/stale items, recent decisions |
 
 `item show` is therefore the one surface where `source` can read
 `"projection"`; the other three surfaces always disclose freshness (when the
