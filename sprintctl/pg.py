@@ -47,6 +47,7 @@ from . import maintaincore as _maintaincore
 from . import decisions as _decisions
 from . import releases as _releases
 from . import releasecore as _releasecore
+from . import blockers as _blockers
 from . import depcore as _depcore
 from . import effect_intent as _effect_intent
 from . import effect_verification as _effect_verification
@@ -3833,7 +3834,11 @@ def _carryover_transaction(store: PgStore):
         with store.conn.transaction():
             wi = _WorkItemPg(store, commit_insert=False)
             track = _TrackPg(store, commit_insert=False)
+            dep = _DepPg(store, commit_insert=False)
             with store.conn.cursor() as cur:
+                # Copied edges lock the items at their other end, so carries
+                # serialize per repository, in the claim paths' lock order.
+                _lock_repo_for_claims(cur, store)
                 yield _maintaincore.CarryoverParticipant(
                     get_sprint=lambda sid: get_sprint(store, sid),
                     lock_item=lambda iid: wi.lock_for_update("work_item", iid),
@@ -3843,6 +3848,9 @@ def _carryover_transaction(store: PgStore):
                     insert_event=lambda *args, **kwargs: _insert_event(store, *args, **kwargs),
                     decide=lambda item, decision: _decide_locked(cur, store.repo_id, item, decision),
                     get_item=lambda iid: get_work_item(store, iid),
+                    list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
+                    list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
+                    add_dep=lambda blocker, blocked: _depcore.add_dep(dep, blocker, blocked),
                 )
     except Exception:
         store.conn.rollback()
@@ -4361,7 +4369,7 @@ def review_outcome_snapshot(
                     "human-authorization" in config["requirements"]
                     and not set(config["requirements"]) - {"checks", "human-authorization"}
                     and not any(
-                        row["blocker_status"] != "done" for row in list_deps_blocking(snapshot, item_id)
+                        _blockers.is_unresolved(row) for row in list_deps_blocking(snapshot, item_id)
                     )
                 ):
                     candidate = next((
@@ -4434,8 +4442,12 @@ def accept_reviewed_outcome(
         or set(config["requirements"]) - {"checks", "human-authorization"}
     ):
         raise LeaseRefused("review-verification-unsatisfied", "The report requires different verification")
-    if any(row["blocker_status"] != "done" for row in list_deps_blocking(store, item_id)):
-        raise LeaseRefused("work-blocked", "The work still has unsettled blockers")
+    unresolved = [row for row in list_deps_blocking(store, item_id) if _blockers.is_unresolved(row)]
+    if unresolved:
+        raise LeaseRefused(
+            "work-blocked",
+            f"The work still has unsettled blockers{_blockers.abandoned_note(unresolved)}",
+        )
     normalized = _decisions.normalize_decision(
         "accept", actor=actor, rationale=rationale,
         evidence_digests=[payload_digest], release_digest=release_digest,
@@ -4534,6 +4546,11 @@ def record_decision_keyed(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"sprintctl-decision-key:{store.repo_id}:{idempotency_key}",),
                 )
+            if decision["superseded_by_item_id"] is not None:
+                # Superseding locks two items, in the opposite order to a
+                # carryover of the successor when that blocks this item.
+                _lock_repo_for_claims(cur, store)
+
             def lock_item(ident):
                 cur.execute(
                     "SELECT * FROM work_item WHERE repo_id = %s AND id = %s FOR UPDATE",
@@ -5500,9 +5517,11 @@ class _DepPg:
     """PostgreSQL execution adapter for ``depcore`` dep operations."""
 
     ph = "%s"
+    lock_removal_sql = " FOR UPDATE OF d FOR SHARE OF blocker"
 
-    def __init__(self, store: PgStore) -> None:
+    def __init__(self, store: PgStore, *, commit_insert: bool = True) -> None:
         self._store = store
+        self._commit_insert = commit_insert
 
     def tenant_params(self) -> tuple:
         return (self._store.repo_id,)
@@ -5519,10 +5538,19 @@ class _DepPg:
             rows = cur.fetchall()
         return [_norm(r) for r in rows]
 
-    def mutate(self, sql: str, params: tuple) -> None:
+    @contextmanager
+    def atomic(self):
+        # A savepoint when a transaction is already open; see _DepSqlite.
+        with self._store.conn.transaction():
+            yield
+        self._store.conn.commit()
+
+    def execute(self, sql: str, params: tuple) -> None:
         with self._store.conn.cursor() as cur:
             cur.execute(sql, params)
-        self._store.conn.commit()
+
+    def insert_event(self, *args, **fields) -> int:
+        return _insert_event(self._store, *args, **fields)
 
     def insert_ignore(
         self, columns: tuple[str, ...], values: tuple, conflict_cols: tuple[str, ...]
@@ -5536,7 +5564,8 @@ class _DepPg:
                 f" ON CONFLICT ({conflict_list}) DO NOTHING",
                 values,
             )
-        self._store.conn.commit()
+        if self._commit_insert:
+            self._store.conn.commit()
 
     def join_tenant_clause(self, left_alias: str, right_alias: str) -> str:
         return f" AND {left_alias}.repo_id = {right_alias}.repo_id"
@@ -5557,8 +5586,8 @@ def list_deps_blocked_by(store: PgStore, item_id: int) -> list[dict]:
     return _depcore.list_deps_blocked_by(_DepPg(store), item_id)
 
 
-def remove_dep(store: PgStore, dep_id: int, item_id: int) -> None:
-    _depcore.remove_dep(_DepPg(store), dep_id, item_id)
+def remove_dep(store: PgStore, dep_id: int, item_id: int, *, actor: str = "actor") -> None:
+    _depcore.remove_dep(_DepPg(store), dep_id, item_id, actor=actor)
 
 
 def get_ready_items(store: PgStore, sprint_id: int) -> list[dict]:
@@ -7523,14 +7552,12 @@ def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None
         raise LeaseRefused("work-settled", f"item #{work_item_id} is already settled")
     if item["status"] == "blocked":
         raise LeaseRefused("work-blocked", f"item #{work_item_id} is blocked")
-    unresolved = [
-        b["item_id"] for b in list_deps_blocking(store, work_item_id)
-        if b["blocker_status"] != "done"
-    ]
-    if unresolved:
+    blockers = [b for b in list_deps_blocking(store, work_item_id) if _blockers.is_unresolved(b)]
+    if blockers:
         raise LeaseRefused(
             "work-blocked",
-            f"item #{work_item_id} waits on unsettled blockers {unresolved}",
+            f"item #{work_item_id} waits on unsettled blockers {_blockers.blocker_ids(blockers)}"
+            f"{_blockers.abandoned_note(blockers)}",
         )
     _refuse_parked(cur, store, work_item_id)
 
@@ -8492,12 +8519,15 @@ def complete_lease(
         decision = None
         detail = None
         if dead is None and outcome == "succeeded":
-            unresolved = [
-                b["item_id"] for b in list_deps_blocking(store, int(item["id"]))
-                if b["blocker_status"] != "done"
+            blockers = [
+                b for b in list_deps_blocking(store, int(item["id"])) if _blockers.is_unresolved(b)
             ]
-            if unresolved:
-                dead = ("work-blocked", f"item #{int(item['id'])} waits on unsettled blockers {unresolved}")
+            if blockers:
+                dead = (
+                    "work-blocked",
+                    f"item #{int(item['id'])} waits on unsettled blockers "
+                    f"{_blockers.blocker_ids(blockers)}{_blockers.abandoned_note(blockers)}",
+                )
         details = None
         if dead is not None:
             disposition, reason_code, detail = "rejected", dead[0], dead[1]
@@ -9418,14 +9448,16 @@ def evaluate_work_completion_snapshot(
             cur.execute(
                 "SELECT count(*) AS n FROM dep d JOIN work_item blocker "
                 "ON blocker.repo_id=d.repo_id AND blocker.id=d.item_id "
-                "WHERE d.repo_id=%s AND d.blocked_item_id=%s AND blocker.status <> 'done'",
+                "WHERE d.repo_id=%s AND d.blocked_item_id=%s "
+                f"AND {_blockers.UNRESOLVED_BLOCKER_SQL}",
                 (store.repo_id, item_id),
             )
             blocker_count = int(cur.fetchone()["n"])
             cur.execute(
                 "SELECT blocker.id FROM dep d JOIN work_item blocker "
                 "ON blocker.repo_id=d.repo_id AND blocker.id=d.item_id "
-                "WHERE d.repo_id=%s AND d.blocked_item_id=%s AND blocker.status <> 'done' "
+                "WHERE d.repo_id=%s AND d.blocked_item_id=%s "
+                f"AND {_blockers.UNRESOLVED_BLOCKER_SQL} "
                 "ORDER BY blocker.id LIMIT %s",
                 (store.repo_id, item_id, assessment.MAX_HISTORY_ROWS + 1),
             )

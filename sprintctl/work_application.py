@@ -18,6 +18,7 @@ from .application_common import *
 from . import agent_inbox as _inbox
 from . import operator_request as _operator_request_contract
 from . import approval as _approval
+from . import blockers as _blockers
 from . import contracts as _contracts
 from . import decisions as _decisions
 from . import effect_intent as _effect
@@ -1048,15 +1049,14 @@ class WorkApplication:
         }
 
     def _public_unresolved_blockers(self, item_id: int) -> list[int]:
-        """Work ids of dependencies not yet done, from the dep rows only.
+        """Work ids of unresolved dependencies, from the dep rows only.
 
-        Same rule as :func:`get_ready_items`: a blocker counts until its
-        status is ``done``.
+        Same rule as :func:`get_ready_items` (:func:`depcore.is_unresolved`).
         """
         return [
             int(dep["item_id"])
             for dep in self.backend.list_deps_blocking(self.store, item_id)
-            if dep["blocker_status"] != "done"
+            if _blockers.is_unresolved(dep)
         ]
 
     @staticmethod
@@ -1538,11 +1538,11 @@ class WorkApplication:
             raise ApplicationRejection("dependency-rejected", str(exc), 422) from exc
         return {"repo_id": self.repo_id, "item_id": item_id, "dep_id": dep_id}
 
-    def _item_dep_remove(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _item_dep_remove(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         item_id = _positive_int(arguments.get("item_id"), "item_id")
         dep_id = _positive_int(arguments.get("dep_id"), "dep_id")
         try:
-            self.backend.remove_dep(self.store, dep_id, item_id)
+            self.backend.remove_dep(self.store, dep_id, item_id, actor=context.identity.actor)
         except ValueError as exc:
             raise ApplicationRejection("dependency-rejected", str(exc), 422) from exc
         return {"repo_id": self.repo_id, "item_id": item_id, "dep_id": dep_id}

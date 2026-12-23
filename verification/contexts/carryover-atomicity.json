@@ -5,7 +5,7 @@
   "subject": "one source item copy, supersede Decision and events",
   "contract_ref": {
     "doc_id": "sprintctl.carryover",
-    "revision": "sha256:884d299a151cfcd0adc352bf1c665e08ce46021c20070de011433ef3f946083d"
+    "revision": "sha256:84a91c877b4552defb3163304a36e847889f66ebe6f11389ec2f739002a47587"
   },
   "source_of_truth": "native2768 Release6093199e2ec833606e42d7a3e6cd4a227cdd4d563368bcc10fa32ba445c51526 and docs/protocols/carryover.md",
   "depth": 2,
@@ -29,7 +29,7 @@
       "actors": [
         "carryover caller"
       ],
-      "synchronization": "SQLite BEGIN IMMEDIATE or PostgreSQL source row FOR UPDATE before target creation"
+      "synchronization": "SQLite BEGIN IMMEDIATE or PostgreSQL repository advisory lock then source row FOR UPDATE before target creation"
     },
     {
       "name": "compete for same source and same/different target",
@@ -58,12 +58,13 @@
     "caller_transactions": "owned committing mutation API, not transaction composition; documented SQLite/PG differences"
   },
   "bounds": {
-    "shared_cases_per_backend": 43,
+    "shared_cases_per_backend": 52,
     "participant_and_event_fault_cases_per_backend": 28,
     "source_states": 3,
     "stale_selection_cases": 4,
     "competing_target_histories_per_backend": 2,
     "held_source_histories_per_backend": 1,
+    "postgresql_supersede_by_blocker_histories": 2,
     "connections_per_history": 2,
     "postgresql_consequence_cases": 2,
     "postgresql_caller_transaction_cases": 3,
@@ -72,6 +73,7 @@
   "invariants": [
     "no target object before source lock and current eligibility check",
     "failed item leaves no partial copy, Decision, event or PG lease/report consequences",
+    "the copy keeps unresolved blockers and unfinished dependents, so stopped work stays stopped (added by vuoro#2672; the retained result predates it)",
     "earlier items remain committed if a later one fails",
     "concurrent same-source carries produce one linked copy",
     "missing/moved/terminal selections skip without writes",
@@ -82,6 +84,7 @@
   "faults": [
     "after target track creation",
     "after target item creation",
+    "after a copied incoming or outgoing dependency edge",
     "after each of three audit event inserts",
     "after source Decision consequences",
     "result construction",

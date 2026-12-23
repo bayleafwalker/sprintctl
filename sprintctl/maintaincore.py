@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Callable
 
-from . import contracts, decisions, calc
+from . import blockers, contracts, decisions, calc
 from datetime import datetime, timedelta
 
 
@@ -21,6 +21,9 @@ class CarryoverParticipant:
     insert_event: Callable[..., int]
     decide: Callable[[dict, dict], dict]
     get_item: Callable[[int], dict | None]
+    list_blocking: Callable[[int], list[dict]]
+    list_blocked_by: Callable[[int], list[dict]]
+    add_dep: Callable[[int, int], int]
 
 
 def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: int) -> dict | None:
@@ -40,6 +43,23 @@ def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: i
     new_id = p.create_item(target, track_id, item["title"],
                            description=item.get("description", ""), assignee=item.get("assignee"))
 
+    # The source's own edges stay as history: superseding it resolves the ones
+    # it blocks. The copy takes over what still holds it and what it holds, so
+    # carrying an item neither starts stopped work nor frees its dependents.
+    # An edge between two carried items is re-pointed once per end. A finished
+    # dependent waits for nothing, so repeated carries do not collect its edges.
+    waits_on = [
+        edge["item_id"] for edge in p.list_blocking(item_id) if blockers.is_unresolved(edge)
+    ]
+    blocks = [
+        edge["blocked_item_id"] for edge in p.list_blocked_by(item_id)
+        if edge["waiting_status"] != "done"
+    ]
+    for blocker_id in waits_on:
+        p.add_dep(blocker_id, new_id)
+    for blocked_id in blocks:
+        p.add_dep(new_id, blocked_id)
+
     def generic_event(sprint_id, kind, *, work_item_id, payload):
         contracts.require_generic_event_write_allowed(kind)
         return p.insert_event(sprint_id, "maintain-carryover", kind,
@@ -47,7 +67,8 @@ def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: i
 
     generic_event(target, "carryover", work_item_id=new_id,
                   payload={"from_sprint_id": source, "original_item_id": item_id,
-                           "original_status": item["status"]})
+                           "original_status": item["status"],
+                           "waits_on_item_ids": waits_on, "blocks_item_ids": blocks})
     decision = decisions.normalize_decision(
         "supersede", actor="maintain-carryover",
         rationale=f"carried over to sprint #{target} as item #{new_id}",

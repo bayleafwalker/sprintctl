@@ -30,12 +30,14 @@ from .. import orientation as _orientation
 from .. import authority as _authority
 from .. import authority_config as _authority_config
 from .. import commands as _commands
+from .. import blockers as _blockers
 from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
 from .. import contracts as _contracts
 from .. import db as _db
 from .. import unbound as _unbound
 from .. import doctor as _doctor
+from .. import impact as _impact
 from .. import maintain as _maintain
 from .. import observations as _observations
 from .. import outbox as _outbox
@@ -1166,7 +1168,7 @@ def item_show(obj, item_id: str, as_json) -> None:
     if blocking:
         click.echo("\nBlocked by:")
         for d in blocking:
-            click.echo(f"  #{d['item_id']}  [{d['blocker_status']}]  {d['blocker_title']}")
+            click.echo(f"  #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}")
     if blocked_by_me:
         click.echo("\nBlocks:")
         for d in blocked_by_me:
@@ -1863,6 +1865,127 @@ _UNBOUND_CATEGORY_TITLES = {
 }
 
 
+@item.command("impact")
+@click.option("--id", "item_id", type=str, required=True, help="Objective or other work item (ID or repo#id)")
+@click.option(
+    "--assumption",
+    default=None,
+    help="Also list decisions that declared this assumption (refs labelled assumption:NAME[@REVISION])",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(1, _impact.MAX_LIMIT),
+    default=_impact.DEFAULT_LIMIT,
+    show_default=True,
+    help="Items read besides --id: dependents nearest first, then blockers outside them",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON")
+@click.pass_obj
+def item_impact(obj, item_id, assumption, limit, as_json) -> None:
+    """Show what depends on an item, and what an assumption change touches.
+
+    Read-only. Dependents of a withdrawn or rejected item are stopped until
+    they are withdrawn or the dependency is removed. With --assumption, items
+    in the same scope that do not declare it are listed as unknown links.
+    """
+    item_id = _apply_scoped_id(obj, item_id, field="item")
+    if assumption is not None:
+        try:
+            _impact.validate_assumption(assumption)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--assumption") from exc
+    config = _served_config_or_none(obj)
+    if config is not None:
+        def served(operation, ident):
+            return _run_served(
+                "item impact", operation, config.served_profile, repo_id=config.repo_id,
+                item_id=ident, resolved_context=_resolved_context(config),
+            )
+
+        def read_item(ident):
+            return served(_served.read_item, ident)
+
+        def read_decisions(ident):
+            return served(_served.read_item_decisions, ident)["decisions"]
+    else:
+        store, m = _get_store(obj)
+        if m.get_work_item(store, item_id) is None:
+            click.echo(f"Item #{item_id} not found.", err=True)
+            sys.exit(1)
+
+        def read_item(ident):
+            return {
+                "item": m.get_work_item(store, ident),
+                "refs": m.list_refs(store, ident),
+                "deps": {
+                    "blocked_by": m.list_deps_blocking(store, ident),
+                    "blocks": m.list_deps_blocked_by(store, ident),
+                },
+            }
+
+        def read_decisions(ident):
+            return m.list_decisions(store, ident)
+    result = _impact.build_impact(
+        read_item, read_decisions, item_id, assumption=assumption, limit=limit
+    )
+    if as_json:
+        click.echo(json.dumps(result, indent=2, default=str))
+        return
+    _echo_item_impact(result)
+
+
+def _echo_item_impact(result) -> None:
+    root = result["item"]
+    click.echo(_impact_line(root))
+    click.echo(f"\nDependents: {len(result['dependents'])}")
+    for row in result["dependents"]:
+        click.echo(f"  {_impact_line(row)}")
+    if result["truncated"]:
+        unread = ", ".join(f"#{i}" for i in result["unread_item_ids"])
+        click.echo(f"  not read (--limit): {unread} and anything behind them")
+    impact = result["assumption"]
+    if impact is None:
+        return
+    click.echo(f"\nDecisions that declared assumption {impact['name']}: {len(impact['affected_decisions'])}")
+    for row in impact["affected_decisions"]:
+        click.echo(
+            f"  decision {row['decision_id']} on #{row['item_id']}: {row['kind']} by {row['actor']}"
+            f"  {_impact_links(row['links'])}"
+        )
+    if impact["affected_undecided_items"]:
+        click.echo("Declared but not decided:")
+        for row in impact["affected_undecided_items"]:
+            click.echo(f"  #{row['item_id']} [{row['status']}]  {_impact_links(row['links'])}")
+    click.echo(f"Unknown links: {len(impact['unknown_links'])}")
+    for row in impact["unknown_links"]:
+        labels = ", ".join(repr(label) for label in row.get("labels", ()))
+        click.echo(f"  #{row['item_id']}  {row['reason']}{f': {labels}' if labels else ''}")
+
+
+def _impact_line(row) -> str:
+    def ids(key):
+        return ", ".join(f"#{i}" for i in row[key])
+
+    notes = []
+    if row["stopped_by"]:
+        verb = "in progress; abandoned blocker" if row["status"] == "active" else "stopped by"
+        notes.append(f"{verb} {ids('stopped_by')}")
+    elif row["unresolved_blocker_ids"]:
+        notes.append(f"waits on {ids('unresolved_blocker_ids')}")
+    if row["stopped_by"] is None:
+        notes.append(f"stop state unknown, blockers not checked: {ids('unchecked_blocker_ids')}")
+    elif row["unchecked_blocker_ids"]:
+        notes.append(f"blockers not checked: {ids('unchecked_blocker_ids')}")
+    text = f"#{row['id']} [{row['resolution'] or row['status']}] {row['title']}"
+    return "  ".join([text, "; ".join(notes)]) if notes else text
+
+
+def _impact_links(links) -> str:
+    return ", ".join(
+        f"{link['url']}@{link['revision']}" if link["revision"] else link["url"] for link in links
+    )
+
+
 @item.command("unbound")
 @click.option("--sprint-id", type=str, default=None, help="Limit to one sprint (ID or repo#id)")
 @click.option(
@@ -2103,7 +2226,7 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
         if as_json: click.echo(json.dumps({"blocked_by": blocking, "blocks": blocked_by_me}, indent=2))
         elif not blocking and not blocked_by_me: click.echo(f"No dependencies on item #{item_id}.")
         else:
-            for d in blocking: click.echo(f"Item #{item_id} is blocked by: #{d['item_id']}  [{d['blocker_status']}]  {d['blocker_title']}  (dep #{d['id']})")
+            for d in blocking: click.echo(f"Item #{item_id} is blocked by: #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}  (dep #{d['id']})")
             for d in blocked_by_me: click.echo(f"Item #{item_id} blocks: #{d['blocked_item_id']}  [{d['waiting_status']}]  {d['waiting_title']}  (dep #{d['id']})")
         return
     store, m = _get_store(obj)
@@ -2121,7 +2244,7 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
     if blocking:
         click.echo(f"Item #{item_id} is blocked by:")
         for d in blocking:
-            click.echo(f"  #{d['item_id']}  [{d['blocker_status']}]  {d['blocker_title']}  (dep #{d['id']})")
+            click.echo(f"  #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}  (dep #{d['id']})")
     if blocked_by_me:
         click.echo(f"Item #{item_id} blocks:")
         for d in blocked_by_me:
@@ -2131,19 +2254,25 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
 @item_dep.command("remove")
 @click.option("--id", "item_id", type=str, required=True, help="Work item ID or repo#id (either side of the dep)")
 @click.option("--dep-id", type=int, required=True, help="Dep ID to remove")
+@click.option("--actor", default=None, help="Actor name for direct backends (default: actor; served mode uses the authenticated identity)")
 @click.pass_obj
-def item_dep_remove(obj, item_id: str, dep_id) -> None:
-    """Remove a dependency."""
+def item_dep_remove(obj, item_id: str, dep_id, actor) -> None:
+    """Remove a dependency and record a dep-removed event on the waiting item."""
     item_id = _apply_scoped_id(obj, item_id, field="item")
     config = _served_config_or_none(obj)
     if config is not None:
+        if actor is not None:
+            click.echo(
+                "Note: served mode records the authenticated identity; "
+                f"--actor {actor!r} was not sent and is ignored.", err=True,
+            )
         _run_served("item dep remove", _served.item_dep_remove, config.served_profile,
             repo_id=config.repo_id, item_id=item_id, dep_id=dep_id, resolved_context=_resolved_context(config))
         click.echo(f"Dep #{dep_id} removed.")
         return
     store, m = _get_store(obj)
     try:
-        m.remove_dep(store, dep_id, item_id)
+        m.remove_dep(store, dep_id, item_id, actor=actor or "actor")
     except ValueError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)

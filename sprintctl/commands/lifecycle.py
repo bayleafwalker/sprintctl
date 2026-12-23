@@ -30,6 +30,7 @@ from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
 from .. import contracts as _contracts
 from .. import db as _db
+from .. import depcore as _depcore
 from .. import doctor as _doctor
 from .. import maintain as _maintain
 from .. import observations as _observations
@@ -520,25 +521,10 @@ def _summarize_event(event: dict) -> dict:
 
 def _dependency_waiting_items(conn, sprint_id: int, *, m=None) -> list[dict]:
     m = m or _db
-    waiting: list[dict] = []
-    pending_items = m.list_work_items(conn, sprint_id=sprint_id, status="pending")
-    for item in pending_items:
-        blockers = m.list_deps_blocking(conn, item["id"])
-        unresolved = [blocker for blocker in blockers if blocker["blocker_status"] != "done"]
-        if not unresolved:
-            continue
-        waiting.append(
-            {
-                "id": item["id"],
-                "title": item["title"],
-                "track": item["track_name"],
-                "assignee": item.get("assignee"),
-                "unresolved_blockers": len(unresolved),
-                "unresolved_blocker_ids": [blocker["item_id"] for blocker in unresolved],
-                "unresolved_blocker_titles": [blocker["blocker_title"] for blocker in unresolved],
-            }
-        )
-    return waiting
+    return _depcore.waiting_items(
+        m.list_work_items(conn, sprint_id=sprint_id, status="pending"),
+        lambda ident: m.list_deps_blocking(conn, ident),
+    )
 
 
 def _active_items_without_reservations(active_items: list[dict], active_reservations: list[dict]) -> list[dict]:
@@ -625,7 +611,7 @@ def _collect_next_work_explained_payload(
         {
             **item,
             "reason_code": "waiting-on-dependencies",
-            "reason": "One or more blocking dependencies are not done.",
+            "reason": item["stop_reason"] or "One or more blocking dependencies are not done.",
         }
         for item in dependency_waiting_items
     ]
@@ -958,6 +944,7 @@ def _derive_conflicts(
             }
         )
 
+    dependency_waiting_items = _depcore.resumable(dependency_waiting_items)
     if dependency_waiting_items:
         blocker_ids = sorted(
             {
@@ -1030,7 +1017,7 @@ def _derive_next_action(
                 "reason": first["summary"],
             }
         if first["kind"] == "dependency-blocked":
-            waiting = dependency_waiting_items[0]
+            waiting = _depcore.resumable(dependency_waiting_items)[0]
             return {
                 "kind": "unblock-dependent-work",
                 "summary": (
@@ -1078,17 +1065,7 @@ def _derive_next_action(
         }
 
     if dependency_waiting_items:
-        waiting = dependency_waiting_items[0]
-        return {
-            "kind": "resolve-blocker",
-            "summary": (
-                f"Resolve blocker #{waiting['unresolved_blocker_ids'][0]} "
-                f"to unblock item #{waiting['id']}."
-            ),
-            "item_id": waiting["id"],
-            "blocker_item_id": waiting["unresolved_blocker_ids"][0],
-            "reason": "All pending work is currently waiting on dependencies.",
-        }
+        return _depcore.resolve_blocker_action(dependency_waiting_items)
 
     return {
         "kind": "no-action",

@@ -32,7 +32,7 @@
         "Decision caller",
         "competing same-key writer"
       ],
-      "synchronization": "existing SQLite BEGIN IMMEDIATE or PG advisory key then scoped item row lock; existing wrapper commit/rollback"
+      "synchronization": "existing SQLite BEGIN IMMEDIATE or PG advisory key, then the repository lock when superseding, then scoped item row lock; existing wrapper commit/rollback"
     },
     {
       "name": "observe faults and caller effects",
