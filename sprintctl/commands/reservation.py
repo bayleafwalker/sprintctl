@@ -8,6 +8,7 @@ from typing import Any
 import click
 
 from .. import db as _db
+from .. import releases as _releases
 from .. import served as _served
 
 
@@ -35,10 +36,16 @@ _ACTOR_HELP = ("Reservation actor. Served mode always records the authenticated 
 @click.option("--correlation-ref", default=None, help="ActionQ execution or receipt reference")
 @click.option("--interrupt-existing", "interrupt_existing", is_flag=True, default=False,
               help="Deliberately interrupt the item's active execution reservations first")
+@click.option("--expected-revision", default=None,
+              help="Refuse if the item is no longer at this edit or release revision")
+@click.option("--write-scope", "write_scope", multiple=True, metavar="PATTERN",
+              help="Repository path or glob this work expects to change; repeat for more. "
+                   "Recorded in the Release, not enforced. Needs --expected-revision and the execution role.")
 @click.option("--json", "as_json", is_flag=True, default=False)
 @click.pass_obj
 def reserve(obj: dict[str, Any], item_id: str, actor: str | None, session_id: str | None, role: str,
-            correlation_ref: str | None, interrupt_existing: bool, as_json: bool) -> None:
+            correlation_ref: str | None, interrupt_existing: bool, expected_revision: str | None,
+            write_scope: tuple[str, ...], as_json: bool) -> None:
     """Register a reservation on a work item.
 
     Overlapping reservations are allowed and reported, not refused: a
@@ -47,7 +54,19 @@ def reserve(obj: dict[str, Any], item_id: str, actor: str | None, session_id: st
     from ..cli_runtime import _apply_scoped_id
 
     item_id = _apply_scoped_id(obj, item_id, field="item")
-    served = _served_result(obj, "work.reservation.reserve", {"item_id": item_id, "actor": actor, "session_id": _session(session_id), "role": role, "correlation_ref": correlation_ref, "interrupt_existing": interrupt_existing}, bind_actor=True)
+    # Sent only when given, so an ordinary reservation request is unchanged.
+    basis: dict[str, Any] = {}
+    if expected_revision is not None:
+        basis["expected_revision"] = expected_revision
+    if write_scope:
+        if expected_revision is None or role != "execution":
+            raise click.UsageError("--write-scope requires --expected-revision and the execution role")
+        try:
+            basis["acceptance_contract"] = _releases.normalize_acceptance_contract(
+                {**_releases.DEFAULT_ACCEPTANCE_CONTRACT, "write_scope": list(write_scope)})
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    served = _served_result(obj, "work.reservation.reserve", {"item_id": item_id, "actor": actor, "session_id": _session(session_id), "role": role, "correlation_ref": correlation_ref, "interrupt_existing": interrupt_existing, **basis}, bind_actor=True)
     if served is not None:
         _echo(served["reservation"], as_json)
         return
@@ -55,8 +74,8 @@ def reserve(obj: dict[str, Any], item_id: str, actor: str | None, session_id: st
     conn, _ = _db_store(obj)
     try:
         row = _db.reserve(conn, item_id, actor=actor, session_id=_session(session_id), role=role,
-                          correlation_ref=correlation_ref, interrupt_existing=interrupt_existing)
-    except _db.ReservationConflict as exc:
+                          correlation_ref=correlation_ref, interrupt_existing=interrupt_existing, **basis)
+    except (_db.ReservationConflict, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     _echo(row, as_json)
 

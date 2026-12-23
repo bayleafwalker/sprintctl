@@ -29,6 +29,8 @@ import json
 import re
 from typing import Any, Iterable, Mapping
 
+from . import write_scope as _write_scope
+
 DEFAULT_ACCEPTANCE_CONTRACT: dict[str, Any] = {"review_required": True}
 #: The verification profiles the owner knows by name (agentops#2520;
 #: vuoro-cloud 19-PRODUCT-POSITIONING-AND-PROOF.md).  An acceptance contract
@@ -134,6 +136,10 @@ def normalize_acceptance_contract(contract: Mapping[str, Any] | None) -> dict[st
     ``"test-run"`` or ``"review"``.  Absent or empty means none declared.
     Nothing in the schema requires it; ``unmet_obligations`` below reports
     against it, and no lifecycle transition or validator consults it.
+
+    ``write_scope`` (agentops#2433) is an optional list of path patterns the
+    work expects to change, stored in canonical order.  Absent means unknown,
+    and nothing enforces it; see :mod:`sprintctl.write_scope`.
     """
     if contract is None:
         return dict(DEFAULT_ACCEPTANCE_CONTRACT)
@@ -193,6 +199,8 @@ def normalize_acceptance_contract(contract: Mapping[str, Any] | None) -> dict[st
     normalized = json.loads(canonical_json(dict(contract)))
     if not isinstance(normalized, dict):
         raise ValueError("acceptance_contract must be an object")
+    if "write_scope" in normalized:
+        normalized["write_scope"] = _write_scope.normalize(normalized["write_scope"])
     return normalized
 
 
