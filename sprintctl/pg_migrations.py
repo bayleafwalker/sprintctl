@@ -15,7 +15,9 @@ from typing import Any, Mapping
 
 
 WORK_API_VERSION = "sprintctl-work/v1"
-CURRENT_SCHEMA_VERSION = 37
+CURRENT_SCHEMA_VERSION = 38
+#: First schema whose maintenance receipts carry ``decided_at``.
+MAINTENANCE_DECISION_INSTANT_SCHEMA_VERSION = 38
 # Oldest schema a deployment may stage explicitly instead of the latest.
 MINIMUM_MIGRATION_TARGET = 35
 # The v0.3 release is a coordinated schema/runtime cutover, so the runtime
@@ -76,6 +78,8 @@ MINIMUM_MIGRATION_TARGET = 35
 # advances without it, so later migrations never depend on an importer role.
 # 37 adds dependency edges between repositories. A 36 runtime would report and
 # start work such an edge still blocks, so it refuses a 37 authority.
+# 38 adds the nullable database decision instant to maintenance receipts. The
+# runtime still serves 32 and later: without the column it records none.
 MINIMUM_SCHEMA_VERSION = 32
 MAXIMUM_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION
 STARTUP_MODE_ENV = "SPRINTCTL_REMOTE_SCHEMA_MODE"
@@ -108,7 +112,9 @@ MAINTENANCE_BRIDGE_RELATIONS = (
     "maintenance_capability_recovery",
     "sprintctl_schema_capability",
 )
-MAINTENANCE_CATALOG_FINGERPRINT = "e2fbaeb38769a8d0c41ffd2a8e49dd98"
+MAINTENANCE_CATALOG_FINGERPRINT = "50c69cd0fbfe90d3fe704cacb2c269e8"
+# The same store before receipts carried ``decided_at``.
+PRE_DECISION_INSTANT_MAINTENANCE_CATALOG_FINGERPRINT = "e2fbaeb38769a8d0c41ffd2a8e49dd98"
 LEGACY_SCHEMA6_MAINTENANCE_CATALOG_FINGERPRINT = "8972c8191c6612e057f1f2fa972f7a61"
 MAINTENANCE_TRIGGER_FUNCTION_FINGERPRINT = "5d7ab6ecc35d3b82f5a2975ae7a672a739af36728cb61e7d4afb5c68d217b6f9"
 
@@ -147,8 +153,18 @@ def _read_schema_state(cur: Any) -> SchemaState:
     return SchemaState(version=version, row_count=row_count)
 
 
-def _read_maintenance_bridge(cur: Any) -> dict[str, Any]:
-    """Fingerprint the exact schema-qualified additive maintenance contract."""
+def _read_maintenance_bridge(cur: Any, schema_version: int | None) -> dict[str, Any]:
+    """Fingerprint the exact schema-qualified additive maintenance contract.
+
+    The expected catalog follows the ledger, so a database is never accepted
+    with the receipt layout of another schema version.
+    """
+    expected_fingerprint = (
+        MAINTENANCE_CATALOG_FINGERPRINT
+        if schema_version is not None
+        and schema_version >= MAINTENANCE_DECISION_INSTANT_SCHEMA_VERSION
+        else PRE_DECISION_INSTANT_MAINTENANCE_CATALOG_FINGERPRINT
+    )
     cur.execute(
         "WITH names(name) AS (VALUES "
         "('maintenance_capability'),('maintenance_capability_receipt'),"
@@ -218,7 +234,7 @@ def _read_maintenance_bridge(cur: Any) -> dict[str, Any]:
         and function_fingerprint == MAINTENANCE_TRIGGER_FUNCTION_FINGERPRINT
     )
     fully_present = (
-        catalog_fingerprint == MAINTENANCE_CATALOG_FINGERPRINT
+        catalog_fingerprint == expected_fingerprint
         and function_exact
         and marker_version == 1
     )
@@ -228,7 +244,7 @@ def _read_maintenance_bridge(cur: Any) -> dict[str, Any]:
         "complete": relation_count == 0 or fully_present,
         "relation_count": relation_count,
         "catalog_fingerprint": catalog_fingerprint,
-        "expected_catalog_fingerprint": MAINTENANCE_CATALOG_FINGERPRINT,
+        "expected_catalog_fingerprint": expected_fingerprint,
         "trigger_function_schema": function_schema,
         "expected_schema": expected_schema,
         "trigger_function_fingerprint": function_fingerprint,
@@ -264,7 +280,7 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
     try:
         with store.conn.cursor() as cur:
             state = _read_schema_state(cur)
-            maintenance = _read_maintenance_bridge(cur)
+            maintenance = _read_maintenance_bridge(cur, state.version)
             from .run_invocation_schema import inspect_catalog
             run_invocation = inspect_catalog(cur)
             from .effect_verification_export_index import inspect_catalog as inspect_verification_index
@@ -482,7 +498,7 @@ def stage_schema5_maintenance_bridge(store: Any) -> dict[str, Any]:
                 raise RemoteSchemaMigrationError(
                     "maintenance bridge staging requires exact schema version 5"
                 )
-            before = _read_maintenance_bridge(cur)
+            before = _read_maintenance_bridge(cur, state.version)
             if not before["complete"]:
                 raise RemoteSchemaMigrationError(
                     "refusing to repair a partial maintenance storage bridge"
@@ -565,7 +581,7 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
                     f"(actual={state.version}, target={target})"
                 )
             if state.version == 6:
-                layout = _read_maintenance_bridge(cur)
+                layout = _read_maintenance_bridge(cur, state.version)
                 if _is_legacy_schema6_maintenance_layout(layout):
                     # 0.2.15 installed the complete maintenance store before
                     # the explicit capability marker existed. The deployment
@@ -771,6 +787,10 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
                 install(cur)
                 cur.execute("UPDATE schema_version SET version = %s", (37,))
                 applied.append(37)
+            if target >= 38 and state.version < 38:
+                _pg._apply_maintenance_decision_instant(cur)
+                cur.execute("UPDATE schema_version SET version = %s", (38,))
+                applied.append(38)
         store.conn.commit()
     except Exception:
         store.conn.rollback()
