@@ -6,7 +6,7 @@ import pytest
 
 from sprintctl import pg, pg_migrations, run_invocation_schema, effect_verification_export_index
 from sprintctl import (
-    agent_inbox_schema, approval_schema, delegation_schema, lease_basis_schema,
+    agent_inbox_schema, approval_schema, historical_import_schema, delegation_schema, lease_basis_schema,
     operator_request_schema, continuation_receipt_schema, work_currentness_schema, recipient_binding_schema,
     recipient_delivery_schema, agent_capability_schema,
 )
@@ -26,8 +26,6 @@ def _migrations_from(first: int) -> list[int]:
 
 
 class _SchemaCursor:
-    row_factory = None
-
     def __init__(self, conn):
         self._conn = conn
         self._query = ""
@@ -257,6 +255,13 @@ def _stub_invocation_catalog_for_schema_state_fakes(monkeypatch):
         }
 
     monkeypatch.setattr(approval_schema, "inspect_catalog", inspect_approval)
+
+    def historical_rows(cur, query, params=None):
+        # The real helper needs psycopg's row factory, absent without the remote extra.
+        cur.execute(query, params)
+        return [list(row) for row in cur.fetchall()]
+
+    monkeypatch.setattr(historical_import_schema, "_rows", historical_rows)
 
     def inspect_delegation(cur):
         available = cur._conn.delegation_installed
