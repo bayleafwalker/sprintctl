@@ -137,10 +137,23 @@ def test_impact_composes_from_served_reads(store, pair):
     pg.add_ref(store, dependent, "doc", "docs/a.md", "assumption:a@1")
     pg.record_decision(store, dependent, "revise", actor="owner", rationale="scope")
     _close(store, objective, "withdraw")
-    report = impact.build_impact(
-        lambda ident: _invoke(store, "work.read.item", {"item_id": ident}, A),
-        lambda ident: _invoke(store, "work.read.item-decisions", {"item_id": ident}, A)["decisions"],
-        objective, assumption="a",
-    )
+
+    def read(item_id, **options):
+        return impact.build_impact(
+            lambda ident: _invoke(store, "work.read.item", {"item_id": ident}, A),
+            lambda ident: _invoke(store, "work.read.item-decisions", {"item_id": ident}, A)["decisions"],
+            item_id, **options,
+        )
+
+    report = read(objective, assumption="a")
     assert report["dependents"][0]["stopped_by"] == [objective]
     assert [row["item_id"] for row in report["assumption"]["affected_decisions"]] == [dependent]
+
+    # The item's own stop, and one that reaches it through a blocker outside its dependents.
+    sprint = pg.get_work_item(store, dependent)["sprint_id"]
+    last = pg.create_work_item(store, sprint, pg.get_or_create_track(store, sprint, "lease"), "last")
+    pg.add_dep(store, dependent, last)
+    assert read(dependent)["item"]["stopped_by"] == [objective]
+    assert read(last)["item"]["stopped_by"] == [dependent]
+    unchecked = read(last, limit=0)["item"]
+    assert (unchecked["stopped_by"], unchecked["unchecked_blocker_ids"]) == (None, [dependent])
