@@ -69,8 +69,8 @@
   "implementation_anchors": [
     "sprintctl/pg_testing.py:assert_disposable_connection",
     "sprintctl/pg_testing.py:cleanup_test_repositories",
-    "sprintctl/pg.py:sprintctl_guard_integration_test_scope",
-    "tests/test_pg_integration.py:pg_test_scope"
+    "sprintctl/pg.py:PG_DDL",
+    "tests/pg/_shared.py:pg_test_scope"
   ],
   "expansions": ["stateful-test", "fault-scenario"]
 }

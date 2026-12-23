@@ -35,6 +35,11 @@ than a fabricated current projection.
 | Complete-log rebuild converges | `sprintctl/pg.py:list_ingested_records` and projection apply | SQLite history above plus `tests/pg/test_outbox.py::TestProducerOutboxIngestion::test_disposable_remote_history_rebuilds_projection` |
 | Retention cannot jump a cursor | `sprintctl/projection.py:ProjectionGapError` | `tests/test_projection.py:test_retained_suffix_cannot_advance_an_empty_projection` |
 
+`tests/_adr_protocol_map.py` names the contexts and tests for all 14 failure
+cases and 9 invariants of the [outbox ADR](../plans/adr-outbox-sync-model.md),
+and `tests/test_adr_protocol_coverage.py` breaks each invariant in turn to show
+that its test notices.
+
 The PostgreSQL expansion is guarded by disposable credentials and repository
 scope. The committed packet
 `verification/contexts/projection-fault-recovery.json` is reusable intent, not

@@ -17,7 +17,7 @@
   "actors": [
     "authenticated-vuoro-client",
     "work-adapter",
-    "competing-claim-client",
+    "competing-client",
     "legacy-sprintctl-cli"
   ],
   "initial_state": [
@@ -30,37 +30,51 @@
   "operations": [
     {
       "name": "discover-and-invoke-work-operation",
-      "actors": ["authenticated-vuoro-client", "work-adapter"],
+      "actors": [
+        "authenticated-vuoro-client",
+        "work-adapter"
+      ],
       "synchronization": "catalog revision and ETag refresh before schema-validated invocation"
     },
     {
-      "name": "arbitrate-claim-or-lifecycle-command",
-      "actors": ["authenticated-vuoro-client", "competing-claim-client", "work-adapter"],
+      "name": "arbitrate-lifecycle-command",
+      "actors": [
+        "authenticated-vuoro-client",
+        "competing-client",
+        "work-adapter"
+      ],
       "synchronization": "PostgreSQL aggregate row lock and atomic request-effect-decision transaction"
     },
     {
-      "name": "start-claim-and-activate-item",
-      "actors": ["authenticated-vuoro-client", "work-adapter"],
-      "synchronization": "canonical claim creation followed by proof-bound item transition with automatic claim release on transition failure"
-    },
-    {
       "name": "retry-identical-record-or-batch",
-      "actors": ["authenticated-vuoro-client", "work-adapter"],
+      "actors": [
+        "authenticated-vuoro-client",
+        "work-adapter"
+      ],
       "synchronization": "immutable event identity, stream position and content-bound invocation key"
     },
     {
       "name": "apply-ordered-record-batch",
-      "actors": ["authenticated-vuoro-client", "work-adapter"],
+      "actors": [
+        "authenticated-vuoro-client",
+        "work-adapter"
+      ],
       "synchronization": "adjacent observation transaction followed by each authority decision in producer order"
     },
     {
       "name": "apply-ordered-project-batch",
-      "actors": ["authenticated-vuoro-client", "work-adapter"],
+      "actors": [
+        "authenticated-vuoro-client",
+        "work-adapter"
+      ],
       "synchronization": "declared repository-member order with repository-scoped durable retries"
     },
     {
       "name": "compare-legacy-cli-and-application-read",
-      "actors": ["legacy-sprintctl-cli", "work-adapter"],
+      "actors": [
+        "legacy-sprintctl-cli",
+        "work-adapter"
+      ],
       "synchronization": "same sprintctl backend and domain functions"
     }
   ],
@@ -82,16 +96,14 @@
   },
   "invariants": [
     "catalog-operations-have-domain-qualified-unique-names-and-valid-json-schema-2020-12-contracts",
-    "outer-record-actor-nested-command-actor-authenticated-identity-and-claim-agent-are-bound-before-arbitration",
-    "claim-proofs-never-enter-catalog-invocation-arguments",
-    "claim-start-uses-the-authenticated-actor-and-releases-the-created-claim-when-activation-fails",
-    "claim-start-forbids-idempotency-keys-and-durable-retries-use-claim-arbitrate",
+    "outer-record-actor-nested-command-actor-and-authenticated-identity-are-bound-before-arbitration",
+    "no-catalog-operation-accepts-a-claim-proof",
     "identical-command-retry-returns-the-original-durable-decision-without-a-second-effect",
     "stale-basis-is-a-durable-rejection-without-target-mutation",
-    "two-overlapping-unrelated-exclusive-claim-commands-produce-one-acceptance-and-one-rejection",
+    "two-overlapping-reservations-both-commit-and-each-reports-the-conflict",
     "record-batches-preserve-producer-order-and-bind-idempotency-to-content",
     "project-batches-preserve-declared-member-order-and-origin-repo",
-    "preexisting-protocol-client-discovers-new-cutover-evidence-operation-without-reinstallation",
+    "preexisting-protocol-client-observes-an-additive-operation-without-reinstallation",
     "adapter-import-and-registration-perform-no-ddl-or-migration"
   ],
   "faults": [
@@ -114,19 +126,18 @@
     "disposable-postgresql-repository-cleanup-report"
   ],
   "implementation_anchors": [
-    "sprintctl/application.py:WorkApplication",
-    "sprintctl/application.py:WorkApplication.apply_records",
-    "sprintctl/application.py:ProjectWorkApplication",
+    "sprintctl/work_application.py:WorkApplication",
+    "sprintctl/work_application.py:WorkApplication.apply_records",
+    "sprintctl/project_application.py:ProjectWorkApplication",
     "sprintctl/vuoro_adapter.py:WORK_OPERATION_CONTRACTS",
     "sprintctl/vuoro_adapter.py:register_work_catalog",
     "tests/test_work_application.py:test_batch_is_content_bound_idempotent_and_preserves_producer_order",
-    "tests/test_work_application.py:test_authority_actor_binding_rejects_single_and_batch_before_backend",
-    "tests/test_work_application.py:test_click_free_claim_start_matches_cli_state_flow",
-    "tests/test_work_application_pg.py:test_concurrent_served_claims_have_one_durable_acceptance",
+    "tests/test_work_application.py:test_authority_handlers_enforce_actor_basis_and_idempotency_before_backend",
+    "tests/test_work_application.py:test_reservation_actor_binding_rejects_before_backend",
+    "tests/test_work_application_pg.py:test_concurrent_served_reserves_both_commit_and_report_the_overlap",
     "tests/test_work_application_pg.py:test_authenticated_actor_binding_rejects_before_pg_mutation",
-    "tests/test_work_application_pg.py:test_served_claim_start_activates_or_releases_on_dependency_failure",
-    "tests/test_vuoro_work_adapter_integration.py:test_preexisting_generic_client_discovers_cutover_evidence",
-    "tests/test_vuoro_work_adapter_integration.py:test_generic_client_invokes_click_free_claim_start"
+    "tests/test_vuoro_work_adapter_integration.py:test_generic_client_observes_additive_maintenance_resource",
+    "tests/test_vuoro_work_adapter_integration.py:test_generic_client_round_trips_create_edit_show_with_audit"
   ],
   "expansions": [
     "semantic-doc",
