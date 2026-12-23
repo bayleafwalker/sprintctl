@@ -483,7 +483,7 @@ def _set_work_item_status_locked(
         if unresolved:
             raise invalid_transition(
                 f"cannot transition {current} -> active while blockers remain unresolved: "
-                f"{[b['item_id'] for b in unresolved]}{_blockers.abandoned_note(unresolved)}"
+                f"{_blockers.blocker_ids(unresolved)}{_blockers.abandoned_note(unresolved)}"
             )
     if new_status == "done":
         p.decide_accept(item, _decisions.normalize_decision("accept", actor=actor or "sprintctl"))

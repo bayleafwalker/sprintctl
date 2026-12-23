@@ -120,6 +120,37 @@ class CarryoverAtomicityCases:
         assert self.blockers(d, copy) == set()
         assert self.ready(d, d.target) == {copy}
 
+    def test_repeated_carries_do_not_collect_finished_dependents(self, carryover_driver):
+        d = carryover_driver
+        elsewhere = d.backend.create_sprint(d.store, "elsewhere", status="active")
+        [abandoned, accepted, waiting] = self.add_items(
+            d, "abandoned", "accepted", "waiting", sprint=elsewhere)
+        chain = [d.item, *self.add_items(d, "second", "third")]
+        d.backend.set_work_item_status(d.store, accepted, "active")
+        for blocker, dependent in [*zip(chain, chain[1:]), (abandoned, chain[0]),
+                                   (chain[-1], accepted), (chain[-1], waiting)]:
+            d.backend.add_dep(d.store, blocker, dependent)
+        d.backend.record_decision(d.store, abandoned, "reject", actor="owner", rationale="abandoned")
+        d.backend.record_decision(d.store, accepted, "accept", actor="owner", rationale="done early")
+
+        source = d.source
+        for number in range(4):
+            target = d.backend.create_sprint(d.store, f"round {number}")
+            copies = self.carry(d, source, target)
+            source, chain = target, [copies[item] for item in chain]
+            held = [d.backend.list_deps_blocked_by(d.store, item) for item in chain]
+            assert [
+                [row["blocked_item_id"] for row in rows if row["waiting_status"] != "done"]
+                for rows in held
+            ] == [[chain[1]], [chain[2]], [waiting]]
+            # Within one carry a blocker's copy first points at the still open
+            # original, so two edges stay behind; later rounds add none.
+            assert sum(map(len, held)) == 5
+            assert self.blockers(d, chain[0]) == {abandoned}
+            assert self.ready(d, target) == set()
+        assert self.blockers(d, accepted).isdisjoint(chain)
+        assert chain[-1] in self.blockers(d, waiting)
+
     @pytest.mark.parametrize("failing_call", [1, 2])
     def test_edge_failure_rolls_back_the_carried_item(self, carryover_driver, monkeypatch, failing_call):
         d = carryover_driver

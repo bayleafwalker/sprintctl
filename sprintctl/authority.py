@@ -344,10 +344,10 @@ def _handle_item(
         )
         unresolved = [row for row in cur.fetchall() if _blockers.is_unresolved(row)]
         if unresolved:
-            blockers = [int(row["item_id"]) for row in unresolved]
             raise _RejectedCommand(
                 "unresolved-dependencies",
-                f"item has unresolved blockers: {blockers}{_blockers.abandoned_note(unresolved)}",
+                f"item has unresolved blockers: {_blockers.blocker_ids(unresolved)}"
+                f"{_blockers.abandoned_note(unresolved)}",
                 current_revision=current_revision,
             )
 
@@ -429,6 +429,8 @@ def _handle_decision(
     envelope: contracts.AuthorityCommand,
 ) -> dict[str, Any]:
     """Arbitrate ``decision.record``: the first-class decision command."""
+    if envelope.payload.get("superseded_by_aggregate_uuid") is not None:
+        pg._lock_repo_for_claims(cur, store)  # before two items, as in record_decision_keyed
     item = _lock_item(cur, store, str(_required_ref(envelope, "aggregate_uuid")))
     current_revision = item_revision(item)
     _check_basis(envelope, current_revision)

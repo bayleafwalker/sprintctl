@@ -4546,6 +4546,11 @@ def record_decision_keyed(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"sprintctl-decision-key:{store.repo_id}:{idempotency_key}",),
                 )
+            if decision["superseded_by_item_id"] is not None:
+                # Superseding locks two items, in the opposite order to a
+                # carryover of the successor when that blocks this item.
+                _lock_repo_for_claims(cur, store)
+
             def lock_item(ident):
                 cur.execute(
                     "SELECT * FROM work_item WHERE repo_id = %s AND id = %s FOR UPDATE",
@@ -7549,10 +7554,9 @@ def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None
         raise LeaseRefused("work-blocked", f"item #{work_item_id} is blocked")
     blockers = [b for b in list_deps_blocking(store, work_item_id) if _blockers.is_unresolved(b)]
     if blockers:
-        unresolved = [b["item_id"] for b in blockers]
         raise LeaseRefused(
             "work-blocked",
-            f"item #{work_item_id} waits on unsettled blockers {unresolved}"
+            f"item #{work_item_id} waits on unsettled blockers {_blockers.blocker_ids(blockers)}"
             f"{_blockers.abandoned_note(blockers)}",
         )
     _refuse_parked(cur, store, work_item_id)
@@ -8522,7 +8526,7 @@ def complete_lease(
                 dead = (
                     "work-blocked",
                     f"item #{int(item['id'])} waits on unsettled blockers "
-                    f"{[b['item_id'] for b in blockers]}{_blockers.abandoned_note(blockers)}",
+                    f"{_blockers.blocker_ids(blockers)}{_blockers.abandoned_note(blockers)}",
                 )
         details = None
         if dead is not None:

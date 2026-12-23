@@ -46,11 +46,15 @@ def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: i
     # The source's own edges stay as history: superseding it resolves the ones
     # it blocks. The copy takes over what still holds it and what it holds, so
     # carrying an item neither starts stopped work nor frees its dependents.
-    # An edge between two carried items is re-pointed once per end.
+    # An edge between two carried items is re-pointed once per end. A finished
+    # dependent waits for nothing, so repeated carries do not collect its edges.
     waits_on = [
         edge["item_id"] for edge in p.list_blocking(item_id) if blockers.is_unresolved(edge)
     ]
-    blocks = [edge["blocked_item_id"] for edge in p.list_blocked_by(item_id)]
+    blocks = [
+        edge["blocked_item_id"] for edge in p.list_blocked_by(item_id)
+        if edge["waiting_status"] != "done"
+    ]
     for blocker_id in waits_on:
         p.add_dep(blocker_id, new_id)
     for blocked_id in blocks:

@@ -37,7 +37,8 @@ sprintctl item dep add --id 52 --blocks-item-id 41
 sprintctl item dep remove --id 41 --dep-id 17
 ```
 
-A refusal names the dependency and prints this command. Removing a dependency
+A refusal names the dependency and prints this command, for the first five
+abandoned blockers when there are more. Removing a dependency
 writes a `dep-removed` event on the item that was waiting, in the same
 transaction, with the actor, both items and the blocker's status and resolution.
 Carrying items to another sprint keeps the stop (see

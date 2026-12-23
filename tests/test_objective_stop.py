@@ -51,6 +51,27 @@ def _history(conn, ids):
     }
 
 
+@pytest.mark.parametrize("total", [5, 59])
+def test_refusal_names_a_few_blockers_and_counts_the_rest(conn, active_sprint, total):
+    track = db.get_or_create_track(conn, active_sprint["id"], "plan")
+    waiting, *blockers = [
+        db.create_work_item(conn, active_sprint["id"], track, f"item {n}") for n in range(total + 1)
+    ]
+    for blocker in blockers:
+        db.add_dep(conn, blocker, waiting)
+        db.record_decision(conn, blocker, "reject", actor="owner", rationale="abandoned")
+    with pytest.raises(db.InvalidTransition) as refused:
+        db.set_work_item_status(conn, waiting, "active")
+    message = str(refused.value)
+    more = total - 5
+    assert f"unresolved: {blockers[:5]}" in message
+    assert message.count(" was rejected (dep #") == 5
+    assert message.count("sprintctl item dep remove") == 5
+    assert message.count(f" and {more} more") == (2 if more else 0)
+    assert (f"sprintctl item dep list --id {waiting}" in message) == bool(more)
+    assert len(message) < 800
+
+
 def test_abandoned_objective_stops_dependents_and_keeps_history(runner, conn, plan, active_sprint):
     before = _history(conn, plan)
     _withdraw(runner, plan["objective"])

@@ -21,6 +21,9 @@ UNRESOLVED_BLOCKER_SQL = (
     "(blocker.status <> 'done' OR blocker.resolution IN ('rejected', 'withdrawn'))"
 )
 
+#: How many blockers one message names before it only counts the rest.
+NAMED_BLOCKERS = 5
+
 
 def is_abandoned(blocker: Mapping) -> bool:
     """True when the blocker is closed without having been delivered."""
@@ -46,18 +49,31 @@ def blocker_state(blocker: Mapping) -> str:
     return f"{blocker['blocker_status']}: {resolution}" if resolution else blocker["blocker_status"]
 
 
+def _and_more(total: int) -> str:
+    return f" and {total - NAMED_BLOCKERS} more" if total > NAMED_BLOCKERS else ""
+
+
+def blocker_ids(blockers: Iterable[Mapping]) -> str:
+    """The blockers' item ids for a message, naming a few and counting the rest."""
+    ids = [int(b["item_id"]) for b in blockers]
+    return f"{ids[:NAMED_BLOCKERS]}{_and_more(len(ids))}"
+
+
 def abandoned_reason(blockers: Iterable[Mapping]) -> str:
-    """Name each abandoned blocker and how to continue, or return ``""``."""
+    """Name the first abandoned blockers and how to continue, or return ``""``."""
     abandoned = [b for b in blockers if is_abandoned(b)]
     if not abandoned:
         return ""
+    named = abandoned[:NAMED_BLOCKERS]
     closed = ", ".join(
-        f"#{b['item_id']} was {b['blocker_resolution']} (dep #{b['id']})" for b in abandoned
-    )
+        f"#{b['item_id']} was {b['blocker_resolution']} (dep #{b['id']})" for b in named
+    ) + _and_more(len(abandoned))
     commands = "; ".join(
         f"sprintctl item dep remove --id {b['blocked_item_id']} --dep-id {b['id']}"
-        for b in abandoned
+        for b in named
     )
+    if len(abandoned) > len(named):
+        commands += f"; list the rest with sprintctl item dep list --id {named[0]['blocked_item_id']}"
     return f"{closed}. Withdraw this item, or continue without the blocker: {commands}"
 
 
