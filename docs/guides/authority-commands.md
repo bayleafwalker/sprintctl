@@ -98,6 +98,26 @@ directory modes. The strict mode check can flag inherited `02700` even where
 the retained runtime explicitly tolerates that otherwise-private directory.
 Retired claim-recovery and authority-credential directories are not recreated.
 
+Records of a retired type stay in an old outbox for good. The doctor lists them
+(`retired_records`) and compares them like any other record. One that the server
+has not admitted can never be sent, so the check fails with
+`retired-record-blocks-stream` and names it. Text output and `next_command` in
+JSON say what to run next.
+
+`command_authorization` answers whether this identity may call
+`work.lifecycle.arbitrate` and `work.batch.apply`. The server reports the
+caller's own authorities in `work.identity.current`, and the doctor compares them
+with the `required_authority` the catalog gives for each operation. That is the
+same comparison the service makes when it admits a call. Nothing is sent to
+either operation. A server that does not report authorities, or a delegated run
+credential, leaves the check `unknown`, which fails the preflight. A command can
+still be refused on its own merits, such as a stale basis revision.
+
+`rollover_leftovers` names a hidden working copy that a killed rollover left. If
+it holds nothing that is not kept elsewhere, the next command removes it.
+Otherwise it may be the only copy, and the command gives it a visible name.
+Do not run either command while a rollover is running.
+
 An authenticated read does not prove write access. Without an explicit probe,
 `write_probe` remains unknown and the command exits 1. To record ordinary
 activity on an existing active reservation in the current session, explicitly
@@ -107,7 +127,8 @@ select its ID:
 sprintctl authority doctor --served --write-probe-reservation-id "$MY_RESERVATION_ID" --json
 ```
 
-The probe runs only after clean selected checks and compares the authenticated
+The probe runs only after clean selected checks (`command_authorization` is not
+one of them, because a touch needs neither operation) and compares the authenticated
 actor and current session with the reservation before and after touching it.
 These are advisory metadata checks: reassignment can race the touch, and a
 lost response leaves its activity outcome unknown. The command never retries
@@ -118,7 +139,7 @@ operation or make the reservation a permission token.
 Exit 0 requires every selected check, including the explicit probe, to pass;
 failures and unknowns exit 1 after producing the report. This is an operator
 aid, not a migration/cutover gate or a replacement for backup and owner
-authorization checks. It introduces no served operation, schema or grant.
+authorization checks. It introduces no served operation or grant.
 
 ## Lost responses and retry
 
@@ -207,6 +228,8 @@ stream in the live file. A producer that was waiting appends to the new stream.
 An existing archive is never replaced: an identical one from an interrupted run is
 kept, and a different one stops rollover. Rollover also stops if another process,
 such as sprintctl 0.32.0 or older, replaces the live file while it runs.
+A filesystem without hard links is supported. A rollover killed there can leave an
+incomplete archive; the next run stops and prints the command that moves it aside.
 Pending native evidence, reserve and proposal requests are not part of the
 stream and stay queued.
 
@@ -227,6 +250,13 @@ same request again.
 The producer outbox fingerprint and served ingestion fingerprint are distinct
 integrity domains. Compare canonical record content through `reconcile`, not
 their separately stored `record_sha256` columns.
+
+A record whose payload does not match its own digest is a conflict:
+`local-record-invalid` or `served-record-invalid`, with a `next_command`.
+
+Every command that reads receipts refuses a receipt that is not `0600`, or a
+receipt directory open to others, and prints the `chmod` that fixes it. Check the
+content first: another account may have changed it.
 
 ## Served decision evidence and atomicity
 

@@ -26,7 +26,7 @@ from pathlib import Path
 import tempfile
 from typing import Mapping
 
-from . import backend
+from . import backend, outbox
 
 
 PROJECTION_READS_CONFIG_VERSION = 1
@@ -229,7 +229,7 @@ def set_projection_reads_enabled(
     if not isinstance(enabled, bool):
         raise ProjectionReadsConfigError("projection reads enabled must be a boolean")
     paths = projection_reads_paths(cwd=cwd, repo_root=repo_root)
-    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    outbox.make_private_directory(paths.state_dir)
     paths = _validated_paths(paths.repo_root)
     payload = json.dumps(
         ProjectionReadsConfig(enabled=enabled).to_dict(), sort_keys=True, indent=2

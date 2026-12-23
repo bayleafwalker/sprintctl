@@ -828,6 +828,20 @@ def catalog_operation_names(served_profile: ServedProfile) -> frozenset[str]:
     return asyncio.run(_catalog_operation_names(served_profile))
 
 
+async def _required_authorities(served_profile: ServedProfile) -> dict[str, Any]:
+    async with _client(served_profile) as client:
+        catalog = await client.catalog()
+    return {
+        operation["name"]: operation.get("required_authority")
+        for operation in catalog.get("operations", [])
+    }
+
+
+def required_authorities(served_profile: ServedProfile) -> dict[str, Any]:
+    """Return the authority the served catalog requires for each operation."""
+    return asyncio.run(_required_authorities(served_profile))
+
+
 def batch_record_types_from_catalog(catalog: Any) -> frozenset[str] | None:
     """The record types a catalog's ``work.batch.apply`` advertises.
 
@@ -871,6 +885,7 @@ __all__ = [
     "EXPECTED_OPERATIONS",
     "batch_apply",
     "batch_record_types",
+    "required_authorities",
     "batch_record_types_from_catalog",
     "catalog_operation_names",
     "context_candidates",

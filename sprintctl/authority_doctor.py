@@ -6,21 +6,26 @@ No local database is opened through the initializing outbox API.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import closing
+from dataclasses import asdict
 import os
 from pathlib import Path
 import sqlite3
 import stat
 from uuid import UUID
 
-from . import outbox, pg, served
+from . import authority_config, authority_recovery, contracts, outbox, pg, served
 
 MAX_RECEIPTS = 10_000
 MAX_RECEIPT_BYTES = 1_048_576
 MAX_RECORD_BYTES = 1_048_576
 MAX_TOTAL_RECORD_BYTES = 64 * 1_048_576
 MAX_REMOTE_ROWS = 10_000
+MAX_LISTED_RETIRED = 100
+# The served operations that carry this checkout's authority commands.
+COMMAND_OPERATIONS = ("work.lifecycle.arbitrate", "work.batch.apply")
 _TEXT_COLUMNS = (
     "origin_stream_id", "event_id", "record_class", "event_type", "actor",
     "runtime_session_id", "occurred_at", "basis_revision", "correlation_id",
@@ -39,6 +44,26 @@ def _unique_object(pairs):
             raise ValueError("duplicate JSON field")
         value[key] = item
     return value
+
+
+def _is_retired(record: outbox.OutboxRecord) -> bool:
+    return contracts.RETIRED_RECORD_TYPE_CLASSES.get(record.event_type) == record.record_class
+
+
+def _content_digest(record: outbox.OutboxRecord) -> str:
+    """Return a digest to compare a local record with its served copy.
+
+    The owner's validator refuses retired types.  They stay in immutable
+    outboxes and ledgers, so their content is compared directly.
+    """
+    if not _is_retired(record):
+        return pg._prepare_ingest_record(
+            record, allowed_classes=frozenset({"observation", "authority-command"})
+        ).record_sha256
+    if outbox._canonical_payload(record.payload)[2] != record.payload_sha256:
+        raise ValueError("retired record payload does not match its digest")
+    content = json.dumps(asdict(record), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "retired:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def local_snapshot(path: Path) -> dict:
@@ -90,12 +115,15 @@ def local_snapshot(path: Path) -> dict:
             columns = ",".join((*_TEXT_COLUMNS, "origin_seq", "schema_version"))
             records = conn.execute(f"SELECT {columns} FROM outbox_record ORDER BY origin_seq").fetchall()
             digests = {}
+            retired = []
             receipt_event_ids = []
             for value in records:
                 json.loads(value["payload"], object_pairs_hook=_unique_object)
                 record = outbox._record_from_row(value)
-                prepared = pg._prepare_ingest_record(record, allowed_classes=frozenset({"observation", "authority-command"}))
-                digests[record.origin_seq] = {"event_id": record.event_id, "digest": prepared.record_sha256}
+                digests[record.origin_seq] = {"event_id": record.event_id, "digest": _content_digest(record)}
+                if _is_retired(record):
+                    retired.append({"origin_seq": record.origin_seq, "event_id": record.event_id,
+                                    "event_type": record.event_type})
                 try:
                     canonical_id = str(UUID(record.event_id))
                 except ValueError:
@@ -110,7 +138,7 @@ def local_snapshot(path: Path) -> dict:
                     continue
                 receipt_event_ids.append(record.event_id)
             return _check("pass", "contiguous-local-snapshot", stream_id=stream,
-                          next_origin_seq=next_seq, record_count=n,
+                          next_origin_seq=next_seq, record_count=n, retired_records=retired,
                           receipt_event_ids=receipt_event_ids, record_digests=digests)
     except (OSError, sqlite3.Error, ValueError, TypeError, LookupError, RecursionError):
         return _check("unknown", "outbox-inspection-unavailable")
@@ -152,13 +180,21 @@ def remote_prefix(profile, *, repo_id: str, snapshot: dict) -> dict:
                 return _check("unknown", "server-record-inspection-byte-limit")
             if raw.get("origin_stream_id") != snapshot["stream_id"]:
                 continue
-            record = outbox.OutboxRecord(**raw)
-            prepared = pg._prepare_ingest_record(record, allowed_classes=frozenset({"observation", "authority-command"}))
+            try:
+                record = outbox.OutboxRecord(**raw)
+                digest = _content_digest(record)
+            except (TypeError, ValueError):
+                return _check("fail", "server-record-integrity-invalid", ingest_offset=offset,
+                              next_command=authority_recovery.RECONCILE)
             if record.origin_seq in matching:
                 return _check("fail", "server-stream-duplicate-sequence")
-            matching[record.origin_seq] = {"event_id": record.event_id, "digest": prepared.record_sha256}
+            matching[record.origin_seq] = {"event_id": record.event_id, "digest": digest}
         if len(page) < 250:
             break
+    waiting = next((row for row in snapshot["retired_records"] if row["origin_seq"] > high_water), None)
+    if waiting is not None:
+        return _check("fail", "retired-record-blocks-stream", server_next_origin_seq=high_water + 1,
+                      blocking_record=waiting, next_command=authority_recovery.RECONCILE)
     if high_water + 1 != snapshot["next_origin_seq"]:
         return _check("fail", "server-client-sequence-mismatch", server_next_origin_seq=high_water + 1)
     if len(matching) != high_water:
@@ -239,6 +275,66 @@ def quarantine_check(paths, snapshot: dict) -> dict:
     return _check("pass", "no-current-stream-quarantine-observed")
 
 
+def rollover_leftovers(paths) -> dict:
+    """Name working copies that a killed rollover left; the doctor removes nothing."""
+    try:
+        copies = authority_config.interrupted_rollover_copies(paths)
+    except OSError:
+        return _check("unknown", "state-directory-unavailable")
+    if not copies:
+        return _check("pass", "no-interrupted-rollover-copy")
+    return _check("fail", "interrupted-rollover-copy", copies=[
+        {"path": str(copy.path), "redundant": copy.redundant, "next_command": copy.next_command}
+        for copy in copies
+    ])
+
+
+def command_authorization(profile, identity: dict) -> dict:
+    """Compare the caller's authorities, as the owner reports them, with the catalog.
+
+    The service admits a call when its ``required_authority`` is in this same
+    set.  Discovery alone proves nothing, so a server that does not report the
+    set leaves the answer unknown.
+    """
+    try:
+        required = served.required_authorities(profile)
+    except Exception:
+        return _check("unknown", "operation-catalog-unavailable")
+    absent = [name for name in COMMAND_OPERATIONS if name not in required]
+    if absent:
+        return _check("fail", "command-operation-not-served", missing_operations=absent)
+    needed = {name: required[name] for name in COMMAND_OPERATIONS}
+    if not all(isinstance(value, str) and value for value in needed.values()):
+        return _check("unknown", "required-authority-not-published")
+    held = identity.get("authorities")
+    if not isinstance(held, list) or not all(isinstance(value, str) for value in held):
+        return _check("unknown", "owner-does-not-report-authorities", required_authorities=needed)
+    lacking = {name: value for name, value in needed.items() if value not in held}
+    if lacking:
+        return _check("fail", "command-authority-missing", required_authorities=needed,
+                      missing_authorities=lacking)
+    return _check("pass", "owner-reported-authorities-cover-commands", required_authorities=needed)
+
+
+def render_details(check: dict) -> list[str]:
+    """Return the text lines that say what a check found and what to run next."""
+    lines = []
+    if check.get("retired_record_count"):
+        shown = ", ".join(str(row["origin_seq"]) for row in check["retired_records"][:20])
+        more = "" if check["retired_record_count"] <= 20 else ", ..."
+        lines.append(f"{check['retired_record_count']} retired record(s), at sequence {shown}{more}")
+    if "blocking_record" in check:
+        row = check["blocking_record"]
+        lines.append(f"sequence {row['origin_seq']} ({row['event_type']}) can never be sent")
+    for name, authority in check.get("missing_authorities", {}).items():
+        lines.append(f"{name} needs {authority}")
+    lines += [f"missing from the server: {name}" for name in check.get("missing_operations", ())]
+    if "next_command" in check:
+        lines.append(f"next: {check['next_command']}")
+    lines += [f"next: {copy['next_command']}" for copy in check.get("copies", ())]
+    return lines
+
+
 def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
              check_sequence: bool = True, probe_reservation_id: int | None = None,
              session_id: str | None = None) -> dict:
@@ -254,11 +350,22 @@ def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
         exercised.append("work.identity.current")
     except Exception:
         checks["authenticated_identity"] = _check("unknown", "authenticated-owner-read-unavailable")
+    checks["command_authorization"] = (
+        _check("unknown", "authenticated-identity-unavailable") if actor is None
+        else command_authorization(profile, identity)
+    )
     if check_permissions:
         checks["terminal_permissions"] = terminal_permissions(paths.terminal_dir)
     if check_sequence:
         snapshot = local_snapshot(paths.outbox_path)
-        checks["local_sequence"] = {key: value for key, value in snapshot.items() if key not in {"receipt_event_ids", "record_digests"}}
+        checks["local_sequence"] = {key: value for key, value in snapshot.items()
+                                    if key not in {"receipt_event_ids", "record_digests", "retired_records"}}
+        if snapshot.get("retired_records"):
+            checks["local_sequence"].update(
+                retired_record_count=len(snapshot["retired_records"]),
+                retired_records=snapshot["retired_records"][:MAX_LISTED_RETIRED],
+            )
+        checks["rollover_leftovers"] = rollover_leftovers(paths)
         checks["stream_quarantine"] = quarantine_check(paths, snapshot)
         checks["server_sequence"] = _check("unknown", "local-stream-unavailable")
         if snapshot["status"] == "pass" and actor is not None:
@@ -273,7 +380,9 @@ def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
     checks["write_probe"] = _check("unknown", "explicit-own-reservation-probe-required")
     if probe_reservation_id is not None:
         write_attempted = False
-        prerequisites = all(row["status"] == "pass" for key, row in checks.items() if key != "write_probe")
+        # The probe touches a reservation, which needs neither command operation.
+        prerequisites = all(row["status"] == "pass" for key, row in checks.items()
+                            if key not in {"write_probe", "command_authorization"})
         if not prerequisites or not session_id or actor is None:
             checks["write_probe"] = _check("unknown", "probe-prerequisites-unverified")
         else:

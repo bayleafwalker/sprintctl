@@ -7,6 +7,7 @@ from functools import wraps
 import click
 
 from . import __version__
+from . import authority_config as _authority_config
 from . import commands as _commands
 from . import served_routes as _served_routes
 from . import cli_runtime as _cli_runtime
@@ -177,7 +178,12 @@ def _install_served_command_guards(command: click.Command, prefix: tuple[str, ..
     @wraps(callback)
     def guarded_callback(*args, __callback=callback, __path=command_path, **kwargs):
         _guard_served_command(__path, kwargs)
-        return __callback(*args, **kwargs)
+        try:
+            return __callback(*args, **kwargs)
+        except _authority_config.AuthorityCommandConfigError as exc:
+            # Any command that reads the local authority state can meet an
+            # unsafe or malformed file there; the error names it and the fix.
+            raise click.ClickException(str(exc)) from exc
 
     # Regression tests inspect this marker to prove the structural inventory
     # is enforced, rather than merely documented.

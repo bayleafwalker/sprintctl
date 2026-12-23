@@ -943,6 +943,8 @@ def authority_doctor(obj, as_served, check_permissions, check_sequence,
         click.echo(f"Authority preflight: {report['status']}")
         for name, check in report["checks"].items():
             click.echo(f"  {name}: {check['status']} ({check['reason']})")
+            for line in diagnostic.render_details(check):
+                click.echo(f"    {line}")
         click.echo(report["scope"])
     if report["status"] != "pass":
         raise SystemExit(1)
@@ -1126,8 +1128,24 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
                               "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
             continue
-        local_hash = _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256
-        remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
+        hashes = []
+        for candidate, reason, advice in (
+            (record, "local-record-invalid",
+             f"sprintctl authority quarantine --stream-id {record.origin_stream_id} --reason '<why>'"),
+            (remote_record, "served-record-invalid", _recovery.DOCTOR),
+        ):
+            try:
+                hashes.append(
+                    _pg._prepare_ingest_record(candidate, allowed_classes=allowed).record_sha256
+                )
+            except (TypeError, ValueError) as exc:
+                conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                                  "served_ingest_offset": offset, "reason": reason,
+                                  "detail": str(exc), "next_command": advice})
+                break
+        if len(hashes) != 2:
+            continue
+        local_hash, remote_hash = hashes
         if local_hash != remote_hash:
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
                               "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
@@ -1234,6 +1252,8 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                    f"{len(conflicts)} conflicts, {len(stream_conflicts)} blocked streams.")
         for row in conflicts:
             click.echo(f"  sequence {row['origin_seq']}: {row['reason']} ({row['event_id']})")
+            if "next_command" in row:
+                click.echo(f"    {row['detail']}. Next: {row['next_command']}")
         for row in retired:
             click.echo(f"  sequence {row['origin_seq']}: retired {row['event_type']} "
                        f"({row['event_id']}), {row['served_position']}")
@@ -1394,7 +1414,10 @@ def authority_rollover(
         records = _outbox.list_records(conn)
         stream_id = _outbox.get_origin_stream_id(conn)
         if stream_id is None or not records:
-            raise click.ClickException("authority outbox has no stream to roll over")
+            raise click.ClickException("\n".join([
+                "authority outbox has no stream to roll over",
+                *(copy.describe() for copy in _authority_config.interrupted_rollover_copies(paths)),
+            ]))
         if {record.origin_stream_id for record in records} != {stream_id}:
             raise click.ClickException("authority outbox contains multiple command streams; manual recovery required")
         commands = [r for r in records if r.record_class == _outbox.AUTHORITY_COMMAND]

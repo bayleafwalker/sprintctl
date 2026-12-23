@@ -111,7 +111,9 @@ def test_native_reserve_is_only_catalog_addition_with_all_legacy_bytes_preserved
     # Schema 29 adds the captured basis to lease acquire, heartbeat, and read
     # results; #2596 also bounds the existing note and context arguments. All
     # other descriptors stay byte-identical to this attested release.
+    # #2096 adds the optional authorities to the identity read.
     budgeted = {
+        "work.identity.current",
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
     }

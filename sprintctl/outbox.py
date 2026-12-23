@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -196,9 +197,24 @@ def _initialize_schema_after_wal(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def make_private_directory(path: Path) -> None:
+    """Create ``path`` as a 0700 directory, with any missing parents.
+
+    ``mkdir(mode=0o700)`` is filtered by the umask and inherits S_ISGID from a
+    setgid parent, so the resulting mode is set explicitly. A directory that
+    already exists is left untouched: creation never silently repairs it.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        return
+    os.chmod(path, 0o700)
+
+
 def open_outbox(path: Path) -> sqlite3.Connection:
     """Open and initialize a local producer outbox at ``path``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_private_directory(path.parent)
     for attempt in range(len(_WAL_BUSY_RETRY_DELAYS_SECONDS) + 1):
         conn = sqlite3.connect(str(path), timeout=30)
         try:
@@ -585,6 +601,7 @@ __all__ = [
     "get_origin_stream_id",
     "init_outbox",
     "list_records",
+    "make_private_directory",
     "open_outbox",
     "start_fresh_stream",
 ]

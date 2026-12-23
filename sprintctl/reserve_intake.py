@@ -102,7 +102,7 @@ def _init(conn):
 
 @contextmanager
 def _producer(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    outbox.make_private_directory(path.parent)
     with path.with_name(path.name + ".native-reserve.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -80,7 +80,9 @@ def test_only_catalog_addition_and_every_existing_descriptor_byte_preserved():
     # Schema 29 adds the captured basis to lease acquire, heartbeat, and read
     # results; #2596 also tightens these two existing payload schemas. Every
     # other descriptor remains byte-identical to the attested release.
+    # #2096 adds the optional authorities to the identity read.
     budgeted = {
+        "work.identity.current",
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
     }

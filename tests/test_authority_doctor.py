@@ -21,6 +21,7 @@ def test_missing_outbox_is_unknown_and_never_initialized(runner, tmp_path, monke
     _configure_served_repo(tmp_path, monkeypatch)
     import sprintctl.served as served
     monkeypatch.setattr(served, "identity_current", lambda *a, **k: {"actor": "owner"})
+    monkeypatch.setattr(served, "required_authorities", lambda *a: {})
     monkeypatch.setattr(served, "read_records", lambda *a, **k: {"records": [], "stream_high_water": {}})
     result = runner.invoke(cli, ["authority", "doctor", "--served", "--check-sequence", "--json"])
     assert result.exit_code == 1, result.output
@@ -120,7 +121,10 @@ def test_receipt_limit_remains_unknown(producer, monkeypatch):
 
 def _owner(monkeypatch, producer, *, cursor=None, reservation=None, repo_id="repo"):
     paths, record = producer
-    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: {"repo_id": repo_id, "actor": "owner"})
+    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: {
+        "repo_id": repo_id, "actor": "owner", "authorities": ["work:batch", "work:lifecycle", "work:read"]})
+    monkeypatch.setattr(doctor.served, "required_authorities", lambda *a: {
+        "work.lifecycle.arbitrate": "work:lifecycle", "work.batch.apply": "work:batch"})
     monkeypatch.setattr(doctor.served, "read_records", lambda *a, **k: {
         "repo_id": repo_id, "records": [{"ingest_offset": 1, "record": asdict(record)}],
         "stream_high_water": {record.origin_stream_id: cursor} if cursor is not None else {},

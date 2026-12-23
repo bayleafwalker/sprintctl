@@ -119,7 +119,9 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
     # Schema 29 adds the captured basis to lease acquire, heartbeat, and read
     # results; #2596 also tightens these two existing payload schemas. Every
     # other descriptor remains byte-identical to the attested release.
+    # #2096 adds the optional authorities to the identity read.
     budgeted = {
+        "work.identity.current",
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
     }

@@ -597,7 +597,7 @@ def test_work_identity_current_returns_authenticated_actor(conn):
 
     result = app.invoke("work.identity.current", {}, _context(actor="served-actor"))
 
-    assert result == {"repo_id": "test-repo", "actor": "served-actor"}
+    assert result == {"repo_id": "test-repo", "actor": "served-actor", "authorities": []}
 
 
 def test_served_handoff_uses_shared_bundle_and_authenticated_append_only_record(conn, active_sprint):

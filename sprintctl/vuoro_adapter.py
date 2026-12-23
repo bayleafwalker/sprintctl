@@ -1347,7 +1347,14 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         _object_schema({}),
         _result_schema(
             ("repo_id", "actor"),
-            {"repo_id": {"type": "string"}, "actor": {"type": "string"}},
+            {
+                "repo_id": {"type": "string"},
+                "actor": {"type": "string"},
+                # Absent means unknown, never none (#2096).
+                "authorities": {
+                    "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                },
+            },
         ),
         "work:read",
         "read",

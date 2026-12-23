@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `authority doctor` reports retired records and still judges the stream they are in. Before, one retired record made the whole outbox `outbox-inspection-unavailable`.
+- `authority doctor` checks whether the caller may run `work.lifecycle.arbitrate` and `work.batch.apply` (`command_authorization`). It needs a server that reports the caller's authorities; older servers leave it unknown, so the preflight fails.
+- **Catalog change:** `work.identity.current` returns an optional `authorities` list, the caller's own. No new operation or grant.
+- `authority rollover` works on filesystems without hard links, clears the copy a killed rollover left, and prints the command that moves a differing archive aside. The doctor names leftover copies.
+- A receipt with loose permissions is reported with the `chmod` that fixes it, instead of a traceback. A served or local payload that does not match its digest is a named `authority reconcile` conflict.
+- Directories that authority and producer commands create are exactly `0700`, also under a setgid parent. Existing directories are not changed.
+
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.

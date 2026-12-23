@@ -10,9 +10,13 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
+import errno
 import json
 import os
 from pathlib import Path
+import re
+import shlex
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -210,7 +214,7 @@ def set_authority_command_mode(
 ) -> AuthorityCommandStatus:
     config = AuthorityCommandConfig(mode=mode)
     paths = authority_command_paths(cwd=cwd, repo_root=repo_root)
-    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    outbox.make_private_directory(paths.state_dir)
     paths = _validated_paths(paths.repo_root)
     payload = json.dumps(config.to_dict(), sort_keys=True, indent=2) + "\n"
     fd, temporary_name = tempfile.mkstemp(
@@ -262,21 +266,6 @@ def _terminal_path(paths: AuthorityCommandPaths, event_id: str | UUID) -> Path:
     return path
 
 
-def _make_private_directory(path: Path) -> None:
-    """Create ``path`` as a 0700 directory.
-
-    ``mkdir(mode=0o700)`` is filtered by the umask and inherits S_ISGID from a
-    setgid parent, so the resulting mode is set explicitly. A directory that
-    already exists is left untouched: its permissions are for
-    ``_require_private`` to judge, not for creation to silently repair.
-    """
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        return
-    os.chmod(path, 0o700)
-
-
 def _require_private(path: Path, *, directory: bool) -> None:
     try:
         metadata = path.stat(follow_symlinks=False)
@@ -301,7 +290,9 @@ def _require_private(path: Path, *, directory: bool) -> None:
     if checked_mode != expected_mode:
         raise AuthorityCommandConfigError(
             f"authority state path has unsafe permissions {actual_mode:04o}; "
-            f"expected {expected_mode:04o}: {path}"
+            f"expected {expected_mode:04o}: {path}\n"
+            "Another account may have been able to change it. Check its content, then run:\n"
+            f"    chmod {expected_mode:o} {shlex.quote(str(path))}"
         )
 
 
@@ -333,8 +324,8 @@ def mark_terminal_authority_decision(
     elif quarantine_reason is not None:
         raise AuthorityCommandConfigError("only a quarantined stream may carry a quarantine reason")
     path = _terminal_path(paths, event_id)
-    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _make_private_directory(paths.terminal_dir)
+    outbox.make_private_directory(paths.state_dir)
+    outbox.make_private_directory(paths.terminal_dir)
     _require_private(paths.terminal_dir, directory=True)
     payload_value: dict[str, object] = {
         "event_id": _canonical_event_id(event_id), "outcome": outcome,
@@ -398,6 +389,10 @@ def archive_terminal_authority_outbox(
             raise AuthorityCommandConfigError("the authority stream changed; nothing was archived")
         if verify is not None:
             verify(conn)
+        # The write lock is held, so no other rollover of this stream is using these.
+        for left in interrupted_rollover_copies(paths):
+            if left.stream_id == canonical_stream and left.redundant:
+                left.remove()
         fd, copy_name = tempfile.mkstemp(prefix=f".{archive.name}.", dir=paths.state_dir)
         os.close(fd)
         copy = Path(copy_name)
@@ -409,12 +404,14 @@ def archive_terminal_authority_outbox(
                 "the archive copy does not match the outbox; nothing was changed"
             )
         try:
-            os.link(copy, archive)
+            _publish_archive(copy, archive)
         except FileExistsError:
             if not _is_interrupted_archive(archive, conn):
+                aside = archive.with_name(f"{Path(copy_name).name.lstrip('.')}.old")
                 raise AuthorityCommandConfigError(
                     f"{archive} already exists and differs from the live outbox. Neither file was "
-                    "changed. Move the archive to another name to keep it, then run rollover again."
+                    "changed. Move the archive to another name to keep it, then run rollover "
+                    f"again:\n    mv -n -- {shlex.quote(str(archive))} {shlex.quote(str(aside))}"
                 ) from None
         _write_rollover_manifest(paths, archive, canonical_stream, reason)
         _sync_directory(paths.state_dir)
@@ -427,7 +424,7 @@ def archive_terminal_authority_outbox(
         if not _is_interrupted_archive(archive, copy):
             # An older rollover renamed the live file in the last instant.
             kept = Path(f"{copy_name}.kept.db")
-            os.link(copy, kept)
+            os.replace(copy, kept)
             raise AuthorityCommandConfigError(
                 f"another rollover replaced {archive} at the same moment. "
                 f"Every record of the old stream is in {kept}."
@@ -447,6 +444,108 @@ def archive_terminal_authority_outbox(
         if copy is not None:
             copy.unlink(missing_ok=True)
     return archive
+
+
+def _publish_archive(copy: Path, archive: Path) -> None:
+    """Give the finished copy its archive name, never replacing an existing file.
+
+    A hard link does that in one step.  Some filesystems have none; there the
+    archive is created exclusively and filled.  An interruption then leaves an
+    incomplete archive, which the next run reports as differing, and the live
+    outbox is still complete.
+    """
+    try:
+        os.link(copy, archive)
+        return
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK}:
+            raise
+    fd = os.open(archive, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as target, copy.open("rb") as source:
+        shutil.copyfileobj(source, target)
+        target.flush()
+        os.fsync(target.fileno())
+
+
+@dataclass(frozen=True, slots=True)
+class RolloverCopy:
+    """A hidden working copy that a killed rollover did not remove."""
+
+    path: Path
+    stream_id: str
+    #: Nothing is lost by removing it: the copy was never finished, so that run
+    #: cleared nothing, or the live outbox or the archive holds every record.
+    redundant: bool
+
+    @property
+    def next_command(self) -> str:
+        if self.redundant:
+            names = " ".join(shlex.quote(str(p)) for p in self._files())
+            return f"rm -- {names}"
+        kept = self.path.with_name(f"{self.path.name.lstrip('.')}.kept.db")
+        return f"mv -n -- {shlex.quote(str(self.path))} {shlex.quote(str(kept))}"
+
+    def describe(self) -> str:
+        state = (
+            "holds nothing that is not kept elsewhere" if self.redundant
+            else "may hold the only copy of some records; keep it"
+        )
+        return f"An interrupted rollover left {self.path}. It {state}:\n    {self.next_command}"
+
+    def _files(self) -> list[Path]:
+        journal = Path(f"{self.path}-journal")
+        return [self.path, journal] if journal.exists() else [self.path]
+
+    def remove(self) -> None:
+        for path in self._files():
+            path.unlink(missing_ok=True)
+
+
+_ROLLOVER_COPY = re.compile(
+    r"\.authority-command-outbox\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+    r"\.quarantined\.db\.[a-z0-9_]+"
+)
+
+
+def interrupted_rollover_copies(paths: AuthorityCommandPaths) -> list[RolloverCopy]:
+    """Find working copies left by killed rollovers.  Reads only.
+
+    A rollover that is running now also has one.
+    """
+    found = []
+    try:
+        names = sorted(os.listdir(paths.state_dir))
+    except FileNotFoundError:
+        return []
+    for name in names:
+        match = _ROLLOVER_COPY.fullmatch(name)
+        if match is None:
+            continue
+        path, stream_id = paths.state_dir / name, match[1]
+        archive = paths.state_dir / f"authority-command-outbox.{stream_id}.quarantined.db"
+        records = _records_at_rest(path)
+        redundant = os.access(path, os.R_OK) and (not records or any(
+            records <= _records_at_rest(other, live=other == paths.outbox_path)
+            for other in (archive, paths.outbox_path)
+        ))
+        found.append(RolloverCopy(path, stream_id, redundant))
+    return found
+
+
+def _records_at_rest(path: Path, *, live: bool = False) -> set[tuple]:
+    """Return the records of an outbox file; empty if it is missing or incomplete.
+
+    Only the live outbox can have a write-ahead log.  Other files are opened as
+    immutable, so that looking at one creates nothing beside it.
+    """
+    if not path.is_file() or Path(f"{path}-journal").exists():
+        return set()
+    uri = f"{path.resolve().as_uri()}?mode=ro{'' if live else '&immutable=1'}"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            return {tuple(row) for row in conn.execute("SELECT * FROM outbox_record")}
+    except sqlite3.Error:
+        return set()
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
@@ -569,10 +668,12 @@ __all__ = [
     "AuthorityCommandMode",
     "AuthorityCommandPaths",
     "AuthorityCommandStatus",
+    "RolloverCopy",
     "authority_command_paths",
     "authority_command_status",
     "terminal_authority_outcome",
     "archive_terminal_authority_outbox",
+    "interrupted_rollover_copies",
     "load_authority_command_config",
     "is_terminal_authority_decision",
     "mark_terminal_authority_decision",
