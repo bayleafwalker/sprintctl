@@ -359,6 +359,8 @@ def test_skill_documents_only_cite_commands_that_exist() -> None:
 
 RETIRED_CLAIM_TERMS = re.compile(
     r"claim_token|lease_epoch|claim proof|half-TTL|heartbeat_claim|create_claim|handoff_claim"
+    r"|claim table|claim mutations|zero-claim|live ordinary claim|active ordinary claim"
+    r"|ordinary work\s+claims|refs, claims, deps|describing claim/"
     r"|test_claims\.py|sprintctl claim|`claim (?:start|heartbeat|release|handoff|resume|recover)"
 )
 # Each names a retired term only to say it is retired.
@@ -368,7 +370,8 @@ RETIRED_CLAIM_TERM_NOTICES = {
 
 
 def test_current_docs_do_not_teach_the_retired_claim_model() -> None:
-    paths = [REPO_ROOT / "README.md", REPO_ROOT / "AGENTS.md", REPO_ROOT / "sprintctl.dispatch.json"]
+    paths = [REPO_ROOT / name for name in
+             ("README.md", "AGENTS.md", "sprintctl.dispatch.json", "docs/customization.md")]
     for root in (".agents", "docs/guides", "docs/advanced", "docs/reference", "docs/protocols"):
         paths.extend(sorted((REPO_ROOT / root).rglob("*.md")))
     hits = [
