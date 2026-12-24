@@ -561,7 +561,6 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             payload = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=s,
-                ready_items=ready,
                 now=datetime.now(timezone.utc),
                 m=m,
                 repo_id=(
@@ -644,7 +643,6 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             detailed = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=sprint_row,
-                ready_items=ready,
                 now=now,
                 m=m,
                 repo_id=repo_id,

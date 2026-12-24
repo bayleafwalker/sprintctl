@@ -644,7 +644,9 @@ def test_work_read_context_returns_the_exact_frozen_v1_contract(conn, active_spr
     assert result["contract_version"] == "1"
     assert result["sprint"]["id"] == active_sprint["id"]
     assert result["summary"]["ready"] == 1
-    assert result["next_action"]["kind"] == "start-ready-item"
+    # This identity has no authority to start work.
+    assert result["next_action"]["kind"] == "no-action"
+    assert "missing-authority" in result["next_action"]["reason"]
 
 
 def test_work_read_context_preserves_rejection_through_snapshot(conn):

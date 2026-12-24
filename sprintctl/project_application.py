@@ -502,7 +502,8 @@ class ProjectWorkApplication:
                         arguments.get("sprint_id"), prefer_backlog=True
                     )
                     return context_contract.build_context_contract(
-                        application.store, sprint, now, backend=application.backend
+                        application.store, sprint, now, backend=application.backend,
+                        authorities=getattr(context.identity, "authorities", None),
                     )
 
                 snapshot = self._in_member_snapshot(member, read)

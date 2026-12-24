@@ -53,8 +53,6 @@ class TestCliTableFormatting:
 class TestNextWorkExplainTextFormatting:
     def test_next_work_explain_text_output_snapshot_ready_item(self, runner, conn, active_sprint):
         item_id = _item(conn, active_sprint["id"], "Ready task", track="eng")
-        db.create_event(conn, active_sprint["id"], "a", "decision", work_item_id=item_id,
-                        payload={"summary": "No doc: fits in the title"})
         result = runner.invoke(cli, ["next-work", "--sprint-id", str(active_sprint["id"]), "--explain"])
         assert result.exit_code == 0, result.output
 
@@ -70,6 +68,10 @@ class TestNextWorkExplainTextFormatting:
                 "  Refs:",
                 "    (none — ready items carry no doc refs; see 'item ref add --type doc')",
                 "",
+                "Ready but not admissible for dispatch (1):",
+                f"  #{item_id} Ready task: No doc ref and no 'No doc:' decision is recorded. "
+                f"(missing-governing-artifact, item:{item_id})",
+                "",
                 "Dependency waiting items (0):",
                 "  (none)",
                 "",
@@ -83,11 +85,14 @@ class TestNextWorkExplainTextFormatting:
                 "  (none)",
                 "",
                 "Next action:",
-                f"  [start-ready-item]  Start ready item #{item_id} because it is unblocked and no active reservations are open.",
+                f"  [document-ready-item]  Document ready item #{item_id} before starting it: "
+                "add a doc ref or a 'No doc:' decision note.",
+                "  Reason: Only a document is missing for this item, and no ready item is clear to start.",
                 "",
                 "Recommended commands:",
-                f"  - sprintctl reservation reserve --item-id {item_id} --actor <name> --session-id <session-id> --json",
                 f"  - sprintctl item show --id {item_id}",
+                f"  - sprintctl item ref add --id {item_id} --type doc --url <path-or-url>",
+                f"  - sprintctl item note --id {item_id} --type decision --summary 'No doc: <reason>'",
             ]
         )
         assert result.output == f"{expected}\n"
@@ -128,6 +133,7 @@ class TestNextWorkExplainTextFormatting:
                 "",
                 "Next action:",
                 f"  [unblock-dependent-work]  Resolve blocker #{blocker_id} to unblock item #{blocked_id}.",
+                "  Reason: 1 pending item(s) are waiting on unresolved blockers.",
                 "",
                 "Recommended commands:",
                 f"  - sprintctl item show --id {blocker_id}",

@@ -131,8 +131,22 @@ Not checked, so never a reason: whether a named document exists, the intent and
 basis revision of the work, and anything written only in titles or notes. Unmet
 evidence obligations appear after acceptance, so they say nothing about starting.
 The answer is read without locks, so a claim can still be refused later.
-The suggested next action skips every item whose `dispatch_admissible` is `false`,
-one without a governing document included: that needs shaping first.
+
+### The suggested next action
+
+`next-work --explain`, `usage --context`, `handoff` and `session resume` give the
+same next action for the same caller, and text output prints its reason. Stale
+reservations, active work without a reservation, blockers that can be resolved,
+blocked or stale items and active reservations come first. After those:
+
+1. `start-ready-item`: the first ready item that is not `false`.
+2. `document-ready-item`: the first ready item that lacks only a document. Add a
+   `doc` ref, or a decision note starting `No doc:`. A claim is not refused without
+   one.
+3. `resolve-blocker` or `no-action`: no ready item should be started now. The reason
+   names each ready item with the kinds that speak against it.
+
+`status` suggests a reservation only when the next action does not advise against it.
 
 ### Dispatch holds
 

@@ -20,6 +20,7 @@ pytestmark = PG_MARKS
 
 @pytest.fixture
 def world(store, sprint_id):
+    store = replace(store, connection_factory=_connect)
     return World(pg, store, sprint_id, WorkApplication.postgres(store))
 
 
@@ -81,7 +82,8 @@ def _activate(world, item, tmp_path):
 ])
 def test_stored_claim_refusal_is_a_reason_for_the_route_it_blocks(store, pg_test_scope, tmp_path, refuse, kinds):
     """The reason, the claim and the activation must tell the same story."""
-    scoped = replace(store, repo_id=pg_test_scope("dispatch-refusal"), authority_repo_uuid=None)
+    scoped = replace(store, repo_id=pg_test_scope("dispatch-refusal"), authority_repo_uuid=None,
+                     connection_factory=_connect)
     sprint_id = pg.create_sprint(scoped, "S", "", "2026-01-01", "2026-12-31", "active")
     world = World(pg, scoped, sprint_id, WorkApplication.postgres(scoped))
     item, untouched = world.item("Refused"), world.item("Free")
@@ -103,6 +105,8 @@ def test_stored_claim_refusal_is_a_reason_for_the_route_it_blocks(store, pg_test
     action = world.invoke("work.read.next-work-explain", {"sprint_id": sprint_id},
                           authorities=("work:claim",))["next_action"]
     assert (action["kind"] == "no-action") if refuse is _maintenance else (action["item_id"] == untouched)
+    context = world.invoke("work.read.context", {"sprint_id": sprint_id}, authorities=("work:claim",))
+    assert context["next_action"] == action
     # What the gates themselves do.
     assert _claim_code(world, item) == kinds[0]
     decision = _activate(world, item, tmp_path)
@@ -314,6 +318,18 @@ def test_project_explain_carries_each_repository_explanation(project):  # noqa: 
         for key in ("ready_items", "dependency_waiting_items"):
             assert explained[key] == [{**row, "origin_repo": repo} for row in single[key]]
         assert explained["sprint"] == {**single["sprint"], "origin_repo": repo}
+        assert explained["next_action"] == {**single["next_action"], "origin_repo": repo}
+        assert project.read("work.read.context", repo)["next_action"] == single["next_action"]
+    contexts = project.invoke("work.project.context", {})
+    assert contexts["next_actions"] == [row["next_work"]["next_action"] for row in result["repositories"]]
+    reader = project.context()
+    reader.identity.authorities = frozenset({"work:read", "work:project-read"})
+    actions = project.invoke("work.project.context", {}, reader)["next_actions"]
+    assert actions == [
+        row["next_work"]["next_action"]
+        for row in project.invoke("work.project.next-work-explain", {}, reader)["repositories"]
+    ]
+    assert "missing-authority" in actions[-1]["reason"]
     [gated] = [row for row in result["ready_items"] if row["id"] == item]
     assert [r["summary"] for r in gated["reasons"]] == ["After the cutover"]
     plain = project.invoke("work.project.next-work", {})
@@ -329,3 +345,17 @@ def test_project_explain_with_an_unavailable_member(project):  # noqa: F811
     assert result["summary"]["repositories"] == 3
     assert result["summary"]["repositories_with_sprints"] == 2
     assert result["dispatch_reason"] == "member-unavailable"
+
+
+def test_undocumented_item_is_suggested_only_to_a_caller_whose_route_is_open(world):
+    item = world.item(shaped=False)
+    _unenforced(world, item)
+
+    def action(*authorities):
+        return world.invoke("work.read.next-work-explain", {"sprint_id": world.sprint_id},
+                            authorities=authorities)["next_action"]
+
+    assert action("work:lifecycle")["kind"] == "document-ready-item"
+    assert action("work:claim")["kind"] == "no-action"
+    assert "verification-unsupported" in action("work:claim")["reason"]
+

@@ -214,25 +214,69 @@ class DispatchCases:
         world.clear(item, reason["hold_id"])
         assert world.kinds(item) == ["dispatch-context-required"]
 
-    def test_next_action_never_starts_a_held_item(self, world):
-        held, free = world.item("Held"), world.item("Free")
+    def advice(self, world, **options):
+        """The next action, which every served surface must give in the same words."""
+        arguments = {"sprint_id": world.sprint_id}
+        action = world.invoke("work.read.next-work-explain", arguments, **options)["next_action"]
+        assert world.invoke("work.read.context", arguments, **options)["next_action"] == action
+        assert world.invoke("work.read.handoff", {**arguments, "events_limit": 5}, **options)["next_action"] == action
+        return action
+
+    def test_next_action_prefers_a_clean_item_then_an_undocumented_one(self, world):
+        held, bare, clean = world.item("Held"), world.item("Bare", shaped=False), world.item("Clean")
         world.set(held)
+        assert (self.advice(world)["kind"], self.advice(world)["item_id"]) == ("start-ready-item", clean)
+        world.set(clean)
+        action = self.advice(world)
+        assert (action["kind"], action["item_id"]) == ("document-ready-item", bare)
+        assert f"#{bare}" in action["summary"] and "doc ref" in action["summary"] and "No doc:" in action["summary"]
+        world.set(bare)
+        action = self.advice(world)
+        assert action["kind"] == "no-action"
+        assert action["reason"] == (
+            f"No ready item should be started now: #{held} (do-not-dispatch), "
+            f"#{bare} (do-not-dispatch, missing-governing-artifact), #{clean} (do-not-dispatch)."
+        )
 
-        def action():
-            return world.invoke("work.read.next-work-explain", {"sprint_id": world.sprint_id})["next_action"]
+    def test_next_action_for_one_undocumented_item(self, world):
+        item = world.item(shaped=False)
+        action = self.advice(world)
+        assert (action["kind"], action["item_id"]) == ("document-ready-item", item)
+        commands = world.invoke("work.read.next-work-explain", {"sprint_id": world.sprint_id})["recommended_commands"]
+        assert commands[0].startswith("sprintctl item show --id ") and commands[0].endswith(str(item))
+        assert "item ref add" in commands[1] and "'No doc: <reason>'" in commands[2]
+        # Following either command clears the way.
+        world.api.add_ref(world.store, item, "doc", "docs/plans/work.md", "")
+        assert self.advice(world)["kind"] == "start-ready-item"
 
-        assert (action()["kind"], action()["item_id"]) == ("start-ready-item", free)
-        world.set(free)
-        assert action()["kind"] == "no-action"
-        assert action()["reason"] == f"No ready item can be started, see its reasons: #{held}, #{free}."
+    @pytest.mark.parametrize("shaped, held", [(False, False), (True, False), (True, True)])
+    def test_next_action_beside_a_stopped_item_does_not_call_all_work_waiting(self, world, shaped, held):
+        closed, stopped, ready = world.item("Closed"), world.item("Stopped"), world.item("Ready", shaped=shaped)
+        world.api.add_dep(world.store, closed, stopped)
+        world.api.record_decision(world.store, closed, "withdraw", actor="owner", rationale="No longer needed")
+        if held:
+            world.set(ready)
+        action = self.advice(world)
+        assert "All pending work" not in action["reason"]
+        if held:
+            assert (action["kind"], action["item_id"]) == ("resolve-blocker", stopped)
+            assert f"#{ready} (do-not-dispatch)" in action["reason"]
+        else:
+            assert action["kind"] == ("start-ready-item" if shaped else "document-ready-item")
+            assert action["item_id"] == ready
 
-    @pytest.mark.parametrize("why", ["missing-governing-artifact", "missing-authority"])
-    def test_next_action_never_starts_an_inadmissible_item(self, world, why):
-        item = world.item(shaped=why != "missing-governing-artifact")
-        options = {"authorities": ("work:read",)} if why == "missing-authority" else {}
-        assert world.kinds(item, **options) == [why]
-        action = world.invoke("work.read.next-work-explain", {"sprint_id": world.sprint_id}, **options)["next_action"]
-        assert action["kind"] == "no-action" and f"#{item}" in action["reason"]
+    def test_next_action_is_the_same_when_an_item_is_blocked(self, world):
+        world.item("Ready")
+        blocked = world.item("Blocked")
+        world.api.set_work_item_status(world.store, blocked, "active", "planner")
+        world.api.set_work_item_status(world.store, blocked, "blocked", "planner")
+        assert (self.advice(world)["kind"], self.advice(world)["item_id"]) == ("triage-blocked-item", blocked)
+
+    def test_next_action_without_authority_starts_nothing(self, world):
+        documented, bare = world.item(), world.item(shaped=False)
+        action = self.advice(world, authorities=("work:read",))
+        assert action["kind"] == "no-action"
+        assert f"#{documented} (missing-authority)" in action["reason"] and f"#{bare} (" in action["reason"]
 
     def test_carryover_copies_active_holds_and_the_document_stays_known(self, world):
         item = world.item()

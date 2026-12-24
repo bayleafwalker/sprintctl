@@ -50,6 +50,61 @@ def test_local_commands_set_show_and_clear_a_hold(runner, world):
     assert "Not admissible" not in run("next-work")
 
 
+@pytest.mark.parametrize("case, kind, says", [
+    ("undocumented", "document-ready-item", "Only a document is missing"),
+    ("undocumented-beside-stopped", "document-ready-item", "Only a document is missing"),
+    ("held", "no-action", "(do-not-dispatch)"),
+    ("held-beside-stopped", "resolve-blocker", "(do-not-dispatch)"),
+    ("mixed", "start-ready-item", "Ready work is available now."),
+])
+def test_local_commands_give_one_next_action_with_its_reason(runner, world, case, kind, says):
+    if "undocumented" in case or case == "mixed":
+        world.item("Bare", shaped=False)
+    if case.startswith("held") or case == "mixed":
+        world.set(world.item("Held"))
+    if case == "mixed":
+        clean = world.item("Clean")
+    if case.endswith("stopped"):
+        closed, stopped = world.item("Closed"), world.item("Stopped")
+        world.api.add_dep(world.store, closed, stopped)
+        world.api.record_decision(world.store, closed, "withdraw", actor="owner", rationale="Not needed")
+
+    def run(*args):
+        result = runner.invoke(cli, list(args))
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    surfaces = (("next-work", "--explain"), ("usage", "--context"), ("session", "resume"))
+    actions = [json.loads(run(*surface, "--json"))["next_action"] for surface in surfaces]
+    assert actions[0] == actions[1] == actions[2]
+    [action] = actions[:1]
+    assert action["kind"] == kind and says in action["reason"]
+    assert case != "mixed" or action["item_id"] == clean
+    for surface in surfaces:
+        text = run(*surface)
+        assert f"[{kind}]  {action['summary']}" in text and f"Reason: {action['reason']}" in text
+        if case != "mixed":
+            assert "start-ready-item" not in text
+    status = run("status")
+    assert ("reservation reserve" in status) is (case == "mixed")
+
+
+@_requires_312
+def test_served_commands_print_the_reason_of_the_next_action(served_cli, world):  # noqa: F811
+    world.item("Bare", shaped=False)
+    arguments = {"sprint_id": world.sprint_id}
+    responses = {
+        "read_context": world.invoke("work.read.context", arguments),
+        "read_next_work_explain": world.invoke("work.read.next-work-explain", arguments),
+    }
+    for surface in (("next-work", "--explain"), ("usage", "--context")):
+        text = served_cli(responses, *surface)
+        assert "[document-ready-item]" in text and "Reason: Only a document is missing" in text
+    # A server older than the reason line sends an action without one.
+    older = {**responses["read_context"], "next_action": {"kind": "no-action", "summary": "Nothing."}}
+    assert "Reason:" not in served_cli({"read_context": older}, "usage", "--context")
+
+
 def test_sprint_export_and_import_keep_holds_and_clears(runner, world, tmp_path):
     item = world.item()
     kept, ended = world.set(item, "Kept"), world.set(item, "Ended")

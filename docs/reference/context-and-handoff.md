@@ -94,7 +94,7 @@ Field intent:
 - `active_reservations`: current active reservation slice without secrets
 - `active_unreserved_items`: active items with no live reservation
 - `conflicts`: reservation, unreserved-active-work, and dependency conflicts derived from current sprint state
-- `next_action`: one concise recommendation based on the same conflict/priority rules used by context surfaces
+- `next_action`: the same recommendation as `usage --context`. It can name a blocked or stale item, which `conflicts` here does not list; see [the suggested next action](../guides/project-scope.md#the-suggested-next-action)
 - `recommended_commands`: ordered command bundle aligned with `next_action`; some entries intentionally use placeholders like `<name>` where input is required
 - `recommended_command_bundle`: structured version of `recommended_commands` with ordered `steps`; each step includes `kind`, `command`, `placeholders`, and `is_executable`/`requires_input` flags for automation
 - `projection`: projection-read status (`enabled`, `source`, `fallback_reason`, watermark offset/age, `schema_version`) for how this payload was read

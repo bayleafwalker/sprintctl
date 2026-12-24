@@ -218,6 +218,17 @@ def _without_governing_artifact(backend: Any, store: Any, item_ids: list[int]) -
     return missing
 
 
+def _routes(authorities: Collection[str] | None) -> list[str]:
+    return [
+        operation for operation, needed in START_AUTHORITIES.items()
+        if authorities is None or needed in authorities
+    ]
+
+
+def _open_routes(reasons: list[dict], routes: list[str]) -> list[str]:
+    return [route for route in routes if not any(route in reason["blocks"] for reason in reasons)]
+
+
 def assess(
     backend: Any, store: Any, rows: list[dict], *, authorities: Collection[str] | None = None
 ) -> list[dict]:
@@ -234,10 +245,7 @@ def assess(
         events.setdefault(event["work_item_id"], []).append(event)
     unshaped = _without_governing_artifact(backend, store, item_ids)
     refusals = backend.claim_refusals(store, item_ids)
-    routes = [
-        operation for operation, needed in START_AUTHORITIES.items()
-        if authorities is None or needed in authorities
-    ]
+    routes = _routes(authorities)
     caller = [] if routes else [_reason(
         "missing-authority", "caller",
         f"You have none of {', '.join(START_AUTHORITIES.values())}; starting work needs one.",
@@ -262,9 +270,7 @@ def assess(
             ))
         reasons += caller
         advice = any(not reason["blocks"] for reason in reasons)
-        open_routes = [
-            route for route in routes if not any(route in reason["blocks"] for reason in reasons)
-        ]
+        open_routes = _open_routes(reasons, routes)
         if not advice and open_routes:
             reasons = [*reasons, _reason(
                 "dispatch-context-required", "store",
@@ -284,17 +290,51 @@ def assess(
     return assessed
 
 
-def startable(rows: list[dict]) -> list[dict]:
-    """The assessed items that may be suggested as the next action."""
-    return [row for row in rows if row["dispatch_admissible"] is not False]
+def _lacks_only_a_document(row: Mapping[str, Any], authorities: Collection[str] | None) -> bool:
+    others = [r for r in row["reasons"] if r["kind"] != "missing-governing-artifact"]
+    return all(r["blocks"] for r in others) and bool(_open_routes(others, _routes(authorities)))
 
 
-def name_denied(action: dict, ready: list[dict]) -> dict:
-    """Say so when no ready item can be started, instead of reporting no work."""
-    if action["kind"] != "no-action" or not ready:
-        return action
-    denied = ", ".join(f"#{row['id']}" for row in ready)
-    return {**action, "reason": f"No ready item can be started, see its reasons: {denied}."}
+def suggest_ready(ready: list[dict], authorities: Collection[str] | None) -> dict | None:
+    """The next action on assessed ready items; None when none should be started.
+
+    An item that needs nothing comes before one that only needs a document.
+    """
+    for row in ready:
+        if row["dispatch_admissible"] is not False:
+            return {
+                "kind": "start-ready-item",
+                "summary": f"Start ready item #{row['id']} because it is unblocked and no active reservations are open.",
+                "item_id": row["id"],
+                "reason": "Ready work is available now.",
+            }
+    for row in ready:
+        if _lacks_only_a_document(row, authorities):
+            return {
+                "kind": "document-ready-item",
+                "summary": f"Document ready item #{row['id']} before starting it: "
+                           "add a doc ref or a 'No doc:' decision note.",
+                "item_id": row["id"],
+                "reason": "Only a document is missing for this item, and no ready item is clear to start.",
+            }
+    return None
+
+
+def denied_reason(ready: list[dict]) -> str:
+    """Why none of the ready items is suggested."""
+    named = ", ".join(
+        f"#{row['id']} ({', '.join(dict.fromkeys(reason['kind'] for reason in row['reasons']))})" for row in ready
+    )
+    return f"No ready item should be started now: {named}."
+
+
+def document_commands(item_ref: str) -> list[str]:
+    """What a ``document-ready-item`` action asks for; either of the last two is enough."""
+    return [
+        f"sprintctl item show --id {item_ref}",
+        f"sprintctl item ref add --id {item_ref} --type doc --url <path-or-url>",
+        f"sprintctl item note --id {item_ref} --type decision --summary 'No doc: <reason>'",
+    ]
 
 
 def denial_lines(rows: Iterable[Mapping[str, Any]]) -> list[str]:

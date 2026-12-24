@@ -203,7 +203,10 @@ def build_status(
     served = context.get("backend") == "served"
     candidates = [next_action_command(snapshot.get("next_action") or {}, served=served)]
     candidates += [row["command"] for row in needs if row.get("command")][:2]
-    if free:
+    # The snapshot's next action already weighed these items against starting.
+    if free and (snapshot.get("next_action") or {}).get("kind") not in {
+        "no-action", "document-ready-item", "resolve-blocker"
+    }:
         candidates.append(reserve_command(free[0]["id"], served=served))
     if snapshot["summary"]["total"] == 0:
         candidates.append(f"sprintctl item add --sprint-id {snapshot['sprint']['id']} --track main --title \"...\"")

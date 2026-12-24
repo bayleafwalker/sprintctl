@@ -527,7 +527,7 @@ def test_context_aggregate_uses_a_fresh_snapshot_after_a_reused_connection_read(
 
     assert result["contract_version"] == "1"
     assert result["summary"]["ready"] == 1
-    assert result["next_action"]["kind"] == "start-ready-item"
+    assert result["next_action"]["kind"] == "document-ready-item"
     assert store.conn.info.transaction_status == shared_transaction_status
     store.conn.rollback()
     store.conn.close()
