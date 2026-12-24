@@ -32,6 +32,19 @@ This protocol supersedes `sprintctl.claim-ownership`.
 | Projection | Read surfaces derive from backend rows and events and never include secrets |
 | Liveness | No automatic progress is promised; activity tracking, operator reassignment, or release enables later progress |
 
+## Where the retired claim guarantees went
+
+A claim used to protect item changes. A reservation protects nothing, so each
+guarantee now has another owner:
+
+| Claim-era guarantee | Current owner |
+|---|---|
+| Only the claim holder may change an item | Compare-and-swap on the item or sprint revision: a write based on an outdated revision is refused, whoever sends it |
+| A retried command has one effect | Command identity: the same `event_id` and content returns the first decision; different content under that identity is refused |
+| A retried reserve creates one row | Only `work.reservation.reserve-v1` (key required, stored result replayed). `reservation reserve` is one-shot |
+| A displaced owner cannot finish the work | Item status and terminal decisions, checked under the item's row lock. Exclusive hosted work uses the separate work lease below |
+| A second worker is kept out | Nothing. Overlap is recorded and reported |
+
 ## Linearization candidates
 
 - SQLite reservation creation enters `BEGIN IMMEDIATE` and inserts the
@@ -279,11 +292,14 @@ as a general cross-operation linearizability proof.
 
 ## Schema compatibility
 
-The v0.3 runtime admits exactly the PostgreSQL schema it was built against
-(`MINIMUM_SCHEMA_VERSION == CURRENT_SCHEMA_VERSION`, 16 since S3). A wider window
-would be a false promise: reservation storage only arrived in schema 8, the
-live `claim` relation only disappeared in 10, and the overlap/role correction
-is 12 — a client admitted at 5..11 would pass the handshake and then fail on
-its first reservation call. Migrations are deployment-owned, so the cutover is
-one coordinated migrate-then-deploy step, and rollback is restoring the
-pre-cutover database and runtime together.
+The runtime admits only the PostgreSQL schemas from `MINIMUM_SCHEMA_VERSION` to
+`CURRENT_SCHEMA_VERSION` in `sprintctl/pg_migrations.py`; the
+[schema compatibility reference](../reference/postgres-schema-compatibility.md)
+gives the current range. Every admitted schema has the reservation model in its
+present form: reservation storage arrived in schema 8, the live `claim`
+relation disappeared in 10, and the overlap and role correction is 12.
+Migrations are deployment-owned.
+
+Retired claim rows survive only in `claim_history`, with `claim_token` cleared
+and the other columns, `lease_epoch` included, kept as audit evidence. See the
+[archive boundary](../claim-archive-boundary.md).
