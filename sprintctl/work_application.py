@@ -801,6 +801,7 @@ class WorkApplication:
             "work.validate.item-status-mutation": target._validate_item_status_mutation,
             "work.read.items": target._read_items,
             "work.read.repositories": target._read_repositories,
+            "work.read.write-scope-overlaps": target._read_write_scope_overlaps,
             "work.read.reservations": target._read_reservations,
             "work.read.reservation": target._read_reservation,
             "work.read.context": target._read_context,
@@ -1202,6 +1203,9 @@ class WorkApplication:
             "repo_id": self.repo_id,
             "repositories": [{"repo_id": name} for name in stored if authorizes_repo(name)],
         }
+
+    def _read_write_scope_overlaps(self, _arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+        return self.backend.write_scope_overlaps(self.store, home=self.repo_id)
 
     def _read_context(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         """Return ContextContract v1 from one repeatable-read server snapshot.

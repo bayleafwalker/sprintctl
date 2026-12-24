@@ -42,6 +42,7 @@ ARGUMENT_FREE_READS = (
     "work.read.reservations",
     "work.identity.current",
     "work.read.repositories",
+    "work.read.write-scope-overlaps",
     "work.public.list-v1",
 )
 

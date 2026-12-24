@@ -1,9 +1,11 @@
 """Declared write scope: which repository paths a Release expects to change.
 
 A Release's ``acceptance_contract`` may carry ``write_scope``, a list of
-patterns over repository-relative paths (agentops#2433).  This module owns the
-pattern grammar and the comparison of a diff's paths with it.  It is pure: it
-reads no repository or file system, and no lifecycle transition consults it.
+patterns over repository-relative paths (agentops#2433).  A pattern may start
+with ``<repo-id>//``; without it the pattern belongs to the tracker repository.
+This module owns the pattern grammar, the comparison of a diff's paths with a
+scope and of two scopes with each other.  It is pure: it reads no repository or
+file system, and no lifecycle transition consults it.
 The grammar is documented in ``docs/reference/write-scope.md``.
 
 A contract without ``write_scope`` has an unknown scope, never an empty one.
@@ -12,11 +14,17 @@ A contract without ``write_scope`` has an unknown scope, never an empty one.
 from __future__ import annotations
 
 import fnmatch
+import functools
+import itertools
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from .backend import REPO_ID_PATTERN
 
 MAX_PATTERNS = 256
 MAX_PATTERN_LENGTH = 1024
+#: Overlapping pattern pairs listed for two reservations; all are counted.
+MAX_REPORTED_PAIRS = 20
 #: Shown wherever a stored value is not a scope this module accepts.
 INVALID_STORED = "the stored write_scope is not a valid scope and reads as no declared scope"
 
@@ -35,8 +43,15 @@ def _segments(value: Any, label: str) -> list[str]:
     return segments
 
 
+def _split(pattern: str) -> tuple[str | None, str]:
+    """A normalised pattern's repository, if it names one, and its path pattern."""
+    repository, separator, path = pattern.partition("//")
+    return (repository, path) if separator else (None, pattern)
+
+
 def _normalize_pattern(pattern: Any) -> str:
     label = "write_scope pattern"
+    prefix = ""
     if isinstance(pattern, str):
         if len(pattern) > MAX_PATTERN_LENGTH:
             raise ValueError(f"{label} must be at most {MAX_PATTERN_LENGTH} characters")
@@ -44,15 +59,21 @@ def _normalize_pattern(pattern: Any) -> str:
             pattern.encode("utf-8")
         except UnicodeEncodeError:
             raise ValueError(f"{label} {pattern!r} must be valid UTF-8 text") from None
+        # A second "//" or an empty path fails the segment check below.
+        repository, separator, path = pattern.partition("//")
+        if separator:
+            if not re.fullmatch(REPO_ID_PATTERN, repository):
+                raise ValueError(f"{label} {pattern!r}: '//' must follow a repository id")
+            prefix, pattern = repository + "//", path
         if pattern.startswith("!"):
-            raise ValueError(f"{label} {pattern!r}: exclusions are not supported")
+            raise ValueError(f"{label} {prefix + pattern!r}: exclusions are not supported")
         if "\\" in pattern:
             raise ValueError(f"{label} {pattern!r} must use '/' and has no escapes")
         if pattern.endswith("/"):
             pattern = pattern[:-1]
     if any("**" in segment and segment != "**" for segment in _segments(pattern, label)):
         raise ValueError(f"{label} {pattern!r}: '**' must be a whole path segment")
-    return pattern
+    return prefix + pattern
 
 
 def normalize(patterns: Any) -> list[str]:
@@ -98,7 +119,11 @@ def _covers(pattern: str, path: list[str]) -> bool:
 
 
 def classify(
-    write_scope: list[str] | None, changes: Iterable[Mapping[str, str]]
+    write_scope: list[str] | None,
+    changes: Iterable[Mapping[str, str]],
+    *,
+    repository: str | None = None,
+    home: str | None = None,
 ) -> dict[str, Any]:
     """Split a diff's changed paths into in-scope and collateral ones.
 
@@ -107,6 +132,10 @@ def classify(
     for a rename, whose two paths both count.  A path is compared as the diff
     names it: case-sensitively, and a symlink by its own path, not its target.
     A malformed path raises ``ValueError`` rather than counting as either.
+
+    ``repository`` is the repository the diff is from and ``home`` the tracker
+    repository, which unprefixed patterns belong to.  Give both or neither; a
+    scope that names a repository needs both, else this raises ``ValueError``.
     """
     paths: dict[str, list[str]] = {}
     for change in changes:
@@ -116,13 +145,146 @@ def classify(
             paths[path] = _segments(path, "changed path")
     if write_scope is None:
         return {"declared": False, "in_scope": None, "collateral": None}
-    scope = normalize(write_scope)
+    scope = [_split(pattern) for pattern in normalize(write_scope)]
+    if (repository is None) != (home is None) or (
+        repository is None and any(named is not None for named, _ in scope)
+    ):
+        raise ValueError("comparing this scope needs both the diff's repository and the tracker's")
+    applying = [path for named, path in scope if (named or home) == repository]
     in_scope = {
         path for path, segments in paths.items()
-        if any(_covers(pattern, segments) for pattern in scope)
+        if any(_covers(pattern, segments) for pattern in applying)
     }
     return {
         "declared": True,
         "in_scope": sorted(in_scope),
         "collateral": sorted(set(paths) - in_scope),
     }
+
+
+def _intersects(
+    first: Sequence[str], second: Sequence[str], run: str,
+    take: Callable[[str | None, str | None, int], int | None], accept: int,
+) -> bool:
+    """Whether two wildcard sequences can match one common sequence.
+
+    ``run`` is the token that matches any number of elements, at either level:
+    ``*`` over characters, ``**`` over segments.  ``take`` consumes one element
+    that both current tokens match (None stands for ``run``, which matches any)
+    and returns the new state of the common sequence, or None if there is none.
+    Each (position, position, state) is visited once, so this is polynomial.
+    """
+    todo = [(0, 0, 0)]
+    seen = set(todo)
+    while todo:
+        i, j, state = todo.pop()
+        if i == len(first) and j == len(second) and state == accept:
+            return True
+        a = first[i] if i < len(first) else None
+        b = second[j] if j < len(second) else None
+        following = []
+        if a == run:
+            following.append((i + 1, j, state))
+        if b == run:
+            following.append((i, j + 1, state))
+        if a is not None and b is not None:
+            taken = take(None if a == run else a, None if b == run else b, state)
+            if taken is not None:
+                following.append((i if a == run else i + 1, j if b == run else j + 1, taken))
+        for node in following:
+            if node not in seen:
+                seen.add(node)
+                todo.append(node)
+    return False
+
+
+def _take_character(a: str | None, b: str | None, state: int) -> int | None:
+    # State: 0 nothing yet, 1 ".", 2 "..", 3 a name a path segment may have.
+    a, b = (None if token == "?" else token for token in (a, b))
+    if a is not None and b is not None and a != b:
+        return None
+    # Where both sides accept any character, a letter is always the best choice.
+    return min(state + 1, 3) if (a or b) == "." else 3
+
+
+def _ends_agree(a: str, b: str) -> bool:
+    return all(x == y or "?" in (x, y) for x, y in zip(a, b))
+
+
+@functools.lru_cache(maxsize=65536)
+def _segments_meet(a: str, b: str) -> bool:
+    """Whether some path segment matches both segment patterns."""
+    if not any(token in a + b for token in "*?"):
+        return a == b
+    if "*" in a and "*" in b:
+        # Each star absorbs the other's middle, so only the two ends can clash.
+        return (_ends_agree(a[: a.index("*")], b[: b.index("*")])
+                and _ends_agree(a[::-1][: a[::-1].index("*")], b[::-1][: b[::-1].index("*")]))
+    return _intersects(a, b, "*", _take_character, 3)
+
+
+def _take_segment(a: str | None, b: str | None, state: int) -> int | None:
+    # Every valid segment pattern matches some segment, so ``**`` accepts any.
+    return 1 if a is None or b is None or _segments_meet(a, b) else None
+
+
+def _parts(path_pattern: str) -> list[str]:
+    parts = path_pattern.split("/")
+    # A pattern without a wildcard also covers everything below it.
+    return parts if "*" in path_pattern or "?" in path_pattern else [*parts, "**"]
+
+
+def overlaps(
+    first: list[str], second: list[str], *, first_home: str, second_home: str
+) -> list[list[str]]:
+    """The pattern pairs of two scopes that can match one path in one repository.
+
+    Exact for the pattern grammar: a pair is listed if and only if some path is
+    covered by both.  Each ``home`` is the tracker repository of that scope.
+    """
+    others = [
+        (pattern, named or second_home, _parts(path))
+        for pattern in normalize(second)
+        for named, path in [_split(pattern)]
+    ]
+    found = []
+    for pattern in normalize(first):
+        named, path = _split(pattern)
+        repository, parts = named or first_home, _parts(path)
+        found.extend(
+            [pattern, other] for other, theirs, segments in others
+            if theirs == repository and _intersects(parts, segments, "**", _take_segment, 1)
+        )
+    return found
+
+
+def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str, Any]:
+    """Compare the declared scopes of active execution reservations.
+
+    Each row has ``id``, ``item_id``, ``actor`` and ``acceptance_contract``
+    (the bound Release's, or None without one).  A reservation whose scope is
+    unknown is listed, never treated as overlapping nothing.
+    """
+    compared, unknown = [], []
+    for row in sorted(rows, key=lambda row: row["id"]):
+        holder = {key: row[key] for key in ("id", "item_id", "actor")}
+        contract = row["acceptance_contract"]
+        if contract is None:
+            unknown.append({**holder, "reason": "no-release"})
+            continue
+        scope, warning = declared(contract)
+        if scope is None:
+            unknown.append({**holder, "reason": "invalid-stored-scope" if warning else "none-declared"})
+        else:
+            compared.append((holder, scope))
+    found = []
+    for (a, first), (b, second) in itertools.combinations(compared, 2):
+        pairs = overlaps(first, second, first_home=home, second_home=home)
+        if pairs:
+            found.append({
+                "reservations": [a, b],
+                "same_item": a["item_id"] == b["item_id"],
+                "patterns": pairs[:MAX_REPORTED_PAIRS],
+                "pattern_pairs": len(pairs),
+            })
+    return {"reservations_compared": len(compared), "overlaps": found, "unknown_scope": unknown}

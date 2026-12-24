@@ -21,6 +21,10 @@ LEGACY_DIRECT_REMOTE_MIGRATION_GUIDANCE = (
 )
 
 
+#: A repository id where it prefixes a reference (``repo#12``) or a write_scope pattern.
+REPO_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+
+
 class BackendConfigError(ValueError):
     pass
 
@@ -172,7 +176,7 @@ def parse_scoped_id(value: str | int, *, field: str = "id") -> tuple[str | None,
             f"Error: invalid {field} reference {raw!r}; use a positive integer or repo#id."
         )
     repo_id, identifier = raw.split("#", 1)
-    if not repo_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", repo_id):
+    if not repo_id or not re.fullmatch(REPO_ID_PATTERN, repo_id):
         raise ReferenceParseError(
             f"Error: invalid {field} reference {raw!r}; repository name is malformed."
         )

@@ -19,8 +19,8 @@ it, and no status change or decision depends on it.
   can express it.
 - A later execution reservation without a scope freezes a different Release,
   without the declaration. Read the scope from the Release a decision names.
-- sprintctl does not yet compare the scopes of active reservations, and a scope
-  does not say which repository it belongs to.
+- `reservation overlaps` compares the scopes of active execution reservations.
+  See [Overlapping scopes](#overlapping-scopes).
 
 ## Values stored before scopes were checked
 
@@ -87,10 +87,64 @@ Patterns are relative to the repository root and use `/`.
 - Patterns are stored sorted, without duplicates or trailing slashes, so the
   same scope always gives the same digest.
 
+## Repository prefix
+
+A pattern may start with a repository id and `//`, for example
+`agentops//docs/**`. Without a prefix it belongs to the repository of the
+tracker that stores the Release.
+
+- The id starts with a letter or digit and may hold letters, digits, `.`, `_`
+  and `-`. It is the rule for `repo#id` references.
+- `//` may appear once. An empty id and an empty path are refused.
+  `agentops//**` means the whole repository.
+- The path part follows the rules above and is normalised in the same way. The
+  length limit covers the whole pattern.
+- A scope without a prefix keeps the same bytes and release digest as before.
+- Versions before this one refuse `//`. They read a stored prefixed scope as no
+  declared scope, with the warning. `work.effect.export-proposal-v4` and
+  `work.effect.basis-v2` carry the string unchanged, so upgrade their consumers
+  before using a prefix on work that proposes effects.
+
+## Overlapping scopes
+
+```bash
+sprintctl reservation overlaps
+sprintctl reservation overlaps --json
+```
+
+The report takes every active execution reservation of one tracker repository
+and compares the declared scopes of their Releases. It lists:
+
+- each pair of reservations with patterns that can match a common path in the
+  same repository, with up to 20 pattern pairs and the total count;
+- each reservation whose scope is unknown, with the reason: `none-declared`,
+  `invalid-stored-scope` or `no-release`. It was not compared.
+
+`reservations_compared` counts the reservations with a known scope. An empty
+list is a known scope that overlaps nothing. Two reservations on one item are
+compared and marked `same_item`.
+
+The comparison is exact for the pattern grammar: two patterns are listed if and
+only if some path is covered by both. Served mode reads
+`work.read.write-scope-overlaps`, which needs `work:read`.
+
+The report reads and refuses nothing. Its limits:
+
+- Only reservations of one tracker repository are compared. A reservation in
+  another tracker is not seen, even if its scope names the same repository.
+- Scopes are declarations. Work may change files outside them.
+- Locally, the tracker repository is the current repository identity (marker,
+  `SPRINTCTL_REPO_ID` or directory name).
+
 ## Comparing a diff
 
 `sprintctl.write_scope.classify` splits a diff's paths into `in_scope` and
 `collateral`. Without a declared scope both are null.
+
+Pass `repository`, the repository of the diff, and `home`, the tracker
+repository. A pattern applies when its repository, or `home` if unprefixed,
+equals `repository`. Give both or neither. A scope with a prefix needs both;
+otherwise `classify` raises `ValueError`.
 
 - A rename counts both its old and its new path.
 - A symlink is judged by its own path, not by where it points. A write through

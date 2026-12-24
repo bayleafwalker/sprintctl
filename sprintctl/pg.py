@@ -42,6 +42,7 @@ from . import reservationcore as _reservationcore
 from . import reservation as _reservation
 from . import reservation_policy as _policy
 from . import connection_errors as _connection_errors
+from . import write_scope as _write_scope
 from . import contracts as _contracts
 from . import backlogcore as _backlogcore
 from . import maintaincore as _maintaincore
@@ -5078,6 +5079,19 @@ def list_reservations(store: PgStore, work_item_id: int | None = None, *, active
     with store.conn.cursor() as cur:
         cur.execute("SELECT * FROM reservation WHERE " + " AND ".join(clauses) + " ORDER BY last_activity_at DESC, id DESC", tuple(params))
         return [_reservation.display(row) for row in cur.fetchall()]
+
+
+def write_scope_overlaps(store: PgStore, *, home: str) -> dict:
+    """``write_scope.overlap_report`` over this repository; one query, so one snapshot."""
+    with store.conn.cursor() as cur:
+        cur.execute(
+            "SELECT r.id, r.work_item_id AS item_id, r.actor, w.acceptance_contract FROM reservation r "
+            "LEFT JOIN work_release w ON w.repo_id = r.repo_id AND w.work_item_id = r.work_item_id "
+            "AND w.release_digest = r.release_digest "
+            "WHERE r.repo_id = %s AND r.state = 'active' AND r.role = 'execution'",
+            (store.repo_id,),
+        )
+        return _write_scope.overlap_report(cur.fetchall(), home=home)
 
 
 def list_reservations_by_sprint(store: PgStore, sprint_id: int, *, active_only: bool = True) -> list[dict]:

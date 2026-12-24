@@ -18,7 +18,7 @@ no migration or DDL.
 
 | Surface | Operations | Idempotency |
 | --- | --- | --- |
-| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions`, `work.read.repositories` | key forbidden |
+| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions`, `work.read.repositories`, `work.read.write-scope-overlaps` | key forbidden |
 | Item edit | `work.item.edit` | key forbidden; required `expected_revision` compare-and-swap |
 | Volatile item context | `work.read.item-projection`, `work.validate.item-status-mutation` | read-only, key forbidden; validation is advisory and owner CAS remains final |
 | Reservations | `work.read.reservations`, `work.read.reservation`, `work.reservation.reserve`, `work.reservation.touch`, `work.reservation.reassign`, `work.reservation.release` | reads forbid a key; writes require an envelope key, which does not deduplicate `reserve`: observe current state before retrying it |
@@ -619,6 +619,11 @@ one authorized repository like every other read. An identity without
 per-repository authorization is refused, and the result gives no count or hint
 of repositories left out.
 
+`work.read.write-scope-overlaps` takes no arguments and compares the declared
+[write scopes](write-scope.md#overlapping-scopes) of the repository's active
+execution reservations in one query. It returns no session id or correlation
+reference, and writes nothing.
+
 `work.identity.current` returns the authenticated work actor, the repository
 scope and, when the service knows them, the caller's own `authorities`. Without
 that list they are unknown, not none; a delegated run credential never gets it.
@@ -716,6 +721,7 @@ nothing dual-registers them.
 | authenticated durable-command actor discovery | `work.identity.current` |
 | `sprintctl next-work --json` | `work.read.next-work` |
 | `sprintctl reservation reserve` | `work.reservation.reserve` |
+| `sprintctl reservation overlaps` | `work.read.write-scope-overlaps` |
 | `sprintctl reservation touch/reassign/release` | `work.reservation.touch`, `work.reservation.reassign`, `work.reservation.release` |
 | `sprintctl item status` and `sprintctl sprint status` | `work.lifecycle.arbitrate` |
 | observation upload | `work.evidence.ingest` |

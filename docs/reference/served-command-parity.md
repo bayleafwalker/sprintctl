@@ -19,6 +19,7 @@ store.  `Unavailable` likewise never opens a store: it exits with the stable
 | `next-work` | Served | `work.read.next-work` preserves the list contract; `work.read.next-work-explain` returns the complete atomic explanation contract; with `--project`, `work.project.next-work` and `work.project.next-work-explain`. |
 | `reservation reserve/touch/reassign/release` | Served | `work.reservation.reserve/touch/reassign/release`. Direct operations with no arbitration ledger: `reserve` always commits and returns the conflict set, and `--interrupt-existing` is an explicit takeover rather than an authorization bypass. |
 | `reservation list`, `reservation show` | Served | `work.read.reservations` supports item-scoped inspection; `work.read.reservation` is deliberately non-secret. |
+| `reservation overlaps` | Served | `work.read.write-scope-overlaps`: overlapping declared write scopes of the repository's active execution reservations, and those whose scope is unknown. Read-only. |
 | `item add`, `item note`, `item status`, `event add/list` | Served | Existing catalog routes. |
 | `item unbound` | Served | `work.read.unbound`: items not bound to a decision, in three categories, with done items counted by resolution. |
 | `item impact` | Served | One `work.read.item` per item in the bounded scope, and `work.read.item-decisions` for items declaring `--assumption`. |

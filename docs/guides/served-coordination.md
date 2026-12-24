@@ -69,6 +69,7 @@ IDs.
 | Record terminal outcome | `item decide --id appservice#42 --kind accept --rationale 'Verified result' --evidence <sha256> --json` | `work.decision.record` |
 | Coordinate work visibly | `reservation reserve --item-id appservice#42 --role execution --session-id <session> --json` | `work.reservation.reserve` |
 | Read reservations | `reservation list --all --json`; `reservation show --id 8 --json` | `work.read.reservations`; `work.read.reservation` |
+| Report overlapping write scopes | `reservation overlaps --json` | `work.read.write-scope-overlaps` |
 | Touch/reassign/release reservation | `reservation touch --id 8 --session-id <session> --json`; `reservation reassign --id 8 --session-id <next-session> --json`; `reservation release --id 8 --json` | `work.reservation.touch`; `work.reservation.reassign`; `work.reservation.release` |
 | Inspect maintenance findings | `maintain check --sprint-id 17 --json` | `work.maintain.check` |
 
