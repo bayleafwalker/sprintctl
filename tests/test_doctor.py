@@ -796,3 +796,18 @@ def test_debug_output_still_shows_the_doctors_served_calls(tmp_path, monkeypatch
     monkeypatch.setattr(doctor, "collect_report", report)
     result = runner.invoke(cli, ["doctor"], env={"SPRINTCTL_DEBUG": "1"})
     assert "work.identity.current status=ok" in result.stderr
+
+
+def test_a_later_report_does_not_end_the_process_for_an_earlier_check(tmp_path, monkeypatch, runner):
+    import threading
+
+    release = threading.Event()
+    earlier = threading.Thread(target=release.wait, args=(30,), daemon=True)
+    earlier.start()
+    monkeypatch.setattr(doctor, "_unfinished", [earlier])
+    monkeypatch.setattr(doctor.os, "_exit", lambda code: pytest.fail(f"ended the process with {code}"))
+    try:
+        result = runner.invoke(cli, ["doctor", "--json"], env={"SPRINTCTL_DB": str(tmp_path / "none.db")})
+    finally:
+        release.set()
+    assert json.loads(result.output)["schema_version"] == "sprintctl-doctor/v1"

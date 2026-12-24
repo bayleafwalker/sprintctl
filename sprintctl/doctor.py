@@ -623,6 +623,7 @@ def collect_report(
     cwd: Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    _unfinished.clear()  # Not those of an earlier report in this process.
     cwd = (cwd or Path.cwd()).resolve()
     environ = environ if environ is not None else os.environ
     backend = _backend_facts(cwd, environ)
