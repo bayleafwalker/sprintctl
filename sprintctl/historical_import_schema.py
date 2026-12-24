@@ -136,7 +136,14 @@ def _installed_marker(cur) -> bool:
 
 
 def _orphaned_rows(cur) -> bool:
-    """Imported evidence outlives the store when a restore dropped both store and marker."""
+    """Rows that claim to be imported although no storage backs them.
+
+    A restore may have dropped both store and marker, or an older release,
+    which does not reserve the kind, may have written them. A role that may read
+    only the catalog cannot tell, and must still get a handshake.
+    """
+    if _rows(cur, "SELECT has_table_privilege(to_regclass('evidence_item'),'SELECT')") != [[True]]:
+        return False
     return _rows(
         cur,
         "SELECT EXISTS(SELECT 1 FROM evidence_item "
@@ -144,7 +151,7 @@ def _orphaned_rows(cur) -> bool:
     ) == [[True]]
 
 
-def install_if_provisioned(cur: Any, *, already_at_36: bool = False) -> bool:
+def install_if_provisioned(cur: Any) -> bool:
     """Install the store when this deployment asks for it; return whether it did.
 
     Either role coordinate or an existing namespace is a request, and every
@@ -158,8 +165,9 @@ def install_if_provisioned(cur: Any, *, already_at_36: bool = False) -> bool:
         namespace or os.environ.get(IMPORT_ROLE_ENV) or os.environ.get(RUNTIME_ROLE_ENV)
     ):
         _need(
-            not (already_at_36 and _orphaned_rows(cur)),
-            "imported historical evidence exists without its storage; restore it from backup",
+            not _orphaned_rows(cur),
+            "imported historical evidence exists without its storage; restore it from backup, "
+            "or remove the rows if no import ever ran here",
         )
         return False
     state = inspect_catalog(cur)
@@ -346,7 +354,7 @@ def _absent(cur) -> dict:
     """No store: fine unless this database once had it."""
     return {
         "available": False,
-        "complete": not _installed_marker(cur),
+        "complete": not (_installed_marker(cur) or _orphaned_rows(cur)),
         "catalog_fingerprint": None,
     }
 

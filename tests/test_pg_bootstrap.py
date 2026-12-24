@@ -92,6 +92,8 @@ class _SchemaCursor:
             return [(False,)]
         if "FROM evidence_item WHERE kind='historical-source/v1'" in self._query:
             return [(False,)]
+        if "has_table_privilege(to_regclass('evidence_item')" in self._query:
+            return [(True,)]
         if "FROM pg_namespace WHERE nspname='work_evidence'" in self._query:
             return []
         # Schema 14 folds retired capability receipts; this fake holds none.
