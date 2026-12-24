@@ -127,7 +127,7 @@ def test_remote_schema_connection_error_redacts_credentials(
 
     assert result.exit_code != 0
     assert "do-not-print" not in result.output
-    assert "<redacted SPRINTCTL_URL>" in result.output
+    assert "could not connect to PostgreSQL" in result.output
 
 
 def test_remote_schema_migrate_explicit_predecessor_target(tmp_path, monkeypatch, runner):

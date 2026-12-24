@@ -214,7 +214,8 @@ class TestMigrateToRemoteCliDryRun:
             "--repo-id", "wrong-repo-id",
         ])
         assert result.exit_code != 0
-        assert "wrong-repo-id" in result.output or "mismatch" in result.output.lower()
+        assert "--repo-id does not match" in result.output
+        assert "wrong-repo-id" not in result.output
 
 
 class TestFreezeArtifacts:

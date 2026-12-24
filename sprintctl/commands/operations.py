@@ -1827,10 +1827,13 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         native_pending = None
         native_status_error = "native-evidence-status-unavailable"
     try:
-        reserve_pending = _reserve_intake.status(rollout_paths.outbox_path)["pending_reserve_request_ids"]
+        reserve_state = _reserve_intake.status(rollout_paths.outbox_path)
+        reserve_pending = reserve_state["pending_reserve_request_ids"]
+        reserve_warnings = reserve_state.get("reserve_warnings", [])
         reserve_status_error = None
     except (ValueError, OSError, sqlite3.Error):
         reserve_pending = None
+        reserve_warnings = []
         reserve_status_error = "native-reserve-status-unavailable"
     try:
         proposal_pending = _proposal_intake.status(rollout_paths.outbox_path)["pending_proposal_request_ids"]
@@ -1871,6 +1874,8 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         payload["stream_blocked"] = True
     if native_status_error is not None:
         payload["native_evidence_status_error"] = native_status_error
+    if reserve_warnings:
+        payload["reserve_warnings"] = reserve_warnings
     if reserve_status_error is not None:
         payload["native_reserve_status_error"] = reserve_status_error
     if proposal_status_error is not None:
@@ -1892,6 +1897,7 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
             click.echo("Native reserve pending status is unavailable; do not infer absorption.", err=True)
         if reserve_pending:
             click.echo(f"{len(reserve_pending)} native reserve requests pending; use authority reserve-sync.", err=True)
+        _echo_reserve_warnings(reserve_warnings)
         if proposal_status_error is not None:
             click.echo("Native proposal pending status is unavailable; do not infer absorption.", err=True)
         if proposal_pending:
@@ -1909,6 +1915,11 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         click.echo(f"Error: authority sync stopped before the end of the outbox.\n{blocked_message}", err=True)
     if blocked_message is not None or foreign:
         sys.exit(1)
+
+
+def _echo_reserve_warnings(warnings: list[dict]) -> None:
+    for entry in warnings:
+        click.echo(f"Warning: reserve request {entry['request_id']}: {entry['warning']}", err=True)
 
 
 @authority_commands.command("reserve-queue")
@@ -1935,6 +1946,7 @@ def reserve_status():
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException("native reserve status unavailable") from exc
     click.echo(json.dumps(result, indent=2))
+    _echo_reserve_warnings(result.get("reserve_warnings", []))
 
 
 @authority_commands.command("reserve-sync")
@@ -1953,6 +1965,7 @@ def reserve_sync(obj):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(result, indent=2))
+    _echo_reserve_warnings(result.get("reserve_warnings", []))
     if result["pending_reserve_request_ids"]:
         raise click.ClickException("native reserve remains pending; inspect exact retry or owner reconciliation")
 
@@ -2080,34 +2093,12 @@ def authority_sync(obj, batch_size: int, as_json: bool) -> None:
 @click.option("--json", "as_json", is_flag=True, default=False)
 @click.pass_obj
 def sync_cmd(obj, batch_size: int, as_json: bool) -> None:
-    """Synchronize durable local observations and pull projections."""
-    store, _m = _get_store(obj)
-    if obj["backend_config"].mode != "remote":
-        raise click.ClickException("normal synchronization requires a remote sprintctl backend")
-    try:
-        paths = _sync.repository_sync_paths(cwd=Path.cwd())
-        result = _sync.synchronize_repository(
-            store,
-            outbox_path=paths.outbox_path,
-            projection_path=paths.projection_path,
-            batch_size=batch_size,
-        )
-    except (TypeError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    payload = {
-        "uploaded": len(result.uploaded),
-        "duplicates": sum(outcome.duplicate for outcome in result.uploaded),
-        "applied_count": result.applied_count,
-        "watermark": result.watermark.ingest_offset,
-        "decision_applied_count": result.decision_applied_count,
-    }
-    if result.release_harvest is not None:
-        payload["release_trailers"] = result.release_harvest.to_dict()
-    click.echo(json.dumps(payload, indent=2) if as_json else (
-        f"Synchronized {payload['uploaded']} records; watermark {payload['watermark']}."
-    ))
-    if not as_json and result.release_harvest is not None:
-        _echo_release_harvest(result.release_harvest)
+    """Retired with the direct PostgreSQL client; use `authority sync`."""
+    _get_store(obj)
+    raise click.ClickException(
+        "sync used the retired direct PostgreSQL client and has no local route; "
+        "in served mode run `sprintctl authority sync`"
+    )
 
 
 def _echo_release_harvest(harvest) -> None:
@@ -2140,8 +2131,8 @@ def projection_reads_group() -> None:
     """Operate the opt-in, guarded projection-backed read path.
 
     When enabled, some CLI read surfaces (currently `item show`'s event
-    history) are served from the cached projection populated by
-    `sprintctl sync` instead of backend, with explicit freshness
+    history) are served from an existing cached projection
+    instead of backend, with explicit freshness
     disclosure and automatic fallback to backend whenever the cache is
     missing, stale, on an old schema, or never synchronized. Disabling this
     (or leaving it disabled, the default) returns all reads to the current

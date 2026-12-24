@@ -487,9 +487,9 @@ default). A claim naming `ttl_seconds` is `invalid-arguments` (422).
   already pinned under it never settles from the holder's report: its
   report waits, and the next decision on the item ends the wait (an
   `accept` closes the item) while the report is stamped
-  `decided-accept-unverified` or `decided-<kind>`, never `settled`. Only the
-  Python `reserve(acceptance_contract=...)` path can write a non-default
-  contract; without one, every item is `checked`. There is no `parked` lease state: a worker that is denied
+  `decided-accept-unverified` or `decided-<kind>`, never `settled`. Only a
+  reservation made with an explicit acceptance contract can write a
+  non-default one; without one, every item is `checked`. There is no `parked` lease state: a worker that is denied
   reports `failed` with `disposition: "parked"`, which parks the work, not
   the lease (`work.lease.report-outcome-v1`).
 - `work.lease.read-v1` returns the item's current lease (with `stale` as of

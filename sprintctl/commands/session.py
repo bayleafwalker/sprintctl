@@ -104,8 +104,8 @@ def handoff_cmd(obj, sprint_id, output_path, events_limit, fmt, dry_run) -> None
             _served.handoff_record(config.served_profile, repo_id=config.repo_id,
                 sprint_id=sid, bundle=bundle)
         except Exception as error:
-            click.echo(f"Handoff bundle written, but served recording is unconfirmed: {error}", err=True)
-            raise click.exceptions.Exit(1) from error
+            click.echo(f"Handoff bundle written, but served recording is unconfirmed: {_served_failure_detail(error)}", err=True)
+            raise click.exceptions.Exit(1) from None
         if dest != "-":
             click.echo(f"Handoff bundle for sprint #{sid} written to {dest}")
         return
@@ -563,11 +563,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 sprint=s,
                 now=datetime.now(timezone.utc),
                 m=m,
-                repo_id=(
-                    obj["backend_config"].repo_id
-                    if obj["backend_config"].mode == "remote"
-                    else None
-                ),
+                repo_id=None,
             )
             payload["projection"] = projection_status
         # Interrupted items surface here too (2450-S6c, agentops#2475): a plain
@@ -1221,7 +1217,7 @@ def migrate_to_remote_cmd(
 
     if repo_id_assert is not None and repo_id_assert != repo_id:
         click.echo(
-            f"Error: --repo-id='{repo_id_assert}' does not match path-derived repo_id='{repo_id}'.",
+            f"Error: --repo-id does not match path-derived repo_id='{repo_id}'.",
             err=True,
         )
         sys.exit(1)
@@ -1259,7 +1255,7 @@ def migrate_to_remote_cmd(
         pg_store = _pg.get_connection(url)
         _pg.init_db(pg_store)
     except Exception as e:
-        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {e}", err=True)
+        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
 
     # Check for existing pg data
@@ -1434,12 +1430,12 @@ def remote_backfill_cmd(
     try:
         source_store = _pg.get_connection(source_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to --source-url: {e}", err=True)
+        click.echo(f"Error: could not connect to --source-url: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
     try:
         dest_store = _pg.get_connection(dest_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to destination Postgres: {e}", err=True)
+        click.echo(f"Error: could not connect to destination Postgres: {_redacted_postgres_error(e)}", err=True)
         source_store.conn.close()
         sys.exit(1)
 

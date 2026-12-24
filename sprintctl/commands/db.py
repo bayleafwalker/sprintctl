@@ -114,7 +114,7 @@ def db_recover_from_remote(output_path: str, run_verify: bool) -> None:
     try:
         store = _pg.get_connection(config.url)
     except Exception as exc:
-        detail = cli_support._redacted_postgres_error(exc, config.url)
+        detail = cli_support._redacted_postgres_error(exc)
         click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {detail}", err=True)
         sys.exit(1)
     try:

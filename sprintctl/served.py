@@ -36,6 +36,10 @@ from .vuoro_credentials import (
 )
 
 
+class ServedRequestError(ValueError):
+    """A request this package refuses to send; its text is written for the operator."""
+
+
 def _client_profile(served_profile: ServedProfile) -> Any:
     from vuoro_client import Profile
 
@@ -537,7 +541,7 @@ def item_create(
     }
     if require_review:
         if idempotency_key is None:
-            raise ValueError("review-gated task creation requires an idempotency key")
+            raise ServedRequestError("review-gated task creation requires an idempotency key")
         arguments["require_review"] = True
     if idempotency_key is None:
         return asyncio.run(_invoke_operation(
@@ -978,7 +982,7 @@ def invoke_agent_operation(
 ) -> Any:
     """Invoke one operation of :data:`AGENT_OPERATIONS` and return its result."""
     if operation not in AGENT_OPERATIONS:
-        raise ValueError(f"unsupported agent operation: {operation}")
+        raise ServedRequestError(f"unsupported agent operation: {operation}")
     return asyncio.run(_invoke_operation(served_profile, operation, arguments, repo_id=repo_id))
 
 
@@ -987,7 +991,7 @@ def native_evidence_invoke(
 ) -> Any:
     """Invoke only the two operations used by the typed evidence carrier."""
     if operation not in {"work.run.resolve-v1", "work.evidence.append-v1"}:
-        raise ValueError("unsupported native evidence intake operation")
+        raise ServedRequestError("unsupported native evidence intake operation")
     return asyncio.run(_invoke_operation(served_profile, operation, arguments, repo_id=repo_id))
 
 
@@ -1006,16 +1010,16 @@ def native_reserve_invoker(served_profile: ServedProfile, *, repo_id: str):
     def pinned(ref):
         nonlocal snapshot
         if ref != credential_ref:
-            raise ValueError("reserve credential reference changed during sync")
+            raise ServedRequestError("reserve credential reference changed during sync")
         if snapshot is unresolved:
             snapshot = base_resolver(ref)
         return snapshot
 
     def invoke(operation, arguments, key):
         if operation not in {"work.run.resolve-v1", "work.reservation.reserve-v1", "work.read.release"}:
-            raise ValueError("unsupported native reserve intake operation")
+            raise ServedRequestError("unsupported native reserve intake operation")
         if (operation == "work.reservation.reserve-v1") != (key is not None):
-            raise ValueError("only native reserve may carry the captured envelope key")
+            raise ServedRequestError("only native reserve may carry the captured envelope key")
         kwargs = {"repo_id": repo_id}
         if key is not None:
             kwargs["idempotency_key"] = key
@@ -1035,14 +1039,14 @@ def native_evidence_invoker(served_profile: ServedProfile, *, repo_id: str):
     def pinned(ref):
         nonlocal snapshot
         if ref != credential_ref:
-            raise ValueError("evidence credential reference changed during sync")
+            raise ServedRequestError("evidence credential reference changed during sync")
         if snapshot is unresolved:
             snapshot = base_resolver(ref)
         return snapshot
 
     def invoke(operation, arguments):
         if operation not in {"work.run.resolve-v1", "work.evidence.append-v1"}:
-            raise ValueError("unsupported native evidence intake operation")
+            raise ServedRequestError("unsupported native evidence intake operation")
         return asyncio.run(_invoke_operation(served_profile, operation, arguments,
             repo_id=repo_id, _credential_resolver=pinned))
 
@@ -1058,14 +1062,14 @@ def native_proposal_invoker(served_profile: ServedProfile, *, repo_id: str):
     def pinned(ref):
         nonlocal snapshot
         if ref != credential_ref:
-            raise ValueError("proposal credential reference changed during sync")
+            raise ServedRequestError("proposal credential reference changed during sync")
         if snapshot is unresolved:
             snapshot = base_resolver(ref)
         return snapshot
 
     def invoke(operation, arguments):
         if operation not in {"work.run.resolve-v1", "work.effect.propose-v1", "work.effect.propose-bound-v1"}:
-            raise ValueError("unsupported native proposal intake operation")
+            raise ServedRequestError("unsupported native proposal intake operation")
         return asyncio.run(_invoke_operation(served_profile, operation, arguments,
             repo_id=repo_id, _credential_resolver=pinned))
 
