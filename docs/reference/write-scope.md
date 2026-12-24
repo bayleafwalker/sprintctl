@@ -28,8 +28,9 @@ Older versions stored any value under `write_scope`. A stored value that is not
 a valid scope reads as no declared scope, with a warning: `item show`,
 `reservation show`, `authority reserve-status`, `authority reserve-sync` and
 `authority sync` print it, and their JSON has `warnings` or `reserve_warnings`.
-Every operation on such a Release keeps working. Its stored bytes and digest are
-never changed. Only new Releases and new requests are checked strictly.
+Such a Release can still be claimed, completed, accepted, archived and restored.
+Its effects follow the table below. Its stored bytes and digest are never
+changed. Only new Releases and new requests are checked strictly.
 
 An offline reserve request that still holds an invalid scope is refused by the
 server and stays pending. It does not hold back the other requests.
@@ -56,8 +57,11 @@ basis v2 is basis v1, with a new `schema` value and these Release fields:
   declared.
 - `warnings`: says when the stored value is not a valid scope.
 
+Both new versions still refuse a stored value that holds a decimal number or an
+integer above 2^53, because it has no exact JSON form.
+
 **Upgrade order.** Upgrade the server, then every consumer that reads proposal
-exports or effect bases (for Vuoro, the protected reconciler), and only then
+exports or effect bases, and only then
 declare a scope on work that proposes effects. A consumer still on the older
 versions refuses such an effect. Work without a scope needs no consumer change.
 

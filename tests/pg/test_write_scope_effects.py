@@ -16,6 +16,7 @@ from tests.test_native_reserve_intake import capture, capture_as_before
 from tests.test_write_scope import STORED_INVALID, _reserve_as_before
 
 pytestmark = PG_MARKS
+EXPORT_V2 = "work.effect.export-proposal-v2"
 BASIS, BASIS_V2 = "work.effect.basis-v1", "work.effect.basis-v2"
 EXPORT, EXPORT_V4 = "work.effect.export-proposal-v3", "work.effect.export-proposal-v4"
 
@@ -59,6 +60,8 @@ def test_a_declared_scope_goes_through_export_accept_and_basis(store, required):
     ref = None
     if required:
         ref, _, _ = receipt(store, intent, pg.current_release(store, item))
+    for closed in (EXPORT_V2, EXPORT):
+        assert _refused(lambda: _read(store, closed, intent)) == "proposal-export-unsupported-contract"
     exported = _read(store, EXPORT_V4, intent)
     assert exported["schema"] == "sprintctl-effect-proposal-export/v4"
     assert accept(_app(store), intent, ref)["state"] == "accepted"
@@ -171,3 +174,15 @@ def test_an_old_invalid_request_is_refused_and_the_next_one_confirmed(store, tmp
     item = request["arguments"]["item_id"]
     assert [r["acceptance_contract"].get("write_scope") for r in pg.list_releases(store, item)].count("src") == 0
     assert len(pg.list_reservations(store, item)) == 2
+
+
+def test_an_ordinary_refusal_still_holds_back_the_later_requests(store, tmp_path, pg_test_scope):
+    store, app, ctx, binding, path, request = carrier(store, tmp_path, pg_test_scope)
+    unknown = {**request, "arguments": {**request["arguments"], "item_id": 2**31 - 1}}
+    first = capture(path, unknown, binding)
+    second = capture(path, {**request, "idempotency_key": "later-key"}, binding)
+    result = sync(path, binding, invoke(app, ctx))
+    assert [(row["request_id"], row["phase"]) for row in result["reserve_attempts"]] == [
+        (first["request_id"], "rejected")]
+    assert result["pending_reserve_request_ids"] == [first["request_id"], second["request_id"]]
+    assert pg.list_reservations(store, request["arguments"]["item_id"]) == []
