@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 from .effect_intent import AUTHORITY_MARK_APPLIED
 from . import releases
+from .contracts import ATTEMPT_EXPIRED_EVENT_TYPE as EXPIRED_EVENT_TYPE
 
 AUTHORITY = AUTHORITY_MARK_APPLIED
 OPERATION_OPEN = "work.effect.attempt-open-v1"
@@ -26,8 +27,6 @@ OPERATION_AUTHORITIES = {operation: AUTHORITY for operation in (
 )}
 #: Longest and default lifetime of an authorization, on the owner's clock.
 MAX_TTL_SECONDS = 24 * 60 * 60
-#: Item event that keeps each refused redemption of an expired authorization.
-EXPIRED_EVENT_TYPE = "effect-attempt-redeem-expired"
 TARGET_SCHEMA = "sprintctl-effect-attempt-target/v1"
 EVENT_KINDS = (
     "attempt_authorization_accepted",

@@ -21,6 +21,9 @@ SESSION_CAPSULE_RECORDED_EVENT_TYPE = "session-capsule.recorded"
 ITEM_DECIDED_EVENT_TYPE = _decisions.ITEM_DECIDED_EVENT_TYPE
 ITEM_DECIDED_IMPORTED_EVENT_TYPE = "item-decided-imported"
 ITEM_EDITED_IMPORTED_EVENT_TYPE = "item-edited-imported"
+#: The owner's record of a refused redemption of an expired authorization.
+ATTEMPT_EXPIRED_EVENT_TYPE = "effect-attempt-redeem-expired"
+ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE = "effect-attempt-redeem-expired-imported"
 # Request-scoped fields of an ``item-decided`` event.  They name a decision
 # row and a request of the source database, so imported history drops them.
 _ITEM_DECIDED_SOURCE_ONLY_FIELDS = ("idempotency_key", "decision_id")
@@ -34,6 +37,7 @@ _IMPORT_ONLY_EVENT_TYPES = {
     SPRINT_CLOSE_BOUNDARY_IMPORTED_EVENT_TYPE,
     ITEM_DECIDED_IMPORTED_EVENT_TYPE,
     ITEM_EDITED_IMPORTED_EVENT_TYPE,
+    ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE,
 }
 
 # A generic event is a note: it can describe a decision but never be one.
@@ -731,6 +735,11 @@ def canonicalize_event_payload(event_type: str, payload: Mapping[str, Any] | Non
             payload,
             original_event_type=ITEM_EDITED_EVENT_TYPE,
         )
+    if event_type == ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE:
+        return _canonicalize_imported_typed_event_payload(
+            payload,
+            original_event_type=ATTEMPT_EXPIRED_EVENT_TYPE,
+        )
     # Retired capability-receipt history is carried verbatim; writing a new
     # one is refused by require_generic_event_write_allowed.
     return dict(payload or {})
@@ -753,6 +762,11 @@ def require_generic_event_write_allowed(event_type: str) -> None:
         raise ValueError(
             "work.parked is reserved; it is recorded by a failed outcome report "
             "with disposition=parked"
+        )
+    if event_type == ATTEMPT_EXPIRED_EVENT_TYPE:
+        raise ValueError(
+            f"{event_type} is reserved; it is recorded when an expired attempt "
+            "authorization is redeemed"
         )
     if event_type == SPRINT_CLOSE_BOUNDARY_EVENT_TYPE:
         raise ValueError(
@@ -789,7 +803,8 @@ def requires_archive_import_handling(event_type: str, *, demote_item_edits: bool
     ``demote_item_edits`` is for sprint import, which creates new items: the
     source's ``item-edited`` events describe edits of a different item, so
     they are kept as history instead of counting toward the new item's edit
-    revision.  Whole-repository transfers keep them, because they carry the
+    revision.  The same goes for refused redemptions, whose authorizations stay
+    in the source database.  Whole-repository transfers keep them, because they carry the
     item they belong to.
     """
     types = {
@@ -798,9 +813,10 @@ def requires_archive_import_handling(event_type: str, *, demote_item_edits: bool
         ITEM_DECIDED_EVENT_TYPE,
         ITEM_DECIDED_IMPORTED_EVENT_TYPE,
         ITEM_EDITED_IMPORTED_EVENT_TYPE,
+        ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE,
     }
     if demote_item_edits:
-        types.add(ITEM_EDITED_EVENT_TYPE)
+        types |= {ITEM_EDITED_EVENT_TYPE, ATTEMPT_EXPIRED_EVENT_TYPE}
     return event_type in types
 
 
@@ -824,6 +840,7 @@ def canonicalize_event_for_archive_import(
     }
     if demote_item_edits:
         imported_types[ITEM_EDITED_EVENT_TYPE] = ITEM_EDITED_IMPORTED_EVENT_TYPE
+        imported_types[ATTEMPT_EXPIRED_EVENT_TYPE] = ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE
     imported_type = imported_types.get(event_type)
     if imported_type is None:
         return event_type, canonical_payload

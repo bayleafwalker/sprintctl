@@ -3,6 +3,9 @@
 A gateway principal is ``<issuer>:<subject>:<epoch>``. A new epoch replaces the
 credentials of the same subject, so rules such as "nobody approves their own
 work" compare issuer and subject only.
+
+Reviews of outcome reports use an older rule that drops the last part whatever
+it is. The two agree on every gateway principal.
 """
 from __future__ import annotations
 

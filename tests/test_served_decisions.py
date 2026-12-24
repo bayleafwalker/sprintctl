@@ -851,9 +851,39 @@ def test_import_refuses_reserved_events_before_writing_anything(
         target.close()
 
 
+def test_import_keeps_a_refused_redemption_as_history(runner, conn, tmp_path, monkeypatch):
+    item_id = _sqlite_item(conn)
+    sprint_id = db.get_work_item(conn, item_id)["sprint_id"]
+    exported = _export(runner, sprint_id, tmp_path / "sprint.json")
+    exported["events"].append({
+        "id": 999_999, "sprint_id": sprint_id, "work_item_id": item_id, "source_type": "system",
+        "actor": "x", "event_type": "effect-attempt-redeem-expired",
+        "payload": json.dumps({"refusal": "effect-attempt-expired"}), "created_at": "2026-12-24T00:00:00Z",
+    })
+    for n in (1, 2):  # an import of an import changes nothing further
+        path = tmp_path / f"round-{n}.json"
+        path.write_text(json.dumps(exported))
+        monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / f"fresh-{n}.db"))
+        result = runner.invoke(cli, ["import", "--file", str(path)])
+        assert result.exit_code == 0, result.output
+        target = db.get_connection(tmp_path / f"fresh-{n}.db")
+        try:
+            [row] = target.execute(
+                "SELECT event_type, payload FROM event WHERE event_type LIKE 'effect-attempt%'").fetchall()
+            [sprint] = target.execute("SELECT id FROM sprint").fetchall()
+        finally:
+            target.close()
+        assert row["event_type"] == "effect-attempt-redeem-expired-imported"
+        payload = json.loads(row["payload"])
+        assert payload["source_payload"] == {"refusal": "effect-attempt-expired"}
+        assert payload["source_event_type"] == "effect-attempt-redeem-expired"
+        exported = _export(runner, sprint["id"], tmp_path / f"again-{n}.json")
+
+
 def test_decision_history_types_cannot_be_written_generically(conn):
     item_id = _sqlite_item(conn)
     sprint_id = db.get_work_item(conn, item_id)["sprint_id"]
-    for event_type in ("item-decided", "item-decided-imported", "item-edited-imported"):
+    for event_type in ("item-decided", "item-decided-imported", "item-edited-imported",
+                       "effect-attempt-redeem-expired", "effect-attempt-redeem-expired-imported"):
         with pytest.raises(ValueError, match="reserved"):
             db.create_event(conn, sprint_id, "x", event_type, work_item_id=item_id, payload={})

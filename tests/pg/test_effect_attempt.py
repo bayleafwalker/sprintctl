@@ -569,6 +569,18 @@ def test_expired_redemption_is_refused_recorded_and_the_authorization_can_be_sea
     assert exc.value.code == "effect-attempt-already-consumed" and len(_expired_events(store, item)) == 2
 
 
+def test_a_clock_that_steps_back_cannot_redeem_without_the_basis_check(attempts_store, monkeypatch):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 600)
+    _edit(pg, store, item, "changed, so the basis check would refuse")
+    answers = [True, False]
+    monkeypatch.setattr(effect_attempt_pg, "_expired", lambda cur, attempt: answers.pop(0) if answers else False)
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+    assert exc.value.code == "effect-attempt-expired"
+    assert current(store, consume)["state"] == "accepted" and len(_expired_events(store, item)) == 1
+
+
 def test_expired_redemption_with_another_digest_or_identity_records_nothing(attempts_store, monkeypatch):
     store = attempts_store
     item, _, _, consume = _open_with_ttl(store, 600)

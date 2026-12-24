@@ -187,15 +187,17 @@ def consume_in_transaction(cur: Any, store: Any, arguments: dict,
     observed = _owned(cur, store, arguments["attempt_id"], binding)
     intent = _intent_locked(cur, store, observed["intent_id"], binding["workspace_id"])
     # An expired authorization is refused as expired even if its basis changed too.
-    if redeem and not _expired(cur, observed):
+    expired = redeem and _expired(cur, observed)
+    if redeem and not expired:
         _permission_guard(cur, store, intent, int(observed["intent_revision"]), observed["canonical_intent_digest"],
                           observed["expected_revision"], observed["release_digest"])
     attempt = _owned(cur, store, arguments["attempt_id"], binding, lock=True)
     _authorization_guard(attempt, arguments["authorization_digest"])
     if attempt["state"] != "accepted":
         _refuse("effect-attempt-already-consumed", "attempt authorization was already redeemed or sealed")
-    # Read the clock again: the locks above may have been waited for.
-    if redeem and _expired(cur, attempt):
+    # Read the clock again: the locks above may have been waited for. The first
+    # answer stands if the clock went back, because the basis was not checked.
+    if expired or (redeem and _expired(cur, attempt)):
         return _record_expired(cur, store, attempt, binding)
     state, column, kind = ("redeemed", "redeemed_at", "invocation_authorization_redeemed") if redeem else (
         "sealed_unused", "sealed_at", "attempt_closed_without_redemption")
