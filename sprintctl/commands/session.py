@@ -60,6 +60,20 @@ def _echo_handoff_plan(sid, dest, content, target) -> None:
     click.echo("nothing written, nothing recorded")
 
 
+def _local_read_failure(path, exc: sqlite3.Error) -> click.ClickException:
+    """A fixed reason; SQLite's own text can quote the file or a statement."""
+    text = str(exc)
+    reason = next((reason for part, reason in (
+        ("not a database", "the file is not a SQLite database"),
+        ("malformed", "the file is damaged"),
+        ("locked", "another process has locked it"),
+        ("no such", "a table or column is missing"),
+        ("readonly", "its directory is read-only, and SQLite needs a -shm file there to read a database in WAL mode"),
+        ("unable to open", "the file cannot be opened"),
+    ) if part in text), "the read failed")
+    return click.ClickException(f"cannot read the local database at {path}: {reason} ({type(exc).__name__})")
+
+
 def _open_local_read_only(obj) -> sqlite3.Connection:
     """The local store in one read transaction, on a connection that cannot write.
 
@@ -78,8 +92,12 @@ def _open_local_read_only(obj) -> sqlite3.Connection:
         conn.execute("BEGIN")
         row = conn.execute("SELECT version FROM schema_version").fetchone()
     except sqlite3.Error as exc:
-        raise click.ClickException(f"cannot read the local database at {path}: {exc}") from exc
+        raise _local_read_failure(path, exc) from None
     version = row[0] if row else None
+    if isinstance(version, int) and version > _db.CURRENT_SCHEMA_VERSION:
+        raise click.ClickException(
+            f"the local database has schema {version}; this sprintctl reads {_db.CURRENT_SCHEMA_VERSION}. Upgrade sprintctl."
+        )
     if version != _db.CURRENT_SCHEMA_VERSION:
         raise click.ClickException(
             f"the local database has schema {version}; this sprintctl reads {_db.CURRENT_SCHEMA_VERSION}. "
@@ -150,7 +168,7 @@ def _local_review_facts(conn: sqlite3.Connection, sprint_id: int) -> dict[str, A
     }
 
 
-def _review_handoff(obj, sprint_id, output_path, fmt, dry_run) -> None:
+def _review_bundle(obj, sprint_id) -> dict[str, Any]:
     config = _served_config_or_none(obj)
     if config is not None:
         facts = _served_review_facts(config, sprint_id)
@@ -159,11 +177,18 @@ def _review_handoff(obj, sprint_id, output_path, fmt, dry_run) -> None:
         facts = _local_review_facts(_open_local_read_only(obj), sprint_id)
     if facts["sprint"] is None:
         raise click.ClickException(f"Sprint #{sprint_id} not found in repository {config.repo_id or 'unknown'}.")
-    bundle = _review.build_review_bundle(
+    return _review.build_review_bundle(
         repo_id=config.repo_id, backend=config.mode, atomic=config.mode == "local",
         version=__version__, generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         **facts,
     )
+
+
+def _review_handoff(obj, sprint_id, output_path, fmt, dry_run) -> None:
+    try:
+        bundle = _review_bundle(obj, sprint_id)
+    except sqlite3.Error as exc:
+        raise _local_read_failure(_db.get_db_path(), exc) from None
     content = _review.render_review_text(bundle) if fmt == "text" else json.dumps(bundle, indent=2, default=str)
     if dry_run:
         where = "stdout" if output_path in (None, "-") else output_path

@@ -379,7 +379,8 @@ specifies their use in a clean-host successor check without opening raw logs.
 resuming work. It prints JSON (`bundle_type: review-handoff`), or text with
 `--format text`; it writes a file only when `--output` names one. It records no
 event and writes nothing to the store: the local database is opened read-only,
-and the served form uses read operations only.
+and the served form uses read operations only. SQLite may leave empty `-wal` and
+`-shm` files beside a database in WAL mode.
 
 - It lists completed items only. Open items, reservations and resume guidance
   are left out.

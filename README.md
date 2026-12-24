@@ -259,11 +259,13 @@ changes the command's outcome. Without the variable nothing is collected.
 - Served: one `debug served` line per operation, with duration, status, request id
   and catalog revision, then `debug stream`: the last sequence in the local
   outbox, the last one the server accepted from it, and the lag. That comparison
-  costs one extra read, and only when an outbox exists.
+  costs one extra read, and only when an outbox exists. When the server does not
+  answer, that read waits for its own timeout too. A failed handshake has no line.
 
 Statement text is shown with placeholders and masked literals. Bound values,
 arguments, note content, error messages, URLs, headers and credentials never
-appear in debug lines. Unavailable facts read `unknown`. Project views, `export` and `import` are
+appear in debug lines. Numbers written into a statement are shown; Sprintctl binds
+user values instead. Unavailable facts read `unknown`. Project views, `export` and `import` are
 not instrumented locally. Use `doctor` for installation/backend checks, [event reads](docs/guides/served-coordination.md)
 for recorded history, and [authority preflight](docs/guides/authority-commands.md)
 for the existing selected-stream checks.

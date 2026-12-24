@@ -496,3 +496,17 @@ def test_stream_reading_is_unknown_rather_than_wrong(runner, served_command, tmp
     assert lines(failed, 'stream') == ['debug stream: local=2 served=unknown lag=unknown']
     (tmp_path / '.sprintctl' / 'backend.json').write_text('{"backend":"served","repo_id":"another"}')
     assert lines(show(runner), 'stream') == ['debug stream: unknown (this directory belongs to another repository)']
+
+
+def test_a_failed_call_shows_its_type_but_not_its_text(runner, served_command, monkeypatch):
+    vuoro_client = pytest.importorskip('vuoro_client')
+
+    async def fail(*args, **kwargs):
+        raise TimeoutError(SECRET)
+
+    monkeypatch.setattr(vuoro_client.AsyncVuoroClient, 'invoke', fail)
+    result = show(runner)
+    assert result.exit_code == 1
+    [operation] = lines(result, 'served')
+    assert 'status=failed:TimeoutError ' in operation
+    assert SECRET not in '\n'.join(line for line in result.stderr.splitlines() if line.startswith('debug'))

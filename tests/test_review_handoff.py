@@ -148,6 +148,42 @@ def test_the_review_connection_itself_refuses_a_write(runner, mixed, monkeypatch
     assert seen == [mixed.sprint]
 
 
+def _damage(conn, db_path, how):
+    if how == "not a database":
+        conn.close()
+        db_path.write_bytes(b"SECRET_852 is not a database" * 50)
+    elif how == "locked":
+        conn.commit()
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("BEGIN EXCLUSIVE")
+    else:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(f"ALTER TABLE {how} RENAME TO SECRET_852")
+        conn.commit()
+
+
+@pytest.mark.parametrize("how, reason", [
+    ("not a database", "not a SQLite database (DatabaseError)"), ("locked", "another process has locked it (OperationalError)"),
+    ("ref", "a table or column is missing (OperationalError)"), ("event", "a table or column is missing (OperationalError)"),
+    ("work_release", "a table or column is missing (OperationalError)"),
+])
+def test_an_unreadable_local_database_is_one_clear_error(runner, mixed, conn, db_path, monkeypatch, how, reason):
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **{**k, "timeout": 0.05}))
+    _damage(conn, db_path, how)
+    result = runner.invoke(cli, ["handoff", "--mode", "review", "--sprint-id", str(mixed.sprint)])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.exception
+    assert result.output.startswith("Error: cannot read the local database at ") and reason in result.output
+    assert "SECRET_852" not in result.output and len(result.output.splitlines()) == 1
+
+
+def test_a_newer_database_asks_for_a_newer_sprintctl(runner, mixed, conn):
+    conn.execute("UPDATE schema_version SET version = 9999")
+    conn.commit()
+    result = runner.invoke(cli, ["handoff", "--mode", "review", "--sprint-id", str(mixed.sprint)])
+    assert result.exit_code == 1 and "Upgrade sprintctl." in result.output and "sprint list" not in result.output
+
+
 def test_unknown_sprint_old_schema_and_missing_database_are_refused(runner, mixed, conn, db_path, monkeypatch, tmp_path):
     assert "not found" in _review(runner, 999).output
     no_sprint = runner.invoke(cli, ["handoff", "--mode", "review"])
