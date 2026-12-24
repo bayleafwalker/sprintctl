@@ -471,6 +471,18 @@ def test_no_handler_around_a_served_call_prints_the_exception():
         assert _raw_served_output(both.replace("{}", body, 1)), body
 
 
+def test_an_endpoint_with_a_password_is_refused(tmp_path):
+    from sprintctl import backend
+
+    profile = {"schema_version": backend.SERVED_PROFILE_SCHEMA_VERSION, "id": "p", "credential_ref": "file:~/x",
+               "target": {"environment_id": "e", "endpoint": f"https://user:{SECRET}@h.invalid/"}}
+    with pytest.raises(backend.BackendConfigError, match="must not contain a user name or password") as caught:
+        backend._load_served_profile_from_mapping(profile, tmp_path / "p.json")
+    _assert_no_fragment(str(caught.value))
+    profile["target"]["endpoint"] = "https://h.invalid/a@b"
+    assert backend._load_served_profile_from_mapping(profile, tmp_path / "p.json").endpoint == "https://h.invalid/a@b"
+
+
 def test_a_refused_marker_or_profile_value_is_not_repeated(tmp_path):
     from sprintctl import backend
 

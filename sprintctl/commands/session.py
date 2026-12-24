@@ -32,6 +32,8 @@ from .. import dispatchcore as _dispatchcore
 from .. import db as _db
 from .. import reservation as _reservation
 from .. import reservation_policy as _reservation_policy
+from .. import review_handoff as _review
+from .. import debug_diagnostics as _debug_diagnostics
 from .. import doctor as _doctor
 from .. import maintain as _maintain
 from .. import observations as _observations
@@ -58,7 +60,156 @@ def _echo_handoff_plan(sid, dest, content, target) -> None:
     click.echo("nothing written, nothing recorded")
 
 
+def _local_read_failure(path, exc: sqlite3.Error) -> click.ClickException:
+    """A fixed reason; SQLite's own text can quote the file or a statement."""
+    text = str(exc)
+    reason = next((reason for part, reason in (
+        ("not a database", "the file is not a SQLite database"),
+        ("malformed", "the file is damaged"),
+        ("locked", "another process has locked it"),
+        ("no such", "a table or column is missing"),
+        ("readonly", "its directory is read-only, and SQLite needs a -shm file there to read a database in WAL mode"),
+        ("unable to open", "the file cannot be opened"),
+    ) if part in text), "the read failed")
+    return click.ClickException(f"cannot read the local database at {path}: {reason} ({type(exc).__name__})")
+
+
+def _open_local_read_only(obj) -> sqlite3.Connection:
+    """The local store in one read transaction, on a connection that cannot write.
+
+    ``_get_store`` initializes and upgrades the database, so a review does not
+    use it.
+    """
+    path = _db.get_db_path()
+    if not path.is_file():
+        raise click.ClickException(f"no local database at {path}")
+    try:
+        conn = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=ro", uri=True, **_debug_diagnostics.connect_options(obj)
+        )
+        click.get_current_context().call_on_close(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT version FROM schema_version").fetchone()
+    except sqlite3.Error as exc:
+        raise _local_read_failure(path, exc) from None
+    version = row[0] if row else None
+    if isinstance(version, int) and version > _db.CURRENT_SCHEMA_VERSION:
+        raise click.ClickException(
+            f"the local database has schema {version}; this sprintctl reads {_db.CURRENT_SCHEMA_VERSION}. Upgrade sprintctl."
+        )
+    if version != _db.CURRENT_SCHEMA_VERSION:
+        raise click.ClickException(
+            f"the local database has schema {version}; this sprintctl reads {_db.CURRENT_SCHEMA_VERSION}. "
+            "A review never upgrades it. Run 'sprintctl sprint list' to upgrade it, then retry."
+        )
+    _debug_diagnostics.capture_local(obj, conn, path)
+    return conn
+
+
+def _served_review_facts(config, sprint_id: int) -> dict[str, Any]:
+    """Compose the review from existing owner reads; several reads, no snapshot."""
+    context = _resolved_context(config)
+
+    def read(calls):
+        results = _run_served(
+            "handoff", _served.read_many, config.served_profile, calls,
+            repo_id=config.repo_id, resolved_context=context,
+        )
+        if any(result is not None and result["repo_id"] != config.repo_id for result in results):
+            raise click.ClickException(f"the owner answered for a repository other than {config.repo_id}")
+        return results
+
+    sprint, listing = read([
+        ("work.read.sprint", {"sprint_id": sprint_id}),
+        ("work.read.items", {"sprint_id": sprint_id, "status": "done"}),
+    ])
+    if sprint is None or listing is None:
+        return {"sprint": None}
+    items = listing["items"]
+    ids = [item["id"] for item in items]
+    found = read([
+        (operation, {"item_id": item_id})
+        for operation in ("work.read.item", "work.read.item-decisions") for item_id in ids
+    ])
+    entries = {ident: entry for ident, entry in zip(ids, found) if entry is not None}
+    decisions = {
+        ident: result["decisions"] for ident, result in zip(ids, found[len(ids):]) if result is not None
+    }
+    digests = sorted({
+        row["release_digest"] for rows in decisions.values() for row in rows if row["release_digest"]
+    })
+    releases = dict(zip(digests, read([
+        ("work.read.release", {"release_digest": digest}) for digest in digests
+    ])))
+    return {"sprint": sprint["sprint"], "items": items, "entries": entries,
+            "decisions": decisions, "read_release": releases.get}
+
+
+def _local_review_facts(conn: sqlite3.Connection, sprint_id: int) -> dict[str, Any]:
+    sprint = _db.get_sprint(conn, sprint_id)
+    if sprint is None:
+        return {"sprint": None}
+    items = _db.list_work_items(conn, sprint_id=sprint_id, status="done")
+    events: dict[int, list[dict]] = {item["id"]: [] for item in items}
+    for event in _db.list_events(conn, sprint_id):
+        if event["work_item_id"] in events:
+            events[event["work_item_id"]].append(event)
+
+    def read_release(digest):
+        release = _db.get_release(conn, digest)
+        return release and {"release": release, "commits": _db.list_release_commits(conn, digest)}
+
+    return {
+        "sprint": sprint, "items": items,
+        "entries": {ident: {"refs": _db.list_refs(conn, ident), "events": rows} for ident, rows in events.items()},
+        "decisions": {ident: _db.list_decisions(conn, ident) for ident in events},
+        "read_release": read_release,
+    }
+
+
+def _review_bundle(obj, sprint_id) -> dict[str, Any]:
+    config = _served_config_or_none(obj)
+    if config is not None:
+        facts = _served_review_facts(config, sprint_id)
+    else:
+        config = obj["backend_config"]
+        facts = _local_review_facts(_open_local_read_only(obj), sprint_id)
+    if facts["sprint"] is None:
+        raise click.ClickException(f"Sprint #{sprint_id} not found in repository {config.repo_id or 'unknown'}.")
+    return _review.build_review_bundle(
+        repo_id=config.repo_id, backend=config.mode, atomic=config.mode == "local",
+        version=__version__, generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **facts,
+    )
+
+
+def _review_handoff(obj, sprint_id, output_path, fmt, dry_run) -> None:
+    try:
+        bundle = _review_bundle(obj, sprint_id)
+    except sqlite3.Error as exc:
+        raise _local_read_failure(_db.get_db_path(), exc) from None
+    content = _review.render_review_text(bundle) if fmt == "text" else json.dumps(bundle, indent=2, default=str)
+    if dry_run:
+        where = "stdout" if output_path in (None, "-") else output_path
+        click.echo(f"dry run: would write {len(content.encode())} bytes to {where}; review mode records nothing")
+        return
+    if output_path in (None, "-"):
+        click.echo(content)
+        return
+    try:
+        with open(output_path, "w", encoding="utf-8") as fh:
+            fh.write(content + "\n")
+    except OSError as exc:
+        raise click.ClickException(f"cannot write {output_path}: {exc.strerror}") from exc
+    click.echo(f"Review handoff for sprint #{sprint_id} written to {output_path}; nothing recorded")
+
+
 @click.command("handoff")
+@click.option(
+    "--mode", default="execution", show_default=True, type=click.Choice(["execution", "review"]),
+    help="execution: resume the work. review: read-only record of completed items, to stdout by default",
+)
 @click.option("--sprint-id", type=int, default=None, help="Sprint ID (defaults to active)")
 @click.option("--output", "output_path", default=None, help="Output file path (default: handoff-N.json or handoff-N.txt)")
 @click.option("--events", "events_limit", type=int, default=50, help="Recent events to include (default: 50)")
@@ -70,7 +221,7 @@ def _echo_handoff_plan(sid, dest, content, target) -> None:
 )
 @click.option("--dry-run", is_flag=True, default=False, help="Print what would be written and recorded; change nothing")
 @click.pass_obj
-def handoff_cmd(obj, sprint_id, output_path, events_limit, fmt, dry_run) -> None:
+def handoff_cmd(obj, mode, sprint_id, output_path, events_limit, fmt, dry_run) -> None:
     """Write a handoff bundle (records an event).
 
     Writes handoff-N.json (or .txt) into the current directory, overwriting
@@ -80,7 +231,19 @@ def handoff_cmd(obj, sprint_id, output_path, events_limit, fmt, dry_run) -> None
     Use --format text for a human-readable summary suitable for LLM context injection.
     Use --format json (default) for a machine-parseable bundle.
     Pass --output - to write to stdout regardless of format.
+
+    --mode review needs --sprint-id. It lists completed items with their
+    decisions, releases, refs and notes, says what is missing, and records
+    nothing. It writes a file only when --output names one.
     """
+    if mode == "review":
+        if sprint_id is None:
+            raise click.UsageError("--mode review requires --sprint-id")
+        source = click.get_current_context().get_parameter_source("events_limit")
+        if source is not click.core.ParameterSource.DEFAULT:
+            raise click.UsageError("--events does not apply to --mode review")
+        _review_handoff(obj, sprint_id, output_path, fmt, dry_run)
+        return
     config = _served_config_or_none(obj)
     if config is not None:
         bundle = _run_served("handoff", _served.read_handoff, config.served_profile,
