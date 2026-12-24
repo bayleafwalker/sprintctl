@@ -852,6 +852,11 @@ def isolated():
 
 def _downgrade(p):
     p.conn.execute("DROP TABLE project_dep")
+    # Rebuild the (empty) receipt table as it was before schema 38. Dropping the
+    # added column would leave a gap in the attribute numbers.
+    p.conn.execute("DROP TABLE maintenance_capability_receipt")
+    with p.conn.cursor() as cur:
+        pg._apply_schema_version_6(cur)
     p.conn.execute("UPDATE schema_version SET version = %s", (project_dep_schema.SCHEMA_VERSION - 1,))
     p.conn.commit()
     for store in p.stores.values():
@@ -877,7 +882,8 @@ def test_previous_schema_serves_everything_else_and_upgrades_in_place(isolated):
     before = pg.list_deps_blocking(store, first[1]), pg.get_work_item(store, second[1])
     p.conn.rollback()
 
-    assert pg_migrations.migrate_schema(store)["applied_versions"] == [project_dep_schema.SCHEMA_VERSION]
+    assert pg_migrations.migrate_schema(store)["applied_versions"] == list(
+        range(project_dep_schema.SCHEMA_VERSION, pg_migrations.CURRENT_SCHEMA_VERSION + 1))
     assert pg_migrations.migrate_schema(store)["applied_versions"] == []
     assert (pg.list_deps_blocking(store, first[1]), pg.get_work_item(store, second[1])) == before
     # A process that started on the old schema refuses the operations, but honours

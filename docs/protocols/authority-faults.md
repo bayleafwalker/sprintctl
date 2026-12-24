@@ -7,39 +7,32 @@ supersedes: null
 # Authority fault verification boundary
 
 This document defines the depth-2 verification boundary for four authority
-faults required by `adr-outbox-sync-model`. It separates retained direct-backend
-behavior from the opt-in remote command and decision protocol. The executable
+faults required by `adr-outbox-sync-model`. It separates direct backend
+behavior from the remote command and decision protocol. The executable
 histories are verification evidence, not authorization to change product
 semantics.
 
-## Partition and claim expiry
+## Partitioned sessions and reservations
 
-| Field | Contract |
+A reservation is an advisory signal, so a partitioned session cannot hold or
+lose authority through one. The earlier fault in this section, a stale claim
+heartbeat that revived an expired exclusive claim, is **retired as a fault**:
+there is no claim, token, expiry or exclusivity left for it to violate. What
+remains is accepted advisory behavior:
+
+| Situation | Accepted behavior |
 |---|---|
-| Subject | One repository-scoped work-item claim set |
-| Authoritative state | Claim rows and backend time |
-| Operations | acquire, observe expiry, reassign, heartbeat old proof, list active claims |
-| Intended safety | A claim is valid only while backed by an unexpired remote grant; reassignment must prevent a partitioned former owner from reviving authority |
-| Commit boundary | Backend claim insert or heartbeat update commit |
-| Unknown outcome | A response can be lost after either commit |
-| Recovery | Observe current remote claim state before retry; expiry is not fencing |
+| A session is unreachable while its reservation is `active` | The row stays `active` and is shown as `stale` once idle past the display horizon. Nothing changes it because time passed |
+| Another session reserves the same item meanwhile | Both reservations are active and each is reported to the other as a conflict |
+| Another session takes over with `--interrupt-existing` | The old execution reservation becomes `interrupted`, with an event naming who did it |
+| The partitioned session returns and touches its reservation | Accepted if the reservation is still active; refused if it was interrupted, reassigned or released |
+| The partitioned session returns and writes to the item | Decided by the item's current revision and status, not by any reservation. See the next section |
+| A response is lost after reserve, touch, reassign or release commits | List reservations before retrying; `reserve` would add a second row |
 
-The current SQLite and PostgreSQL implementations filter expired claims during
-admission but `heartbeat_claim` validates only the stored token. A bounded
-independent-connection history demonstrates this counterexample:
-
-1. owner A acquires an exclusive claim and becomes partitioned;
-2. the claim expires according to backend time;
-3. owner B acquires a replacement exclusive claim;
-4. owner A reconnects and heartbeats the old token;
-5. both exclusive claims are now active.
-
-This remains a confirmed application-invariant failure in the retained direct
-backend, not a general fencing or linearizability result. The feature-flagged
-remote arbiter repairs this bounded history: renewal locks the grant, compares
-its basis and proof, checks remote expiry, and durably rejects the stale owner
-with `expired-grant`. It does not claim fencing for work performed outside the
-claim protocol.
+The [reservation protocol](reservation-model.md) owns these rules. The hosted
+work lease does expire and does refuse a superseded holder; its contract is in
+the [Vuoro work adapter reference](../reference/vuoro-work-adapter.md). Neither
+mechanism fences effects outside Sprintctl.
 
 ## Stale item and sprint commands
 
@@ -92,7 +85,7 @@ tract.
 
 | Boundary | Current evidence | Residual strength limit |
 |---|---|---|
-| Partition / expiry / stale heartbeat | Direct-backend counterexample retained; remote renewal/reassignment history `concurrency-tested` | No fencing or general distributed claim |
+| Partitioned session returns | SQLite and PostgreSQL histories of takeover then a refused touch, `concurrency-tested` | Advisory only: no fencing or distributed ownership |
 | Stale transitions | Direct mutation safety on both backends plus remote request/rejection history `concurrency-tested` | Retained direct commands do not emit journal decisions |
 | Missing capability artifact | Direct validation plus remote semantic rejection `example-tested` | Artifact distribution remains external |
 | Proposal idempotency | Reference model and shipped command identity/fingerprint path checked within bound | No generic cross-domain proposal store |

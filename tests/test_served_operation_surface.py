@@ -179,6 +179,35 @@ def test_no_retired_surface_reappears():
     assert not [n for n in names if n in {"work.read.claims", "work.read.claim"}]
 
 
+def test_no_operation_schema_carries_claim_proof():
+    """Reservations are credential-free: no input or result may name a proof."""
+    proof = {
+        "credential_ref", "proposed_credential_ref", "coordinate_credential_ref",
+        "claim_token", "ownership_proof", "transient_credentials",
+    }
+
+    def names(schema):
+        if isinstance(schema, dict):
+            for key, value in schema.items():
+                if key == "properties":
+                    yield from value
+                if key == "required":
+                    yield from value
+                yield from names(value)
+        elif isinstance(schema, (list, tuple)):
+            for value in schema:
+                yield from names(value)
+
+    found = {
+        (contract.name, name)
+        for contract in WORK_OPERATION_CONTRACTS
+        for schema in (contract.input_schema, contract.result_schema)
+        for name in names(schema)
+        if name in proof
+    }
+    assert not found
+
+
 def test_every_contract_name_is_unique():
     names = [c.name for c in WORK_OPERATION_CONTRACTS]
     assert len(names) == len(set(names))

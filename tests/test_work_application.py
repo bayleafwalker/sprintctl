@@ -846,6 +846,10 @@ def test_maintenance_application_delegates_lifecycle_and_recovery_audit_only(
     )
     assert prepared["state"] == "prepared"
     assert prepared["duplicate"] is False
+    # The receipt's decision instant is stored, not added to a closed contract.
+    published = next(c for c in WORK_OPERATION_CONTRACTS if c.name == "work.maintenance.prepare")
+    assert set(prepared) == set(published.result_schema["properties"])
+    assert conn.execute("SELECT decided_at FROM maintenance_capability_receipt").fetchone()[0]
 
     # A later authority-clock observation does not change semantic replay.
     monkeypatch.setattr(
