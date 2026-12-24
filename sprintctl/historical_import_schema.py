@@ -346,7 +346,7 @@ def _absent(cur) -> dict:
     """No store: fine unless this database once had it."""
     return {
         "available": False,
-        "complete": not _installed_marker(cur),
+        "complete": not (_installed_marker(cur) or _orphaned_rows(cur)),
         "catalog_fingerprint": None,
     }
 
