@@ -100,7 +100,7 @@ def test_authority_repository_uuid_rejects_multiple_root_manifests(
     )
 
     assert result.exit_code != 0
-    assert "exactly one root *.dispatch.json" in str(result.exception)
+    assert "exactly one root *.dispatch.json" in result.output
 
 
 def test_authority_mode_defaults_off_and_shadow_submit_never_mutates(

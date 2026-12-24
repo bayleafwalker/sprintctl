@@ -617,8 +617,10 @@ one authorized repository like every other read. An identity without
 per-repository authorization is refused, and the result gives no count or hint
 of repositories left out.
 
-`work.identity.current` returns only the authenticated work actor and
-repository scope. Served lifecycle clients use it before minting a durable
+`work.identity.current` returns the authenticated work actor, the repository
+scope and, when the service knows them, the caller's own `authorities`. Without
+that list they are unknown, not none; a delegated run credential never gets it.
+Served lifecycle clients use it before minting a durable
 command so a local OS username or operator-supplied label cannot create a
 permanently unflushable actor-mismatch record; credentials and token material
 are never returned. Served `reservation reserve`, `reassign` and `release` use

@@ -627,13 +627,14 @@ def _find_pending_served_status_record(
 
 
 
-def _read_local_stream(paths) -> tuple[list[_outbox.OutboxRecord], dict[str, str]]:
+def _read_local_stream(paths) -> tuple[list[_outbox.OutboxRecord], _recovery.Receipts]:
     producer = _outbox.open_outbox(paths.outbox_path)
     try:
         records = _outbox.list_records(producer)
+        damaged = _outbox.damaged_rows(producer)
     finally:
         producer.close()
-    return records, _recovery.read_receipts(paths, records)
+    return records, _recovery.read_receipts(paths, records, damaged)
 
 
 def _served_stream_blocker(
@@ -696,6 +697,15 @@ def _known_stream_blocker(
     the authority's own answer decides.
     """
     records, receipts = _read_local_stream(paths)
+    if durable is not None and _recovery.record_state(durable, receipts, actor) == "damaged":
+        return (f"This request was recorded before, at sequence {durable.origin_seq} ({durable.event_id}), "
+                f"but its local copy is damaged and cannot be sent. Run '{_recovery.RECONCILE}'.")
+    unknown = _recovery.damaged_request(records, receipts) if durable is None else None
+    if unknown is not None:
+        # Wherever the served cursor is: a new request could repeat a decided one.
+        return (f"The local copy of the record at sequence {unknown.origin_seq} ({unknown.event_id}) is "
+                "damaged and has no recorded outcome. It may be this same request, already accepted by "
+                f"the server. Run '{_recovery.RECONCILE}'.")
     stuck = [
         r for r in records
         if _recovery.record_state(r, receipts, actor) not in {"sendable", "settled"}
@@ -943,6 +953,12 @@ def authority_doctor(obj, as_served, check_permissions, check_sequence,
         click.echo(f"Authority preflight: {report['status']}")
         for name, check in report["checks"].items():
             click.echo(f"  {name}: {check['status']} ({check['reason']})")
+            for line in diagnostic.render_details(check):
+                click.echo(f"    {line}")
+        for row in report["streams"]:
+            if row["role"] != "current":
+                for line in diagnostic.render_stream(row):
+                    click.echo(f"  {line}")
         click.echo(report["scope"])
     if report["status"] != "pass":
         raise SystemExit(1)
@@ -1079,6 +1095,7 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     absent: list[_outbox.OutboxRecord] = []
     conflicts: list[dict[str, object]] = []
     pending: list[_outbox.OutboxRecord] = []
+    damaged: set[str] = set()
     retired: list[dict[str, object]] = []
     for record in local:
         # The outbox is immutable, so installations upgraded after live claim
@@ -1118,20 +1135,35 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                 pending.append(record)
             continue
         remote_record, offset = remote
-        if (remote_record.event_type, remote_record.record_class) != (
-            record.event_type, record.record_class
-        ):
+        if record.event_id not in receipts.damaged and (
+            remote_record.event_type, remote_record.record_class
+        ) != (record.event_type, record.record_class):
             # The two records cannot match, and a served type that is not
             # classified this way has no canonical fingerprint to compare.
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
                               "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
             continue
-        local_hash = _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256
-        remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
-        if local_hash != remote_hash:
+        try:
+            remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
+        except (TypeError, ValueError):
+            conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                              "served_ingest_offset": offset, "reason": "served-record-invalid",
+                              "detail": _recovery.DAMAGE, "next_step": _recovery.served_damage_step(offset)})
+            continue
+        local_hash = None
+        if record.event_id not in receipts.damaged:
+            local_hash = _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256
+        position = (record.origin_stream_id, record.origin_seq)
+        if position != (remote_record.origin_stream_id, remote_record.origin_seq) or (
+            local_hash not in {None, remote_hash}
+        ):
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
                               "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
             continue
+        if local_hash is None:
+            # The served record is intact and has the same identity and place in
+            # the stream, so its decision stands whatever happened to this copy.
+            damaged.add(record.event_id)
         decision = decisions_by_request.get(record.event_id)
         if decision is None:
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
@@ -1143,6 +1175,41 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                               "served_ingest_offset": offset, "reason": "served-decision-invalid"})
             continue
         confirmed.append((record, decision))
+
+    # An observation has no decision and refuses nothing.  Only a served copy
+    # that was compared proves delivery; those that rollover, which reads no
+    # server, could not know about are listed, and --apply keeps the proof.
+    delivered: list[_outbox.OutboxRecord] = []
+    observation_conflicts: list[dict[str, object]] = []
+    unproven = {
+        row["event_id"] for stream_id in dict.fromkeys(r.origin_stream_id for r in records)
+        for row in _recovery.undelivered_rows(
+            records, receipts, stream_id,
+            ledger=_authority_config.delivered_observations(paths, stream_id))
+    }
+    for record in records:
+        if (record.record_class != _outbox.OBSERVATION or record.event_id not in remote_by_event
+                or _recovery.type_status(record) == "unknown"):
+            continue
+        remote_record, offset = remote_by_event[record.event_id]
+        conflict = {"event_id": record.event_id, "origin_seq": record.origin_seq,
+                    "served_ingest_offset": offset}
+        try:
+            remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
+        except (TypeError, ValueError):
+            observation_conflicts.append({
+                **conflict, "reason": "served-record-invalid", "detail": _recovery.DAMAGE,
+                "next_step": _recovery.served_damage_step(offset)})
+            continue
+        if (record.origin_stream_id, record.origin_seq) != (
+            remote_record.origin_stream_id, remote_record.origin_seq
+        ) or (
+            record.event_id not in receipts.damaged
+            and _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256 != remote_hash
+        ):
+            observation_conflicts.append({**conflict, "reason": "semantic-record-mismatch"})
+        elif record.event_id in unproven:
+            delivered.append(record)
 
     # Recovery comes after --apply, so judge it by the receipts --apply writes.
     settling = {r.event_id: str(d["outcome"]) for r, d in confirmed}
@@ -1175,7 +1242,9 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
         if _recovery.needs_recovery(blocker):
             undelivered += _recovery.undelivered_rows(
                 records, receipts, stream_id, high_water=high_water, ledger=remote_by_event,
-                outcomes={r.event_id: str(d["outcome"]) for r, d in confirmed},
+                # Every served decision counts, also for a record in conflict.
+                outcomes={event_id: str(d["outcome"]) for event_id, d in decisions_by_request.items()
+                          if d.get("outcome") in {"accepted", "rejected"}},
             )
         if settling and not apply_changes and not conflicts:
             blocker["next_commands"] = [
@@ -1189,7 +1258,7 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                 "reason": "stream-blocked",
             })
 
-    missing = _recovery.missing_observations(records, remote_high_water, remote_by_event)
+    missing = _recovery.missing_observations(records, remote_high_water, remote_by_event, receipts)
 
     if apply_changes and conflicts:
         raise click.ClickException("served authority reconciliation has conflicts; no local receipts were written")
@@ -1207,23 +1276,34 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                 paths, event_id=record.event_id, outcome="absent-from-served-ledger",
             )
             applied_absent += 1
+        for stream_id in dict.fromkeys(r.origin_stream_id for r in delivered):
+            _authority_config.record_delivered_observations(
+                paths, stream_id, [r.event_id for r in delivered if r.origin_stream_id == stream_id])
+    damaged_next = [
+        *([] if apply_changes else ["sprintctl authority reconcile --apply"]), _recovery.ROLLOVER
+    ]
     payload = {
         "served_authoritative": True,
         "remote_record_count": len(remote_entries),
         "remote_stream_high_water": remote_high_water,
         "confirmed": [{"event_id": r.event_id, "origin_seq": r.origin_seq,
-                       "outcome": d["outcome"]} for r, d in confirmed],
+                       "outcome": d["outcome"],
+                       **({"local_damage": _recovery.DAMAGE, "next_commands": damaged_next}
+                          if r.event_id in damaged else {})} for r, d in confirmed],
         "absent_from_served_ledger": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
                                        for r in absent],
         "pending_after_served_high_water": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
                                               for r in pending],
         "retired": retired,
-        "conflicts": conflicts + stream_conflicts,
+        "delivered_observations": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
+                                   for r in delivered],
+        "conflicts": conflicts + observation_conflicts + stream_conflicts,
         "stream_blockers": stream_blockers,
         "undelivered": undelivered,
         "observations_missing_from_served_ledger": missing,
         "applied_confirmed": applied_confirmed,
         "applied_absent": applied_absent,
+        "applied_delivered_observations": len(delivered) if apply_changes else 0,
     }
     if as_json:
         click.echo(json.dumps(payload, indent=2))
@@ -1231,12 +1311,26 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
         click.echo("Served-authoritative reconciliation: "
                    f"{len(confirmed)} confirmed, {len(absent)} absent, "
                    f"{len(pending)} pending, {len(retired)} retired, "
-                   f"{len(conflicts)} conflicts, {len(stream_conflicts)} blocked streams.")
-        for row in conflicts:
+                   f"{len(conflicts + observation_conflicts)} conflicts, {len(stream_conflicts)} blocked streams.")
+        for row in conflicts + observation_conflicts:
             click.echo(f"  sequence {row['origin_seq']}: {row['reason']} ({row['event_id']})")
+            if "next_step" in row:
+                click.echo(f"    {row['detail']}. {row['next_step']}")
+        for record, decision in confirmed:
+            if record.event_id in damaged:
+                click.echo(f"  sequence {record.origin_seq}: the server {decision['outcome']} "
+                           f"{record.event_id}, but in the local copy {_recovery.DAMAGE}. "
+                           "Do not issue it again. Next:")
+                for command in damaged_next:
+                    click.echo(f"    {command}")
         for row in retired:
             click.echo(f"  sequence {row['origin_seq']}: retired {row['event_type']} "
                        f"({row['event_id']}), {row['served_position']}")
+        if delivered:
+            click.echo(f"{len(delivered)} observation(s) are on the server without local proof"
+                       + ("; it is now recorded:" if apply_changes else "; --apply records it:"))
+            for record in delivered:
+                click.echo(f"  sequence {record.origin_seq}: {record.event_type} {record.event_id}")
         for line in _recovery.render_missing_observations(missing):
             click.echo(line)
         for line in _recovery.render_undelivered(undelivered):
@@ -1315,7 +1409,7 @@ def authority_quarantine(
             # between the check and the last receipt.
             producer.execute("BEGIN IMMEDIATE")
         local = _outbox.list_records(producer)
-        receipts = _recovery.read_receipts(paths, local)
+        receipts = _recovery.read_receipts(paths, local, _outbox.damaged_rows(producer))
         records = [
             record for record in local
             if record.record_class == _outbox.AUTHORITY_COMMAND
@@ -1324,7 +1418,10 @@ def authority_quarantine(
         ]
         if not records:
             raise click.ClickException("no pending authority commands found for stream-id")
-        undelivered = _recovery.undelivered_rows(local, receipts, canonical_stream_id)
+        undelivered = _recovery.undelivered_rows(
+            local, receipts, canonical_stream_id,
+            ledger=_authority_config.delivered_observations(paths, canonical_stream_id),
+        )
         digest = _recovery.acknowledgement("quarantine", canonical_stream_id, undelivered)
         if apply_changes:
             _require_undelivered_acknowledgement(undelivered, acknowledged, digest)
@@ -1390,18 +1487,28 @@ def authority_rollover(
         raise click.ClickException("reason must be non-empty")
     paths = _authority_config.authority_command_paths(cwd=Path.cwd())
 
+    damaged: dict[str, int] = {}
+
     def inspect(conn) -> tuple[str, list[_outbox.OutboxRecord], list[dict[str, object]], str]:
+        nonlocal damaged
         records = _outbox.list_records(conn)
         stream_id = _outbox.get_origin_stream_id(conn)
         if stream_id is None or not records:
-            raise click.ClickException("authority outbox has no stream to roll over")
+            raise click.ClickException("\n".join([
+                "authority outbox has no stream to roll over",
+                *(copy.describe() for copy in _authority_config.interrupted_rollover_copies(paths)),
+            ]))
         if {record.origin_stream_id for record in records} != {stream_id}:
             raise click.ClickException("authority outbox contains multiple command streams; manual recovery required")
         commands = [r for r in records if r.record_class == _outbox.AUTHORITY_COMMAND]
-        receipts = _recovery.read_receipts(paths, commands)
+        damaged = _outbox.damaged_rows(conn)
+        receipts = _recovery.read_receipts(paths, records, damaged)
         if len(receipts) != len(commands):
             raise click.ClickException("authority stream has pending commands; reconcile or quarantine them first")
-        rows = _recovery.undelivered_rows(records, receipts, stream_id)
+        rows = _recovery.undelivered_rows(
+            records, receipts, stream_id,
+            ledger=_authority_config.delivered_observations(paths, stream_id),
+        )
         return stream_id, commands, rows, _recovery.acknowledgement("rollover", stream_id, rows)
 
     try:
@@ -1433,6 +1540,7 @@ def authority_rollover(
         "archive_path": str(archive),
         "fresh_outbox_path": str(paths.outbox_path),
         "undelivered": undelivered,
+        "damaged_sequences": sorted(damaged.values()),
         "acknowledgement": digest,
         "applied": apply_changes,
     }
@@ -1441,6 +1549,8 @@ def authority_rollover(
     else:
         action = "Rolled over" if apply_changes else "Would roll over"
         click.echo(f"{action} terminal authority stream {origin_stream_id}.")
+        for event_id, sequence in damaged.items():
+            click.echo(f"  sequence {sequence} ({event_id}) is damaged; the archive keeps it as it is.")
         for line in _recovery.render_undelivered(undelivered):
             click.echo(line)
         if apply_changes:
@@ -1666,6 +1776,7 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
             )["actor"],
         )
         records = _outbox.list_records(producer)
+        damaged_rows = _outbox.damaged_rows(producer)
     finally:
         producer.close()
 
@@ -1675,7 +1786,8 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
     # cursor still needs that record, the gap would roll back the observations
     # before it too, and no later pass could make progress.
     segments: list[list[_outbox.OutboxRecord]] = [[]]
-    receipts = _recovery.read_receipts(rollout_paths, records)
+    receipts = _recovery.read_receipts(rollout_paths, records, damaged_rows)
+    damaged: list[_outbox.OutboxRecord] = []
 
     for record in records:
         state = _recovery.record_state(record, receipts)
@@ -1683,6 +1795,8 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
             included.append(record)
             segments[-1].append(record)
             continue
+        if state == "damaged":
+            damaged.append(record)
         if record.event_type not in _application.SUPPORTED_BATCH_TYPES:
             unsupported_event_ids.append(record.event_id)
         if state != "settled" and segments[-1]:
@@ -1812,14 +1926,24 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         "pending_reserve_request_ids": reserve_pending,
         "pending_proposal_request_ids": proposal_pending,
     }
-    if foreign:
+    if foreign or damaged:
         # Those the cursor already covers block nothing, e.g. observations
-        # delivered before this profile changed identity.
+        # delivered before this profile changed identity.  A damaged command
+        # there still needs reconcile to settle it.
         cursors = _run_served(
             "authority sync", _served.read_records, config.served_profile, after_offset=0,
             limit=1, repo_id=config.repo_id, resolved_context=resolved_context,
         )["stream_high_water"]
         foreign = [r for r in foreign if r.origin_seq > cursors.get(r.origin_stream_id, 0)]
+        damaged = [r for r in damaged if r.record_class == _outbox.AUTHORITY_COMMAND
+                   or r.origin_seq > cursors.get(r.origin_stream_id, 0)]
+    if damaged:
+        payload["damaged_event_ids"] = [record.event_id for record in damaged]
+        cursor_notes.append(
+            f"{len(damaged)} damaged local record(s) cannot be sent. First: sequence "
+            f"{damaged[0].origin_seq}, {damaged[0].event_type} {damaged[0].event_id}. "
+            f"Run '{_recovery.RECONCILE}'."
+        )
     if foreign:
         payload["foreign_actor_event_ids"] = [record.event_id for record in foreign]
         cursor_notes.append(
@@ -1870,7 +1994,7 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         click.echo(f"Note: {note}", err=True)
     if blocked_message is not None:
         click.echo(f"Error: authority sync stopped before the end of the outbox.\n{blocked_message}", err=True)
-    if blocked_message is not None or foreign:
+    if blocked_message is not None or foreign or damaged:
         sys.exit(1)
 
 

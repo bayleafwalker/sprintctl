@@ -974,8 +974,19 @@ class WorkApplication:
     def _identity_current(
         self, _arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        """Return the authenticated work actor without exposing credentials."""
-        return {"repo_id": self.repo_id, "actor": context.identity.actor}
+        """Return the authenticated work actor without exposing credentials.
+
+        ``authorities`` is what the service compares with an operation's
+        ``required_authority`` for this same identity.  It is left out when it
+        would not settle that: a delegated run credential is also limited to
+        named operations, and an identity may carry no authority set at all.
+        """
+        identity = context.identity
+        result: dict[str, Any] = {"repo_id": self.repo_id, "actor": identity.actor}
+        authorities = getattr(identity, "authorities", None)
+        if authorities is not None and getattr(identity, "delegation", None) is None:
+            result["authorities"] = sorted(authorities)
+        return result
 
     def _read_sprints(
         self, arguments: dict[str, Any], _context: InvocationContext

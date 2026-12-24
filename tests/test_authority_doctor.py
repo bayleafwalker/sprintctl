@@ -21,6 +21,7 @@ def test_missing_outbox_is_unknown_and_never_initialized(runner, tmp_path, monke
     _configure_served_repo(tmp_path, monkeypatch)
     import sprintctl.served as served
     monkeypatch.setattr(served, "identity_current", lambda *a, **k: {"actor": "owner"})
+    monkeypatch.setattr(served, "required_authorities", lambda *a: {})
     monkeypatch.setattr(served, "read_records", lambda *a, **k: {"records": [], "stream_high_water": {}})
     result = runner.invoke(cli, ["authority", "doctor", "--served", "--check-sequence", "--json"])
     assert result.exit_code == 1, result.output
@@ -120,7 +121,10 @@ def test_receipt_limit_remains_unknown(producer, monkeypatch):
 
 def _owner(monkeypatch, producer, *, cursor=None, reservation=None, repo_id="repo"):
     paths, record = producer
-    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: {"repo_id": repo_id, "actor": "owner"})
+    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: {
+        "repo_id": repo_id, "actor": "owner", "authorities": ["work:batch", "work:lifecycle", "work:read"]})
+    monkeypatch.setattr(doctor.served, "required_authorities", lambda *a: {
+        "work.lifecycle.arbitrate": "work:lifecycle", "work.batch.apply": "work:batch"})
     monkeypatch.setattr(doctor.served, "read_records", lambda *a, **k: {
         "repo_id": repo_id, "records": [{"ingest_offset": 1, "record": asdict(record)}],
         "stream_high_water": {record.origin_stream_id: cursor} if cursor is not None else {},
@@ -425,12 +429,20 @@ def test_unknown_large_columns_are_not_materialized(producer, monkeypatch):
     assert not any("SELECT *" in sql for sql in statements)
 
 
-def test_deep_payload_is_controlled_unknown(producer):
+def test_deep_payload_is_a_named_damaged_record(producer):
     paths, _ = producer
     with sqlite3.connect(paths.outbox_path) as conn:
         conn.execute("DROP TRIGGER outbox_record_is_immutable_update")
-        conn.execute("UPDATE outbox_record SET payload=?", ("[" * 2000 + "0" + "]" * 2000,))
-    assert doctor.local_snapshot(paths.outbox_path)["status"] == "unknown"
+        payload = "[" * 2000 + "0" + "]" * 2000
+        conn.execute("UPDATE outbox_record SET payload=?", (payload,))
+    # Python 3.11 cannot decode this depth, so there no command can read the record.
+    try:
+        json.loads(payload, object_pairs_hook=dict)
+        reason = "local-record-invalid"
+    except RecursionError:
+        reason = "local-record-unreadable"
+    check = doctor.local_snapshot(paths.outbox_path)
+    assert (check["status"], check["reason"], check["origin_seq"]) == ("fail", reason, 1)
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])

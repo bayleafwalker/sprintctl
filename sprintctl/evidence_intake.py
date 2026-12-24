@@ -131,7 +131,7 @@ def _init(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def _producer(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    outbox.make_private_directory(path.parent)
     # Serialize capture/revision and invocation across processes. A killed
     # process releases flock; a persisted started event remains uncertain.
     with path.with_name(path.name + ".native-evidence.lock").open("a") as lock:
