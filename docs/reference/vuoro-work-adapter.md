@@ -611,8 +611,10 @@ single-command invocation's basis revision and idempotency key must match the
 canonical record. The v3 reservation model removes bearer-token proof: local
 CLI reservations are credential-free and served arbitration resolves proof
 through authenticated identity, not client-supplied secrets.
-`work.identity.current` returns only the authenticated work actor and
-repository scope. Served lifecycle clients use it before minting a durable
+`work.identity.current` returns the authenticated work actor, the repository
+scope and, when the service knows them, the caller's own `authorities`. Without
+that list they are unknown, not none; a delegated run credential never gets it.
+Served lifecycle clients use it before minting a durable
 command so a local OS username or operator-supplied label cannot create a
 permanently unflushable actor-mismatch record; credentials and token material
 are never returned. Served `reservation reserve`, `reassign` and `release` use

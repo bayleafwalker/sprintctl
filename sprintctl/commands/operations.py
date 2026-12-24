@@ -945,6 +945,10 @@ def authority_doctor(obj, as_served, check_permissions, check_sequence,
             click.echo(f"  {name}: {check['status']} ({check['reason']})")
             for line in diagnostic.render_details(check):
                 click.echo(f"    {line}")
+        for row in report["streams"]:
+            if row["role"] != "current":
+                for line in diagnostic.render_stream(row):
+                    click.echo(f"  {line}")
         click.echo(report["scope"])
     if report["status"] != "pass":
         raise SystemExit(1)
@@ -1081,6 +1085,7 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
     absent: list[_outbox.OutboxRecord] = []
     conflicts: list[dict[str, object]] = []
     pending: list[_outbox.OutboxRecord] = []
+    damaged: set[str] = set()
     retired: list[dict[str, object]] = []
     for record in local:
         # The outbox is immutable, so installations upgraded after live claim
@@ -1128,28 +1133,29 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
                               "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
             continue
-        hashes = []
-        for candidate, reason, advice in (
-            (record, "local-record-invalid",
-             f"sprintctl authority quarantine --stream-id {record.origin_stream_id} --reason '<why>'"),
-            (remote_record, "served-record-invalid", _recovery.DOCTOR),
-        ):
-            try:
-                hashes.append(
-                    _pg._prepare_ingest_record(candidate, allowed_classes=allowed).record_sha256
-                )
-            except (TypeError, ValueError) as exc:
-                conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
-                                  "served_ingest_offset": offset, "reason": reason,
-                                  "detail": str(exc), "next_command": advice})
-                break
-        if len(hashes) != 2:
+        try:
+            remote_hash = _pg._prepare_ingest_record(remote_record, allowed_classes=allowed).record_sha256
+        except (TypeError, ValueError):
+            conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
+                              "served_ingest_offset": offset, "reason": "served-record-invalid",
+                              "detail": _recovery.DAMAGE, "next_step": _recovery.served_damage_step(offset)})
             continue
-        local_hash, remote_hash = hashes
-        if local_hash != remote_hash:
+        local_hash = None
+        try:
+            local_hash = _pg._prepare_ingest_record(record, allowed_classes=allowed).record_sha256
+        except (TypeError, ValueError):
+            pass
+        position = (record.origin_stream_id, record.origin_seq)
+        if position != (remote_record.origin_stream_id, remote_record.origin_seq) or (
+            local_hash not in {None, remote_hash}
+        ):
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
                               "served_ingest_offset": offset, "reason": "semantic-record-mismatch"})
             continue
+        if local_hash is None:
+            # The served record is intact and has the same identity and place in
+            # the stream, so its decision stands whatever happened to this copy.
+            damaged.add(record.event_id)
         decision = decisions_by_request.get(record.event_id)
         if decision is None:
             conflicts.append({"event_id": record.event_id, "origin_seq": record.origin_seq,
@@ -1193,7 +1199,9 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
         if _recovery.needs_recovery(blocker):
             undelivered += _recovery.undelivered_rows(
                 records, receipts, stream_id, high_water=high_water, ledger=remote_by_event,
-                outcomes={r.event_id: str(d["outcome"]) for r, d in confirmed},
+                # Every served decision counts, also for a record in conflict.
+                outcomes={event_id: str(d["outcome"]) for event_id, d in decisions_by_request.items()
+                          if d.get("outcome") in {"accepted", "rejected"}},
             )
         if settling and not apply_changes and not conflicts:
             blocker["next_commands"] = [
@@ -1225,12 +1233,17 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                 paths, event_id=record.event_id, outcome="absent-from-served-ledger",
             )
             applied_absent += 1
+    damaged_next = [
+        *([] if apply_changes else ["sprintctl authority reconcile --apply"]), _recovery.ROLLOVER
+    ]
     payload = {
         "served_authoritative": True,
         "remote_record_count": len(remote_entries),
         "remote_stream_high_water": remote_high_water,
         "confirmed": [{"event_id": r.event_id, "origin_seq": r.origin_seq,
-                       "outcome": d["outcome"]} for r, d in confirmed],
+                       "outcome": d["outcome"],
+                       **({"local_damage": _recovery.DAMAGE, "next_commands": damaged_next}
+                          if r.event_id in damaged else {})} for r, d in confirmed],
         "absent_from_served_ledger": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
                                        for r in absent],
         "pending_after_served_high_water": [{"event_id": r.event_id, "origin_seq": r.origin_seq}
@@ -1252,8 +1265,15 @@ def authority_reconcile(obj, apply_changes: bool, as_json: bool) -> None:
                    f"{len(conflicts)} conflicts, {len(stream_conflicts)} blocked streams.")
         for row in conflicts:
             click.echo(f"  sequence {row['origin_seq']}: {row['reason']} ({row['event_id']})")
-            if "next_command" in row:
-                click.echo(f"    {row['detail']}. Next: {row['next_command']}")
+            if "next_step" in row:
+                click.echo(f"    {row['detail']}. {row['next_step']}")
+        for record, decision in confirmed:
+            if record.event_id in damaged:
+                click.echo(f"  sequence {record.origin_seq}: the server {decision['outcome']} "
+                           f"{record.event_id}, but in the local copy {_recovery.DAMAGE}. "
+                           "Do not issue it again. Next:")
+                for command in damaged_next:
+                    click.echo(f"    {command}")
         for row in retired:
             click.echo(f"  sequence {row['origin_seq']}: retired {row['event_type']} "
                        f"({row['event_id']}), {row['served_position']}")

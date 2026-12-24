@@ -27,6 +27,7 @@ from sprintctl import (
     proposal_intake, reserve_intake,
 )
 from sprintctl.cli import cli
+from sprintctl.vuoro_credentials import CredentialResolutionError
 
 from tests.test_authority_recovery import ACK, _digest, _quarantine, _rollover
 from tests.test_authority_retired_records import (
@@ -46,13 +47,13 @@ GRANTS = {"work.lifecycle.arbitrate": "work:lifecycle", "work.batch.apply": "wor
 
 def _owner(monkeypatch, records, high_water, *, authorities=("work:batch", "work:lifecycle", "work:read"),
            required=GRANTS):
-    identity = {"repo_id": "repo", "actor": "owner"}
+    identity = {"actor": "owner"}
     if authorities is not None:
         identity["authorities"] = authorities if isinstance(authorities, str) else list(authorities)
-    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: identity)
+    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, repo_id: {"repo_id": repo_id, **identity})
     monkeypatch.setattr(doctor.served, "required_authorities", lambda *a: dict(required))
-    monkeypatch.setattr(doctor.served, "read_records", lambda *a, **k: {
-        "repo_id": "repo",
+    monkeypatch.setattr(doctor.served, "read_records", lambda *a, repo_id, **k: {
+        "repo_id": repo_id,
         "records": [{"ingest_offset": n, "record": r if isinstance(r, dict) else asdict(r)}
                     for n, r in enumerate(records, 1)],
         "stream_high_water": high_water,
@@ -195,33 +196,306 @@ def test_a_loose_receipt_is_a_stated_condition(
     assert stat.S_IMODE(path.stat().st_mode) == mode
 
 
-@pytest.mark.parametrize("side, reason", [
-    ("served", "served-record-invalid"), ("local", "local-record-invalid"),
-])
-def test_a_payload_that_does_not_match_its_digest_is_a_named_conflict(
-    runner, tmp_path, monkeypatch, side, reason
-):
+def _damage_local(path, event_id, column="payload_sha256", value="0" * 64):
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS outbox_record_is_immutable_update")
+        conn.execute(f"UPDATE outbox_record SET {column}=? WHERE event_id=?", (value, event_id))
+
+
+def test_a_damaged_served_record_has_one_way_out(runner, tmp_path, monkeypatch):
+    """Reconcile and the doctor give the same step, and neither sends you to the other."""
     _configure_served_repo(tmp_path, monkeypatch)
     record = _transition(tmp_path, 42)
-    remote = asdict(record)
-    if side == "served":
-        remote["payload_sha256"] = "0" * 64
-    else:
-        with sqlite3.connect(_rollout_paths(tmp_path).outbox_path) as conn:
-            conn.execute("DROP TRIGGER outbox_record_is_immutable_update")
-            conn.execute("UPDATE outbox_record SET payload_sha256=?", ("0" * 64,))
+    remote = {**asdict(record), "payload_sha256": "0" * 64}
     _serve(monkeypatch, records=[remote], decisions=[_decision_result(record)],
            high_water={record.origin_stream_id: 1})
-    result = runner.invoke(cli, ["authority", "reconcile", "--json"])
-    assert result.exit_code == 0, result.output
-    [conflict] = json.loads(result.output)["conflicts"]
-    assert conflict["reason"] == reason
-    assert "payload_sha256" in conflict["detail"]
-    assert conflict["next_command"].startswith("sprintctl authority ")
-    text = runner.invoke(cli, ["authority", "reconcile"])
-    assert conflict["next_command"] in text.output
+    [conflict] = _reconcile(runner)["conflicts"]
+    assert conflict["reason"] == "served-record-invalid"
+    assert conflict["next_step"] in runner.invoke(cli, ["authority", "reconcile"]).output
     refused = runner.invoke(cli, ["authority", "reconcile", "--apply"])
     assert refused.exit_code == 1 and "no local receipts were written" in refused.output
+
+    _owner(monkeypatch, [remote], {record.origin_stream_id: 1})
+    check = doctor.diagnose(_rollout_paths(tmp_path), None, repo_id="repo")["checks"]["server_sequence"]
+    assert (check["status"], check["reason"]) == ("fail", "server-record-integrity-invalid")
+    assert check["next_step"] == conflict["next_step"]
+    assert "ingest offset 1" in check["next_step"] and "operator" in check["next_step"]
+    for step in (check, conflict):
+        assert "next_command" not in step and "sprintctl authority" not in step["next_step"]
+
+
+@pytest.mark.parametrize("column, value", [("payload_sha256", "0" * 64), ("actor", "")])
+def test_a_damaged_local_copy_of_a_decided_command_is_settled_not_reissued(
+    runner, tmp_path, monkeypatch, column, value
+):
+    _configure_served_repo(tmp_path, monkeypatch)
+    records = [_transition(tmp_path, 41), _transition(tmp_path, 42)]
+    stream, paths = records[0].origin_stream_id, _rollout_paths(tmp_path)
+    _damage_local(paths.outbox_path, records[1].event_id, column, value)
+    _serve(monkeypatch, records=[asdict(r) for r in records],
+           decisions=[_decision_result(r) for r in records], high_water={stream: 2})
+    report = _reconcile(runner)
+    assert report["conflicts"] == [] and report["undelivered"] == []
+    [whole, damaged] = report["confirmed"]
+    assert whole["event_id"] == records[0].event_id and "local_damage" not in whole
+    assert (damaged["event_id"], damaged["outcome"]) == (records[1].event_id, "accepted")
+    assert damaged["local_damage"]
+    assert damaged["next_commands"][0] == "sprintctl authority reconcile --apply"
+    text = runner.invoke(cli, ["authority", "reconcile"]).output
+    assert f"the server accepted {records[1].event_id}" in text
+    assert "Do not issue it again" in text and "item status" not in text and "quarantine" not in text
+    # The advice works: both commands are settled, and closing the stream needs no acknowledgement.
+    assert runner.invoke(cli, ["authority", "reconcile", "--apply"]).exit_code == 0
+    result = _rollover(runner, "--apply")
+    assert result.exit_code == 0, result.output
+    _owner(monkeypatch, records, {stream: 2})
+    archived = doctor.diagnose(paths, None, repo_id="repo")["streams"][1]
+    assert (archived["status"], archived["not_on_server_count"]) == ("pass", 0)
+
+
+def test_a_decided_command_in_conflict_is_never_offered_for_reissue(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    accepted = _transition(tmp_path, 41)
+    _append_historical(tmp_path, "claim.renew")
+    _damage_local(_rollout_paths(tmp_path).outbox_path, accepted.event_id, "actor", "someone-else")
+    _serve(monkeypatch, records=[asdict(accepted)], decisions=[_decision_result(accepted)],
+           high_water={accepted.origin_stream_id: 1})
+    report = _reconcile(runner)
+    assert report["conflicts"][0]["reason"] == "semantic-record-mismatch"
+    [row] = [r for r in report["undelivered"] if r["event_id"] == accepted.event_id]
+    assert row["delivery"] == "accepted" and "do not reissue" in row["reissue"]
+
+
+def test_closing_a_stream_offline_gives_no_command_to_repeat(runner, tmp_path, monkeypatch):
+    """Without the server, any request may have been accepted."""
+    _configure_served_repo(tmp_path, monkeypatch)
+    record = _transition(tmp_path, 42)
+    dry = _quarantine(runner, record.origin_stream_id)
+    assert "may already have been accepted" in dry.output
+    assert "item status" not in dry.output
+    assert _quarantine(runner, record.origin_stream_id, "--apply", ACK, _digest(dry)).exit_code == 0
+    assert "item status" not in _rollover(runner).output
+
+
+@pytest.mark.parametrize("settled, wanted", [(False, "reconcile"), (True, "rollover")])
+def test_the_doctor_names_a_damaged_local_record(tmp_path, monkeypatch, settled, wanted):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record, paths = _transition(tmp_path, 42), _rollout_paths(tmp_path)
+    if settled:
+        authority_config.mark_terminal_authority_decision(paths, event_id=record.event_id, outcome="accepted")
+    _damage_local(paths.outbox_path, record.event_id)
+    _owner(monkeypatch, [record], {record.origin_stream_id: 1})
+    check = doctor.diagnose(paths, None, repo_id="repo")["checks"]["local_sequence"]
+    assert (check["status"], check["reason"]) == ("fail", "local-record-invalid")
+    assert (check["origin_seq"], check["event_id"]) == (1, record.event_id)
+    assert check["next_command"].startswith(f"sprintctl authority {wanted}")
+
+
+def test_a_payload_no_command_can_read_has_a_stated_step(tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record, paths = _transition(tmp_path, 42), _rollout_paths(tmp_path)
+    _damage_local(paths.outbox_path, record.event_id, "payload", "{private")
+    check = doctor.local_snapshot(paths.outbox_path)
+    assert (check["status"], check["reason"], check["origin_seq"]) == ("fail", "local-record-unreadable", 1)
+    assert "backup" in check["next_step"] and "private" not in json.dumps(check)
+
+
+def test_an_unreadable_live_outbox_has_a_next_command(tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    _append_historical(tmp_path, "never.valid")
+    check = doctor.local_snapshot(_rollout_paths(tmp_path).outbox_path)
+    assert check["reason"] == "outbox-inspection-unavailable"
+    assert check["next_command"].startswith("sprintctl authority reconcile")
+
+
+def test_a_damaged_retired_record_is_damage_not_divergence(mixed, monkeypatch):
+    paths, records, stream = mixed
+    remote = {**asdict(records[1]), "payload": {"changed": True}}
+    _owner(monkeypatch, [records[0], remote, records[2]], {stream: 3})
+    check = doctor.diagnose(paths, None, repo_id="repo")["checks"]["server_sequence"]
+    assert (check["reason"], check["ingest_offset"]) == ("server-record-integrity-invalid", 2)
+
+
+# --- why a served read failed ----------------------------------------------------
+
+class _Refused(RuntimeError):
+    def __init__(self, status, code):
+        super().__init__("secret-token-in-message")
+        self.code, self.status_code = code, status
+
+
+def _http_refusal(status, code):
+    error = RuntimeError("secret-token-in-message")
+    error.response = SimpleNamespace(status_code=status, json=lambda: {"error": {"code": code}})
+    return error
+
+
+@pytest.mark.parametrize("operation, check", [
+    ("identity_current", "authenticated_identity"), ("required_authorities", "command_authorization"),
+    ("read_records", "server_sequence"),
+])
+@pytest.mark.parametrize("error, status, reason", [
+    (ConnectionRefusedError("secret-token-in-message"), "unknown", "server-unreachable"),
+    (TimeoutError("secret-token-in-message"), "unknown", "server-unreachable"),
+    (_http_refusal(503, None), "unknown", "server-unreachable"),
+    (_Refused(401, "identity-revoked"), "fail", "credential-revoked"),
+    (_http_refusal(401, "identity-revoked"), "fail", "credential-revoked"),
+    (_Refused(401, "identity-required"), "fail", "credential-not-accepted"),
+    (_Refused(403, "repo-unauthorized"), "fail", "repository-not-authorized"),
+    (_Refused(403, "authority-denied"), "fail", "read-authority-missing"),
+    (_Refused(403, "secret-token-in-message"), "fail", "read-authority-missing"),
+    (CredentialResolutionError("secret-token-in-message"), "fail", "credential-file-unusable"),
+    (RuntimeError("secret-token-in-message"), "unknown", None),
+])
+def test_each_served_failure_is_told_apart_and_never_quoted(
+    runner, mixed, monkeypatch, operation, check, error, status, reason
+):
+    paths, records, stream = mixed
+    _owner(monkeypatch, records, {stream: 3})
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(doctor.served, operation, fail)
+    report = doctor.diagnose(paths, None, repo_id="repo")
+    row = report["checks"][check]
+    assert row["status"] == status
+    assert row["reason"] == reason or reason is None and row["reason"].endswith("-unavailable")
+    assert row["next_step"]
+    text = runner.invoke(cli, ["authority", "doctor", "--served"]).output
+    assert row["next_step"] in text
+    assert "secret-token" not in json.dumps(report) + text
+
+
+# --- a verdict for every stream ----------------------------------------------------
+
+def _healthy_after_rollover(closed, tmp_path, monkeypatch, served_ids=()):
+    """Roll the stream over, start a clean one, and serve both."""
+    old = _records(closed["paths"].outbox_path)
+    assert closed["apply"]().exit_code == 0
+    new = _append_note(tmp_path)
+    served = [r for r in old if r.event_id in served_ids] + [new]
+    _owner(monkeypatch, served, {new.origin_stream_id: 1})
+    return new
+
+
+def _records(path):
+    conn = outbox.open_outbox(path)
+    try:
+        return outbox.list_records(conn)
+    finally:
+        conn.close()
+
+
+def _judge(closed):
+    report = doctor.diagnose(closed["paths"], None, repo_id="repo", check_permissions=False)
+    return report, report["checks"]["archived_streams"], report["streams"][1:]
+
+
+def _run(command):
+    subprocess.run(["sh", "-c", command], check=True)
+
+
+def test_every_stream_has_a_verdict(runner, tmp_path, monkeypatch, closed):  # noqa: F811
+    new = _healthy_after_rollover(closed, tmp_path, monkeypatch, served_ids=closed["ids"][:1])
+    report, summary, [archive] = _judge(closed)
+    assert report["streams"][0] == {
+        "role": "current", "path": str(closed["paths"].outbox_path), "stream_id": new.origin_stream_id,
+        "status": "pass", "reason": "server-client-committed-prefix-aligned",
+    }
+    assert summary == {"status": "pass", "reason": "every-archived-stream-complete", "archive_count": 1}
+    assert archive == {
+        "role": "archive", "path": str(closed["archive"]), "stream_id": closed["archive"].name.split(".")[1],
+        "status": "pass", "reason": "archive-complete", "record_count": 3, "not_on_server_count": 2,
+    }
+    text = runner.invoke(cli, ["authority", "doctor", "--served", "--check-sequence"]).output
+    assert "2 of 3 record(s) never reached the server" in text
+
+
+def _garbage(path):
+    path.write_bytes(b"garbage" * 1000)
+
+
+def _lose_a_row(path):
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TRIGGER outbox_record_is_immutable_delete")
+        conn.execute("DELETE FROM outbox_record WHERE origin_seq=2")
+
+
+@pytest.mark.parametrize("harm, reason", [
+    (_garbage, "archive-unreadable"),
+    (lambda path: path.write_bytes(b""), "archive-unreadable"),
+    (_lose_a_row, "archive-unreadable"),
+    (Path.unlink, "archive-missing"),
+    (lambda path: (path.unlink(), path.mkdir()), "archive-not-regular"),
+    (lambda path: (path.unlink(), outbox.open_outbox(path).close()), "archive-holds-another-stream"),
+    (lambda path: _damage_local(path, _event_ids(path)[2]), "archived-record-damaged"),
+])
+def test_a_harmed_archive_fails_the_preflight_and_has_a_way_out(
+    runner, tmp_path, monkeypatch, closed, harm, reason  # noqa: F811
+):
+    _healthy_after_rollover(closed, tmp_path, monkeypatch, served_ids=closed["ids"][:2])
+    harm(closed["archive"])
+    report, summary, [archive] = _judge(closed)
+    assert report["status"] == "fail"
+    assert (summary["status"], summary["reason"]) == ("fail", "archived-stream-needs-attention")
+    assert (archive["status"], archive["reason"]) == ("fail", reason)
+    assert report["streams"][0]["status"] == "pass"
+    text = runner.invoke(cli, ["authority", "doctor", "--served", "--check-sequence"]).output
+    assert reason in text and archive["next_command"] in text
+    existed = closed["archive"].exists()
+    _run(archive["next_command"])
+    assert (closed["paths"].state_dir / "set-aside" / closed["archive"].name).exists() == existed
+    assert _judge(closed)[1]["reason"] == "no-archived-stream"
+
+
+def test_an_unread_ledger_leaves_an_archive_unknown(tmp_path, monkeypatch, closed):  # noqa: F811
+    _healthy_after_rollover(closed, tmp_path, monkeypatch)
+
+    def refused(*args, **kwargs):
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(doctor.served, "read_records", refused)
+    report, summary, [archive] = _judge(closed)
+    assert archive["status"] == summary["status"] == report["status"] == "unknown"
+    _garbage(closed["archive"])
+    assert _judge(closed)[1]["status"] == "fail"
+
+
+def test_a_hidden_kept_copy_is_judged(tmp_path, monkeypatch, closed):  # noqa: F811
+    """Rollover writes this when another rollover replaced the archive under it."""
+    _healthy_after_rollover(closed, tmp_path, monkeypatch)
+    kept = closed["archive"].with_name(f".{closed['archive'].name}.abcd1234.kept.db")
+    closed["archive"].rename(kept)
+    closed["archive"].with_name(closed["archive"].name.replace("quarantined.db", "rollover.json")).unlink()
+    _, summary, [row] = _judge(closed)
+    assert summary["status"] == "fail"
+    assert (row["role"], row["reason"]) == ("kept-copy", "kept-copy-hidden")
+    _run(row["next_command"])
+    _, summary, [row] = _judge(closed)
+    assert (row["status"], row["not_on_server_count"]) == ("pass", 3)
+    assert row["path"] == str(kept.with_name(kept.name[1:]))
+    _garbage(Path(row["path"]))
+    assert _judge(closed)[1]["status"] == "fail"
+
+
+def test_too_many_archives_stay_unknown(tmp_path, monkeypatch, closed):  # noqa: F811
+    _healthy_after_rollover(closed, tmp_path, monkeypatch)
+    monkeypatch.setattr(doctor, "MAX_ARCHIVES", 0)
+    assert _judge(closed)[1] == {"status": "unknown", "reason": "archive-count-limit"}
+
+
+def test_a_probe_does_not_need_the_command_authorities(mixed, monkeypatch):
+    paths, records, stream = mixed
+    _owner(monkeypatch, records, {stream: 3}, authorities=("work:read",))
+    row = {"id": 7, "actor": "owner", "session_id": "s", "state": "active"}
+    monkeypatch.setattr(doctor.served, "reservation_operation",
+                        lambda *a, **k: {"repo_id": "repo", "reservation": row})
+    report = doctor.diagnose(paths, None, repo_id="repo", check_permissions=False,
+                             probe_reservation_id=7, session_id="s")
+    assert report["checks"]["command_authorization"]["status"] == "fail"
+    assert report["checks"]["write_probe"]["status"] == "pass"
+    assert report["status"] == "fail"
 
 
 def test_the_doctor_names_a_served_record_that_fails_its_digest(mixed, monkeypatch):
@@ -297,7 +571,18 @@ def test_a_killed_rollover_copy_is_named_and_cleared(runner, tmp_path, monkeypat
     killed = subprocess.run([sys.executable, "-c", KILLED_ROLLOVER, str(tmp_path), stream, target], cwd=ROOT)
     assert killed.returncode == -signal.SIGKILL
     [copy] = authority_config.interrupted_rollover_copies(paths)
-    assert copy.redundant and copy.stream_id == stream
+    assert copy.stream_id == stream
+    if target == "partial":
+        # What it held cannot be known, so it is kept, though this one is no loss.
+        assert not copy.redundant and not copy.readable
+        assert _rollover(runner, *apply_flags).exit_code == 0
+        assert copy.path.exists()
+        _run(doctor.rollover_leftovers(paths)["copies"][0]["next_command"])
+        assert (paths.state_dir / "set-aside" / copy.path.name).exists()
+        assert doctor.rollover_leftovers(paths)["status"] == "pass"
+        assert _event_ids(closed["archive"]) == closed["ids"]
+        return
+    assert copy.redundant
     assert stat.S_IMODE(copy.path.stat().st_mode) == 0o600
     check = doctor.rollover_leftovers(paths)
     assert (check["status"], check["reason"]) == ("fail", "interrupted-rollover-copy")
@@ -336,6 +621,95 @@ def test_a_copy_that_may_be_the_only_one_is_kept(runner, closed, own_stream):  #
     [kept] = paths.state_dir.glob("*.kept.db")
     assert _event_ids(kept) == [record.event_id]
     assert authority_config.interrupted_rollover_copies(paths) == []
+
+
+def _copy_of(closed, stream=None):  # noqa: F811
+    stream = stream or closed["archive"].name.split(".")[1]
+    return closed["paths"].state_dir / f".authority-command-outbox.{stream}.quarantined.db.abcd1234"
+
+
+def _truncate(path):
+    path.write_bytes(path.read_bytes()[: path.stat().st_size * 3 // 4])
+
+
+@pytest.mark.parametrize("harm", [_truncate, _lose_a_row, lambda path: path.chmod(0)])
+def test_a_copy_that_cannot_be_read_completely_is_never_removed(
+    runner, tmp_path, closed, harm  # noqa: F811
+):
+    if os.geteuid() == 0:
+        pytest.skip("root can read every file")
+    copy = _copy_of(closed)
+    authority_config._copy_database(closed["paths"].outbox_path, copy)
+    harm(copy)
+    [found] = authority_config.interrupted_rollover_copies(closed["paths"])
+    assert not found.redundant and "keep it" in found.describe()
+    assert "rm " not in found.next_command
+    assert closed["apply"]().exit_code == 0
+    assert copy.exists()
+
+
+def test_a_partly_readable_only_copy_is_kept(tmp_path, closed):  # noqa: F811
+    """Most rows can still be read, and every one of those is in the live outbox."""
+    copy = _copy_of(closed)
+    for _ in range(200):
+        _append_note(tmp_path)
+    authority_config._copy_database(closed["paths"].outbox_path, copy)
+    size, page = copy.stat().st_size, 4096
+    with copy.open("r+b") as handle:
+        handle.seek(size - 6 * page)
+        handle.write(b"\xff" * page)
+    [found] = authority_config.interrupted_rollover_copies(closed["paths"])
+    assert not found.redundant and not found.readable
+
+
+def test_damage_outside_the_records_also_makes_a_copy_unreadable(closed):  # noqa: F811
+    """Every row reads, but the file is damaged where pending native requests can be."""
+    copy = _copy_of(closed)
+    authority_config._copy_database(closed["paths"].outbox_path, copy)
+    with sqlite3.connect(copy) as conn:
+        [page] = conn.execute("SELECT rootpage FROM sqlite_master WHERE type='index' "
+                              "AND tbl_name='outbox_record' LIMIT 1").fetchone()
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+    conn.close()
+    with copy.open("r+b") as handle:
+        handle.seek((page - 1) * size)
+        handle.write(b"\xff" * size)
+    [found] = authority_config.interrupted_rollover_copies(closed["paths"])
+    assert not found.redundant and not found.readable
+
+
+def test_rollover_leaves_a_copy_of_another_stream_alone(tmp_path, closed):  # noqa: F811
+    """Another stream's copy may belong to a rollover this one holds no lock against."""
+    paths, stream = closed["paths"], str(uuid4())
+    other = paths.state_dir / f"authority-command-outbox.{stream}.quarantined.db"
+    outbox.open_outbox(other).close()
+    copy = _copy_of(closed, stream)
+    authority_config._copy_database(other, copy)
+    [found] = authority_config.interrupted_rollover_copies(paths)
+    assert found.redundant
+    assert closed["apply"]().exit_code == 0
+    assert copy.exists()
+
+
+def test_looking_at_an_archive_creates_nothing_beside_it(closed):  # noqa: F811
+    assert closed["apply"]().exit_code == 0
+    with sqlite3.connect(closed["archive"]) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    conn.close()
+    before = sorted(os.listdir(closed["paths"].state_dir))
+    seen = []
+    original = sqlite3.connect
+
+    def watch(*args, **kwargs):
+        conn = original(*args, **kwargs)
+        conn.set_trace_callback(lambda _sql: seen.append(sorted(os.listdir(closed["paths"].state_dir))))
+        return conn
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sqlite3, "connect", watch)
+        assert authority_config.read_outbox_file(closed["archive"]) is not None
+    assert seen and all(names == before for names in seen)
+    assert sorted(os.listdir(closed["paths"].state_dir)) == before
 
 
 # --- directories -------------------------------------------------------------------

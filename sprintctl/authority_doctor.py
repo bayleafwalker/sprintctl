@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import asdict
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import stat
 from uuid import UUID
@@ -24,8 +25,15 @@ MAX_RECORD_BYTES = 1_048_576
 MAX_TOTAL_RECORD_BYTES = 64 * 1_048_576
 MAX_REMOTE_ROWS = 10_000
 MAX_LISTED_RETIRED = 100
+MAX_ARCHIVES = 100
 # The served operations that carry this checkout's authority commands.
 COMMAND_OPERATIONS = ("work.lifecycle.arbitrate", "work.batch.apply")
+# Refusal codes that are repeated in a report.  Any other code is not shown:
+# text a server or driver chose could carry a credential.
+SERVER_CODES = frozenset({
+    "authority-denied", "authority-required", "credential-invalid", "identity-invalid",
+    "identity-required", "identity-revoked", "principal-epoch-stale", "repo-unauthorized",
+})
 _TEXT_COLUMNS = (
     "origin_stream_id", "event_id", "record_class", "event_type", "actor",
     "runtime_session_id", "occurred_at", "basis_revision", "correlation_id",
@@ -50,6 +58,10 @@ def _is_retired(record: outbox.OutboxRecord) -> bool:
     return contracts.RETIRED_RECORD_TYPE_CLASSES.get(record.event_type) == record.record_class
 
 
+def _payload_intact(record: outbox.OutboxRecord) -> bool:
+    return outbox._canonical_payload(record.payload)[2] == record.payload_sha256
+
+
 def _content_digest(record: outbox.OutboxRecord) -> str:
     """Return a digest to compare a local record with its served copy.
 
@@ -60,10 +72,69 @@ def _content_digest(record: outbox.OutboxRecord) -> str:
         return pg._prepare_ingest_record(
             record, allowed_classes=frozenset({"observation", "authority-command"})
         ).record_sha256
-    if outbox._canonical_payload(record.payload)[2] != record.payload_sha256:
+    if not _payload_intact(record):
         raise ValueError("retired record payload does not match its digest")
     content = json.dumps(asdict(record), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "retired:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def served_failure(exc: Exception, otherwise: str) -> dict:
+    """Say why a served read failed, and what to do; never render its message.
+
+    A refusal is a known answer and fails.  A server that did not answer, or an
+    error that is not recognised, leaves the evidence unknown.
+    """
+    from .vuoro_credentials import CredentialResolutionError
+
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    code = getattr(exc, "code", None)
+    if response is not None:
+        try:
+            code = response.json()["error"]["code"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    evidence = {}
+    if type(status) is int:
+        evidence["http_status"] = status
+        if isinstance(code, str) and code in SERVER_CODES:
+            evidence["server_code"] = code
+    if isinstance(exc, CredentialResolutionError):
+        return _check("fail", "credential-file-unusable", next_step=(
+            "Put the credential issued for this server in the profile's credential file, "
+            "a regular file with mode 0600."))
+    if type(status) is not int:
+        try:
+            from httpx import TransportError
+        except ImportError:
+            TransportError = TimeoutError  # type: ignore[misc,assignment]
+        if isinstance(exc, (TimeoutError, ConnectionError, TransportError)):
+            return _check("unknown", "server-unreachable", next_step=(
+                "Check the network and the profile's endpoint, then run the doctor again. "
+                "This says nothing about the credential."))
+        return _check("unknown", otherwise, next_step=(
+            "Run 'sprintctl doctor' to check the profile, credential and server."))
+    if status == 401 and code == "identity-revoked":
+        return _check("fail", "credential-revoked", **evidence, next_step=(
+            "Issue a replacement credential and put it in the profile's credential file. "
+            "Keep .sprintctl as it is."))
+    if status == 401:
+        return _check("fail", "credential-not-accepted", **evidence, next_step=(
+            "The server does not know this credential. Put one issued for this server in the "
+            "profile's credential file."))
+    if status == 403 and code == "repo-unauthorized":
+        return _check("fail", "repository-not-authorized", **evidence, next_step=(
+            "Check repo_id in .sprintctl/backend.json. If it is right, ask for a credential that "
+            "covers this repository."))
+    if status == 403:
+        return _check("fail", "read-authority-missing", **evidence, next_step=(
+            "The credential is valid but may not read. Ask the server's operator to grant it "
+            "work:read."))
+    if status in {502, 503, 504}:
+        return _check("unknown", "server-unreachable", **evidence, next_step=(
+            "The server is not available. Run the doctor again later."))
+    return _check("unknown", otherwise, **evidence, next_step=(
+        "Report the status and code to the server's operator."))
 
 
 def local_snapshot(path: Path) -> dict:
@@ -118,8 +189,18 @@ def local_snapshot(path: Path) -> dict:
             retired = []
             receipt_event_ids = []
             for value in records:
-                json.loads(value["payload"], object_pairs_hook=_unique_object)
+                try:
+                    json.loads(value["payload"], object_pairs_hook=_unique_object)
+                except (ValueError, RecursionError):
+                    return _check("fail", "local-record-unreadable", stream_id=stream,
+                                  origin_seq=value["origin_seq"], next_step=(
+                        "No command can read past this record. Keep the outbox and restore it from "
+                        "a backup; do not remove the record."))
                 record = outbox._record_from_row(value)
+                if not _payload_intact(record):
+                    return _check("fail", "local-record-invalid", stream_id=stream,
+                                  origin_seq=record.origin_seq, event_id=str(UUID(record.event_id)),
+                                  record_class=record.record_class)
                 digests[record.origin_seq] = {"event_id": record.event_id, "digest": _content_digest(record)}
                 if _is_retired(record):
                     retired.append({"origin_seq": record.origin_seq, "event_id": record.event_id,
@@ -141,26 +222,21 @@ def local_snapshot(path: Path) -> dict:
                           next_origin_seq=next_seq, record_count=n, retired_records=retired,
                           receipt_event_ids=receipt_event_ids, record_digests=digests)
     except (OSError, sqlite3.Error, ValueError, TypeError, LookupError, RecursionError):
-        return _check("unknown", "outbox-inspection-unavailable")
+        return _check("unknown", "outbox-inspection-unavailable", next_command=authority_recovery.RECONCILE,
+                      next_step="If that cannot read the outbox either, keep the file and restore it "
+                                "from a backup.")
 
 
-def remote_prefix(profile, *, repo_id: str, snapshot: dict) -> dict:
-    """Inspect a bounded, offset-ordered owner ledger, not just its cursor."""
+def read_ledger(profile, *, repo_id: str) -> dict:
+    """Read the owner's bounded, offset-ordered ledger once, for every stream."""
     after = total = total_bytes = 0
-    matching = {}
-    high_water = None
+    rows, cursors = [], []
     while True:
         response = served.read_records(profile, repo_id=repo_id, after_offset=after, limit=250)
         if response.get("repo_id") != repo_id:
             return _check("fail", "server-repository-mismatch")
         page = response.get("records")
-        cursors = response.get("stream_high_water")
-        cursor = cursors.get(snapshot["stream_id"]) if isinstance(cursors, dict) else None
-        if type(cursor) is not int or cursor < 0:
-            return _check("unknown", "server-stream-cursor-unavailable")
-        if high_water is not None and high_water != cursor:
-            return _check("unknown", "server-stream-changed-during-read")
-        high_water = cursor
+        cursors.append(response.get("stream_high_water"))
         if not isinstance(page, list) or len(page) > 250:
             return _check("unknown", "server-record-page-invalid")
         for entry in page:
@@ -178,19 +254,36 @@ def remote_prefix(profile, *, repo_id: str, snapshot: dict) -> dict:
             total_bytes += size
             if size > MAX_RECORD_BYTES or total_bytes > MAX_TOTAL_RECORD_BYTES:
                 return _check("unknown", "server-record-inspection-byte-limit")
-            if raw.get("origin_stream_id") != snapshot["stream_id"]:
-                continue
-            try:
-                record = outbox.OutboxRecord(**raw)
-                digest = _content_digest(record)
-            except (TypeError, ValueError):
-                return _check("fail", "server-record-integrity-invalid", ingest_offset=offset,
-                              next_command=authority_recovery.RECONCILE)
-            if record.origin_seq in matching:
-                return _check("fail", "server-stream-duplicate-sequence")
-            matching[record.origin_seq] = {"event_id": record.event_id, "digest": digest}
+            rows.append((offset, raw))
         if len(page) < 250:
-            break
+            return _check("pass", "ledger-read", rows=rows, cursors=cursors)
+
+
+def remote_prefix(ledger: dict, snapshot: dict) -> dict:
+    """Judge the live stream by the ledger's records, not just its cursor."""
+    if ledger["status"] != "pass":
+        return ledger
+    high_water = None
+    for page in ledger["cursors"]:
+        cursor = page.get(snapshot["stream_id"]) if isinstance(page, dict) else None
+        if type(cursor) is not int or cursor < 0:
+            return _check("unknown", "server-stream-cursor-unavailable")
+        if high_water is not None and high_water != cursor:
+            return _check("unknown", "server-stream-changed-during-read")
+        high_water = cursor
+    matching = {}
+    for offset, raw in ledger["rows"]:
+        if raw.get("origin_stream_id") != snapshot["stream_id"]:
+            continue
+        try:
+            record = outbox.OutboxRecord(**raw)
+            digest = _content_digest(record)
+        except (TypeError, ValueError):
+            return _check("fail", "server-record-integrity-invalid", ingest_offset=offset,
+                          next_step=authority_recovery.served_damage_step(offset))
+        if record.origin_seq in matching:
+            return _check("fail", "server-stream-duplicate-sequence")
+        matching[record.origin_seq] = {"event_id": record.event_id, "digest": digest}
     waiting = next((row for row in snapshot["retired_records"] if row["origin_seq"] > high_water), None)
     if waiting is not None:
         return _check("fail", "retired-record-blocks-stream", server_next_origin_seq=high_water + 1,
@@ -289,6 +382,83 @@ def rollover_leftovers(paths) -> dict:
     ])
 
 
+def archived_stream(archived: authority_config.ArchivedOutbox, ledger: dict | None) -> dict:
+    """Judge one closed stream's file: is what rollover kept still all there?
+
+    Closing a stream was the operator's decision, so records the server does
+    not have are counted, not failed.  Losing or damaging them afterwards fails.
+    """
+    path = archived.path
+    result = {"role": archived.role, "path": str(path), "stream_id": archived.stream_id}
+    files = [file for file in (path, *(Path(f"{path}{end}") for end in ("-journal", "-wal", "-shm")))
+             if file.exists() or file.is_symlink()]
+    files += [archived.manifest] if archived.manifest is not None else []
+
+    def lost(reason: str, **evidence) -> dict:
+        return {**result, **_check("fail", reason, **evidence, next_step=(
+            "Keep the file and restore it from a backup. If there is none, this command sets it "
+            "aside, and the doctor no longer reports it:"
+        ), next_command=authority_config.set_aside_command(*(files or [path])))}
+
+    try:
+        if archived.role == "archive" and path not in files:
+            return lost("archive-missing")
+        if path.is_symlink() or not path.is_file():
+            return lost("archive-not-regular")
+        if path.stat().st_size > 2 * MAX_TOTAL_RECORD_BYTES:
+            return {**result, **_check("unknown", "archive-inspection-byte-limit")}
+    except OSError:
+        return lost("archive-unreadable")
+    records = authority_config.read_outbox_file(path)
+    if records is None:
+        return lost("archive-unreadable")
+    if {row["origin_stream_id"] for row in records} != {archived.stream_id}:
+        return lost("archive-holds-another-stream")
+    result["record_count"] = len(records)
+    if path.name.startswith("."):
+        visible = path.with_name(path.name.lstrip("."))
+        return {**result, **_check(
+            "fail", "kept-copy-hidden",
+            next_step="It may hold the only copy of some records. Give it a visible name:",
+            next_command=f"mv -n -- {shlex.quote(str(path))} {shlex.quote(str(visible))}")}
+    if ledger is None or ledger["status"] != "pass":
+        return {**result, **_check("unknown", "archive-readable-but-server-ledger-unavailable")}
+    served_ids = {raw.get("event_id") for _, raw in ledger["rows"]
+                  if raw.get("origin_stream_id") == archived.stream_id}
+    result["not_on_server_count"] = sum(row["event_id"] not in served_ids for row in records)
+    damaged = [row for row in records if not _row_intact(row)]
+    if damaged:
+        result["damaged_sequences"] = [row["origin_seq"] for row in damaged][:MAX_LISTED_RETIRED]
+    if any(row["event_id"] not in served_ids for row in damaged):
+        return lost("archived-record-damaged")
+    return {**result, **_check("pass", "archive-complete")}
+
+
+def _row_intact(row: dict) -> bool:
+    try:
+        return outbox._canonical_payload(json.loads(row["payload"]))[2] == row["payload_sha256"]
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _worst(statuses) -> str:
+    statuses = set(statuses)
+    return next((status for status in ("fail", "unknown") if status in statuses), "pass")
+
+
+def archived_streams(verdicts: list[dict], *, complete: bool = True) -> dict:
+    """Summarise the closed streams' verdicts, so the overall result follows the worst."""
+    if not complete:
+        return _check("unknown", "archive-count-limit")
+    if not verdicts:
+        return _check("pass", "no-archived-stream", archive_count=0)
+    status = _worst(row["status"] for row in verdicts)
+    return _check(status, {
+        "pass": "every-archived-stream-complete", "unknown": "archived-stream-unverified",
+        "fail": "archived-stream-needs-attention",
+    }[status], archive_count=len(verdicts))
+
+
 def command_authorization(profile, identity: dict) -> dict:
     """Compare the caller's authorities, as the owner reports them, with the catalog.
 
@@ -298,8 +468,8 @@ def command_authorization(profile, identity: dict) -> dict:
     """
     try:
         required = served.required_authorities(profile)
-    except Exception:
-        return _check("unknown", "operation-catalog-unavailable")
+    except Exception as exc:
+        return served_failure(exc, "operation-catalog-unavailable")
     absent = [name for name in COMMAND_OPERATIONS if name not in required]
     if absent:
         return _check("fail", "command-operation-not-served", missing_operations=absent)
@@ -329,10 +499,33 @@ def render_details(check: dict) -> list[str]:
     for name, authority in check.get("missing_authorities", {}).items():
         lines.append(f"{name} needs {authority}")
     lines += [f"missing from the server: {name}" for name in check.get("missing_operations", ())]
+    if "server_code" in check:
+        lines.append(f"the server answered {check['http_status']} {check['server_code']}")
+    if "next_step" in check:
+        lines.append(f"next: {check['next_step']}")
     if "next_command" in check:
         lines.append(f"next: {check['next_command']}")
     lines += [f"next: {copy['next_command']}" for copy in check.get("copies", ())]
     return lines
+
+
+def _damaged_record_command(paths, snapshot: dict) -> str:
+    """A damaged command is settled from the server's copy; after that, close the stream."""
+    try:
+        settled = snapshot["record_class"] != outbox.AUTHORITY_COMMAND or (
+            authority_config.terminal_authority_outcome(paths, event_id=snapshot["event_id"]) is not None
+        )
+    except (authority_config.AuthorityCommandConfigError, OSError):
+        settled = False
+    return authority_recovery.ROLLOVER if settled else authority_recovery.RECONCILE
+
+
+def render_stream(row: dict) -> list[str]:
+    """Return the text lines for one closed stream."""
+    lines = [f"{row['role']} {row['path']}: {row['status']} ({row['reason']})"]
+    if row.get("not_on_server_count"):
+        lines.append(f"  {row['not_on_server_count']} of {row['record_count']} record(s) never reached the server")
+    return lines + [f"  {line}" for line in render_details(row)]
 
 
 def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
@@ -348,18 +541,21 @@ def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
         actor = identity["actor"]
         checks["authenticated_identity"] = _check("pass", "authenticated-owner-read")
         exercised.append("work.identity.current")
-    except Exception:
-        checks["authenticated_identity"] = _check("unknown", "authenticated-owner-read-unavailable")
+    except Exception as exc:
+        checks["authenticated_identity"] = served_failure(exc, "authenticated-owner-read-unavailable")
     checks["command_authorization"] = (
         _check("unknown", "authenticated-identity-unavailable") if actor is None
         else command_authorization(profile, identity)
     )
     if check_permissions:
         checks["terminal_permissions"] = terminal_permissions(paths.terminal_dir)
+    streams = []
     if check_sequence:
         snapshot = local_snapshot(paths.outbox_path)
         checks["local_sequence"] = {key: value for key, value in snapshot.items()
                                     if key not in {"receipt_event_ids", "record_digests", "retired_records"}}
+        if snapshot["reason"] == "local-record-invalid":
+            checks["local_sequence"]["next_command"] = _damaged_record_command(paths, snapshot)
         if snapshot.get("retired_records"):
             checks["local_sequence"].update(
                 retired_record_count=len(snapshot["retired_records"]),
@@ -367,16 +563,36 @@ def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
             )
         checks["rollover_leftovers"] = rollover_leftovers(paths)
         checks["stream_quarantine"] = quarantine_check(paths, snapshot)
-        checks["server_sequence"] = _check("unknown", "local-stream-unavailable")
-        if snapshot["status"] == "pass" and actor is not None:
+        checks["server_sequence"] = _check(
+            "unknown", "authenticated-identity-unavailable" if actor is None else "local-stream-unavailable")
+        try:
+            closed = authority_config.archived_outboxes(paths)
+        except OSError:
+            closed = None
+        ledger = None
+        if actor is not None and (snapshot["status"] == "pass" or closed):
             try:
-                checks["server_sequence"] = remote_prefix(profile, repo_id=repo_id, snapshot=snapshot)
-                if local_snapshot(paths.outbox_path) != snapshot:
+                ledger = read_ledger(profile, repo_id=repo_id)
+                exercised.append("work.read.records")
+            except Exception as exc:
+                ledger = served_failure(exc, "server-stream-read-unavailable")
+            if snapshot["status"] == "pass":
+                checks["server_sequence"] = remote_prefix(ledger, snapshot)
+                if ledger["status"] == "pass" and local_snapshot(paths.outbox_path) != snapshot:
                     checks["server_sequence"] = _check("unknown", "local-stream-changed-during-read")
                 checks["stream_quarantine"] = quarantine_check(paths, snapshot)
-                exercised.append("work.read.records")
-            except Exception:
-                checks["server_sequence"] = _check("unknown", "server-stream-read-unavailable")
+        live = [checks[name] for name in ("local_sequence", "stream_quarantine", "server_sequence")]
+        status = _worst(row["status"] for row in live)
+        streams.append({
+            "role": "current", "path": str(paths.outbox_path), "stream_id": snapshot.get("stream_id"),
+            **_check(status, next(row["reason"] for row in reversed(live) if row["status"] == status)),
+        })
+        if closed is None:
+            checks["archived_streams"] = _check("unknown", "state-directory-unavailable")
+        else:
+            verdicts = [archived_stream(row, ledger) for row in closed[:MAX_ARCHIVES]]
+            checks["archived_streams"] = archived_streams(verdicts, complete=len(closed) <= MAX_ARCHIVES)
+            streams += verdicts
     checks["write_probe"] = _check("unknown", "explicit-own-reservation-probe-required")
     if probe_reservation_id is not None:
         write_attempted = False
@@ -407,9 +623,8 @@ def diagnose(paths, profile, *, repo_id: str, check_permissions: bool = True,
             except Exception:
                 checks["write_probe"] = _check("unknown", "probe-failed-or-outcome-unknown")
         checks["write_probe"].update(reservation_id=probe_reservation_id, write_attempted=write_attempted)
-    status = "fail" if any(row["status"] == "fail" for row in checks.values()) else (
-        "unknown" if any(row["status"] == "unknown" for row in checks.values()) else "pass")
-    return {"repo_id": repo_id, "status": status, "checks": checks,
+    status = _worst(row["status"] for row in checks.values())
+    return {"repo_id": repo_id, "status": status, "checks": checks, "streams": streams,
             "operations_exercised": exercised, "authorizes_command_submission": False,
             "scope": "Selected preflight observations; other operations still require their own authorization.",
             "write_probe_scope": "Selected reservation activity; actor/session metadata checks are advisory and not atomic ownership proof.",

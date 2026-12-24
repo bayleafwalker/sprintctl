@@ -22,6 +22,19 @@ RECONCILE = "sprintctl authority reconcile --json"
 SYNC = "sprintctl authority sync --json"
 DOCTOR = "sprintctl authority doctor --served --check-sequence --json"
 
+# Our own words: the validator's message can repeat the damaged value.
+DAMAGE = "a field is not valid or the payload does not match its digest"
+ROLLOVER = "sprintctl authority rollover --reason '<why>'"
+
+
+def served_damage_step(ingest_offset: int) -> str:
+    """Say what to do about a served record that fails its own digest."""
+    return (
+        f"Only the server's operator can repair this. Report the record at ingest offset {ingest_offset}. "
+        "Until then, do not quarantine the stream or issue the command again."
+    )
+
+
 # Sequences are bounded so that a malformed message cannot reach int()'s digit
 # limit.  The authority names the stream; a gap in another stream is not ours.
 _SEQUENCE_GAP = re.compile(
@@ -156,7 +169,7 @@ def _next_commands(stream, receipts, state: str, stream_id: str) -> list[str]:
         commands.append(
             f"sprintctl authority quarantine --stream-id {stream_id} --reason '<why>'"
         )
-    return [*commands, "sprintctl authority rollover --reason '<why>'"]
+    return [*commands, ROLLOVER]
 
 
 def needs_recovery(blocker: dict[str, object] | None) -> bool:
@@ -291,7 +304,7 @@ def _reissue(record: outbox.OutboxRecord, status: str, delivery: str) -> str:
     if delivery == "unknown":
         kind = "sprint" if record.event_type.startswith("sprint.") else "item"
         return (f"it may already have been accepted: check 'sprintctl {kind} show --id {target}' "
-                f"first; only if it was not: {command}")
+                "before you issue it again")
     return f"after rollover, if still wanted: {command}"
 
 

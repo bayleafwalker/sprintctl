@@ -114,9 +114,53 @@ credential, leaves the check `unknown`, which fails the preflight. A command can
 still be refused on its own merits, such as a stale basis revision.
 
 `rollover_leftovers` names a hidden working copy that a killed rollover left. If
-it holds nothing that is not kept elsewhere, the next command removes it.
-Otherwise it may be the only copy, and the command gives it a visible name.
-Do not run either command while a rollover is running.
+it was read completely and holds nothing that is not kept elsewhere, the next
+command removes it. Otherwise it may be the only copy: the command gives it a
+visible name or, if it cannot be read completely, moves it to
+`.sprintctl/set-aside/`. Do not run any of these while a rollover is running.
+
+`streams` gives a verdict for the current stream and for every closed one: each
+archive, and each other copy that rollover or an operator kept. The overall
+status follows the worst. A closed stream passes while its file is complete.
+Records that the server does not have were left behind on purpose when the
+stream was closed, so they are counted (`not_on_server_count`) and do not fail
+it. A file that is missing or cannot be read completely, or a damaged record that
+the server does not have, fails. Restore the file from a backup, or set it aside
+with the command shown; the doctor does not look in `.sprintctl/set-aside/`.
+
+A served read that fails says why. No answer (`server-unreachable`) stays
+`unknown`. A refusal fails: `credential-revoked`, `credential-not-accepted`,
+`credential-file-unusable`, `repository-not-authorized` or
+`read-authority-missing`. The report never quotes the error message.
+
+### JSON report
+
+`--json` prints one object. Fields can be added; ignore the ones you do not know.
+
+| Field | Content |
+|---|---|
+| `repo_id` | The repository that was checked |
+| `status` | `pass`, `fail` or `unknown`: the worst of `checks` |
+| `checks` | One object per check, by name |
+| `streams` | One object per stream file; empty without `--check-sequence` |
+| `operations_exercised` | Served operations that answered |
+| `authorizes_command_submission` | Always `false` |
+| `scope`, `write_probe_scope`, `retired_paths` | Fixed notes |
+
+Every check and stream has `status` and `reason`, a stable code. Either can have
+`next_step` (text), `next_command` (a shell command), and `http_status` with
+`server_code` for a refused read. The checks are `authenticated_identity`,
+`command_authorization`, `write_probe`; `terminal_permissions` with
+`--check-permissions`; and `local_sequence`, `rollover_leftovers`,
+`stream_quarantine`, `server_sequence`, `archived_streams` with
+`--check-sequence`. Without either option both groups run.
+
+| Stream field | Content |
+|---|---|
+| `role` | `current`, `archive` or `kept-copy` |
+| `path`, `stream_id` | The file and its stream; `stream_id` is `null` if the live outbox has none |
+| `record_count`, `not_on_server_count` | Closed streams, when they could be determined |
+| `damaged_sequences` | Closed streams: records that do not match their digest, at most 100 |
 
 An authenticated read does not prove write access. Without an explicit probe,
 `write_probe` remains unknown and the command exits 1. To record ordinary
@@ -251,8 +295,15 @@ The producer outbox fingerprint and served ingestion fingerprint are distinct
 integrity domains. Compare canonical record content through `reconcile`, not
 their separately stored `record_sha256` columns.
 
-A record whose payload does not match its own digest is a conflict:
-`local-record-invalid` or `served-record-invalid`, with a `next_command`.
+A record can be damaged: a field is not valid, or the payload does not match its
+digest. If the server decided a command whose local copy is damaged, `reconcile`
+lists it under `confirmed` with `local_damage`. Do not issue it again: run
+`reconcile --apply`, then `rollover`. If the server's copy is damaged, the conflict
+is `served-record-invalid`. Only the server's operator can repair that, and the
+doctor says the same.
+
+`quarantine` and `rollover` do not ask the server. For a request that it may have
+accepted they say how to check, and print no command that would repeat it.
 
 Every command that reads receipts refuses a receipt that is not `0600`, or a
 receipt directory open to others, and prints the `chmod` that fixes it. Check the

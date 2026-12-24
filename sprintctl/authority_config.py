@@ -473,22 +473,27 @@ class RolloverCopy:
 
     path: Path
     stream_id: str
-    #: Nothing is lost by removing it: the copy was never finished, so that run
-    #: cleared nothing, or the live outbox or the archive holds every record.
+    #: Nothing is lost by removing it: it was read completely, and the live
+    #: outbox or the archive holds every record.  An empty file holds nothing.
     redundant: bool
+    #: False if any part of it could not be read, so its content is not known.
+    readable: bool = True
 
     @property
     def next_command(self) -> str:
         if self.redundant:
             names = " ".join(shlex.quote(str(p)) for p in self._files())
             return f"rm -- {names}"
+        if not self.readable:
+            return set_aside_command(*self._files())
         kept = self.path.with_name(f"{self.path.name.lstrip('.')}.kept.db")
         return f"mv -n -- {shlex.quote(str(self.path))} {shlex.quote(str(kept))}"
 
     def describe(self) -> str:
         state = (
             "holds nothing that is not kept elsewhere" if self.redundant
-            else "may hold the only copy of some records; keep it"
+            else "may hold the only copy of some records; keep it" if self.readable
+            else "cannot be read completely and may hold the only copy of some records; keep it"
         )
         return f"An interrupted rollover left {self.path}. It {state}:\n    {self.next_command}"
 
@@ -523,29 +528,99 @@ def interrupted_rollover_copies(paths: AuthorityCommandPaths) -> list[RolloverCo
             continue
         path, stream_id = paths.state_dir / name, match[1]
         archive = paths.state_dir / f"authority-command-outbox.{stream_id}.quarantined.db"
-        records = _records_at_rest(path)
-        redundant = os.access(path, os.R_OK) and (not records or any(
-            records <= _records_at_rest(other, live=other == paths.outbox_path)
-            for other in (archive, paths.outbox_path)
+        records = read_outbox_file(path)
+        empty = path.is_file() and path.stat().st_size == 0
+        redundant = empty or (records is not None and any(
+            _holds(other, records) for other in (
+                read_outbox_file(archive), read_outbox_file(paths.outbox_path, live=True),
+            )
         ))
-        found.append(RolloverCopy(path, stream_id, redundant))
+        found.append(RolloverCopy(path, stream_id, redundant, readable=empty or records is not None))
     return found
 
 
-def _records_at_rest(path: Path, *, live: bool = False) -> set[tuple]:
-    """Return the records of an outbox file; empty if it is missing or incomplete.
+def _holds(other: list[dict] | None, records: list[dict]) -> bool:
+    return other is not None and {tuple(r.items()) for r in records} <= {
+        tuple(r.items()) for r in other
+    }
 
-    Only the live outbox can have a write-ahead log.  Other files are opened as
-    immutable, so that looking at one creates nothing beside it.
+
+def read_outbox_file(path: Path, *, live: bool = False) -> list[dict] | None:
+    """Return every record of an outbox file, or ``None`` if any may be missing.
+
+    ``None`` never means empty: a missing, damaged or unfinished file gives no
+    evidence of what it held.  Reading creates nothing beside a file that has no
+    write-ahead log; the live outbox, and one an old rollover renamed, can.
     """
-    if not path.is_file() or Path(f"{path}-journal").exists():
-        return set()
-    uri = f"{path.resolve().as_uri()}?mode=ro{'' if live else '&immutable=1'}"
     try:
+        if not path.is_file() or Path(f"{path}-journal").exists():
+            return None
+        log = Path(f"{path}-wal")
+        immutable = not live and not (log.exists() and log.stat().st_size)
+        uri = f"{path.resolve().as_uri()}?mode=ro{'&immutable=1' if immutable else ''}"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
-            return {tuple(row) for row in conn.execute("SELECT * FROM outbox_record")}
-    except sqlite3.Error:
-        return set()
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            if [row[0] for row in conn.execute("PRAGMA quick_check")] != ["ok"]:
+                return None
+            following = dict(conn.execute("SELECT origin_stream_id,next_origin_seq FROM outbox_stream"))
+            records = [dict(row) for row in conn.execute(
+                "SELECT * FROM outbox_record ORDER BY origin_stream_id,origin_seq")]
+        for stream_id, next_seq in following.items():
+            if [r["origin_seq"] for r in records if r["origin_stream_id"] == stream_id] != list(range(1, next_seq)):
+                return None
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return None
+    return records if {r["origin_stream_id"] for r in records} <= set(following) else None
+
+
+def set_aside_command(*files: Path) -> str:
+    """Return the command that moves files out of the doctor's sight, keeping them."""
+    directory = shlex.quote(str(files[0].parent / "set-aside"))
+    names = " ".join(shlex.quote(str(path)) for path in files)
+    return f"mkdir -p -m 700 {directory} && mv -n -- {names} {directory}/"
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedOutbox:
+    """A closed stream's file: its archive, or another copy rollover kept."""
+
+    path: Path
+    stream_id: str
+    role: str  # "archive" or "kept-copy"
+    #: The rollover's own record, for an archive.  It can outlive the archive.
+    manifest: Path | None = None
+
+
+_ARCHIVED_OUTBOX = re.compile(
+    r"\.?authority-command-outbox\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.(.+)"
+)
+
+
+def archived_outboxes(paths: AuthorityCommandPaths) -> list[ArchivedOutbox]:
+    """List every closed stream's file, and every archive that should exist.  Reads only.
+
+    Any name rollover, its printed commands or an operator's rename can give is
+    included, except the working copies ``interrupted_rollover_copies`` lists.
+    """
+    try:
+        names = set(os.listdir(paths.state_dir))
+    except FileNotFoundError:
+        return []
+    found = {}
+    for name in sorted(names):
+        match = _ARCHIVED_OUTBOX.fullmatch(name)
+        if match is None or _ROLLOVER_COPY.fullmatch(name) or name.endswith(("-journal", "-wal", "-shm")):
+            continue
+        stream_id, rest = match.groups()
+        archive = f"authority-command-outbox.{stream_id}.quarantined.db"
+        if name == archive or name == f"authority-command-outbox.{stream_id}.rollover.json":
+            manifest = paths.state_dir / f"authority-command-outbox.{stream_id}.rollover.json"
+            found[archive] = ArchivedOutbox(
+                paths.state_dir / archive, stream_id, "archive", manifest if manifest.name in names else None)
+        elif not rest.startswith("rollover.json"):
+            found[name] = ArchivedOutbox(paths.state_dir / name, stream_id, "kept-copy")
+    return list(found.values())
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
@@ -668,14 +743,18 @@ __all__ = [
     "AuthorityCommandMode",
     "AuthorityCommandPaths",
     "AuthorityCommandStatus",
+    "ArchivedOutbox",
     "RolloverCopy",
     "authority_command_paths",
     "authority_command_status",
     "terminal_authority_outcome",
     "archive_terminal_authority_outbox",
+    "archived_outboxes",
     "interrupted_rollover_copies",
     "load_authority_command_config",
     "is_terminal_authority_decision",
     "mark_terminal_authority_decision",
+    "read_outbox_file",
+    "set_aside_command",
     "set_authority_command_mode",
 ]
