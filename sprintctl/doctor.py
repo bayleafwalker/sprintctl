@@ -258,6 +258,22 @@ def _probe_local_schema(environ: Mapping[str, str]) -> dict[str, Any]:
     return result
 
 
+_unfinished: list[threading.Thread] = []
+
+
+def leave_unfinished_checks(code: int) -> None:
+    """End the process now if a check that timed out still runs.
+
+    A blocked name lookup cannot be cancelled, and the interpreter waits for
+    its thread at exit, long after the report is complete.
+    """
+    if any(thread.is_alive() for thread in _unfinished):
+        click.get_current_context().find_root().close()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+
 class ProbeTimeout(TimeoutError):
     """The served checks ran out of time; the message is ours, so it can be shown."""
 
@@ -279,10 +295,12 @@ def _within(deadline: float, func: Callable[..., Any], *args: Any, **kwargs: Any
         except Exception as exc:
             outcome.put((None, exc))
 
-    threading.Thread(target=run, daemon=True, name="sprintctl-doctor-probe").start()
+    thread = threading.Thread(target=run, daemon=True, name="sprintctl-doctor-probe")
+    thread.start()
     try:
         value, error = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
     except queue.Empty:
+        _unfinished.append(thread)
         raise ProbeTimeout(
             f"no complete answer within {SERVED_PROBE_SECONDS:g} seconds"
         ) from None
@@ -296,23 +314,30 @@ def _served_rejection(exc: Exception) -> tuple[str | None, int | None, str]:
 
     An invocation rejection carries the code itself.  A refused handshake or
     catalog read is a plain HTTP error with the code in its JSON body.  Neither
-    that body nor a client's exception text is repeated.
+    that body nor a client's exception text is repeated: the client puts the
+    server's message and the profile's environment in it.
     """
     code, status = getattr(exc, "code", None), getattr(exc, "status_code", None)
-    detail = _connection_errors.describe_served(exc)
     response = getattr(exc, "response", None)
     if response is not None:
         status = getattr(response, "status_code", None)
         try:
             code = response.json()["error"]["code"]
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
-        if isinstance(status, int):
-            detail = f"the server answered HTTP {status}"
-            if isinstance(code, str) and code in _connection_errors.SERVER_CODES:
-                detail += f" {code}"
-    return (code if isinstance(code, str) else None,
-            status if isinstance(status, int) else None, detail)
+        except Exception:  # any body, also one nested too deeply to read
+            code = None
+    if not isinstance(code, str) or code not in _connection_errors.SERVER_CODES:
+        code = None
+    if isinstance(status, int):
+        return code, status, f"the server answered HTTP {status}" + (f" {code}" if code else "")
+    kind = type(exc)
+    if kind.__module__.partition(".")[0] == "vuoro_client":
+        return None, None, (
+            "the server and this client do not fit together; check the profile's environment "
+            f"and the installed versions ({kind.__name__})")
+    detail = _connection_errors.describe_served(exc)
+    if "run 'sprintctl doctor'" in detail:
+        detail = f"the server's answer could not be used ({kind.__name__})"
+    return None, None, detail
 
 
 def _served_condition(exc: Exception) -> tuple[str, str]:
@@ -326,7 +351,7 @@ def _served_condition(exc: Exception) -> tuple[str, str]:
         if isinstance(exc, (TimeoutError, ConnectionError, TransportError)):
             return "served-unreachable", detail
         return "served-check-failed", detail
-    if code == "identity-revoked":
+    if status == 401 and code == "identity-revoked":
         return "served-credential-revoked", detail
     if status == 401:
         return "served-not-authenticated", detail
@@ -419,9 +444,14 @@ def _probe_served_backend(
         return result
     try:
         identity = _within(deadline, _served.identity_current, served_profile, repo_id=repo_id)
-        if identity.get("repo_id", repo_id) != repo_id:
-            raise _served.ServedRequestError("the server answered for another repository")
-        result["authenticated_actor"] = identity["actor"]
+        if identity.get("repo_id") != repo_id:
+            raise _served.ServedRequestError(
+                "the server answered for another repository" if identity.get("repo_id")
+                else "the server's answer names no repository")
+        actor = identity.get("actor")
+        if not isinstance(actor, str) or not actor.strip() or not actor.isprintable():
+            raise _served.ServedRequestError("the server accepted the credential but named no usable actor")
+        result["authenticated_actor"] = actor
     except Exception as exc:  # rejection, transport, and shape failures vary by client
         code, detail = _served_condition(exc)
         result["identity_error"] = detail

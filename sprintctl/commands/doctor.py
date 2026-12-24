@@ -19,8 +19,10 @@ def doctor_cmd(as_json: bool) -> None:
     """
     report = _doctor.collect_report()
     click.echo(_doctor.dumps(report) if as_json else _doctor.render_text(report))
-    if report["status"] == "error":
-        raise click.exceptions.Exit(_doctor.exit_code(report))
+    code = _doctor.exit_code(report)
+    _doctor.leave_unfinished_checks(code)
+    if code:
+        raise click.exceptions.Exit(code)
 
 
 def register(root: click.Group) -> None:

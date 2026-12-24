@@ -1,6 +1,9 @@
 import json
+import os
 import sqlite3
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -368,7 +371,7 @@ def test_doctor_json_reports_served_mode_end_to_end(tmp_path, monkeypatch, runne
     # Keep this unit fixture off the network, just like its catalog fixture.
     monkeypatch.setattr(
         doctor._served, "identity_current",
-        lambda profile, *, repo_id: {"actor": "doctor-fixture"},
+        lambda profile, *, repo_id: {"actor": "doctor-fixture", "repo_id": repo_id},
     )
 
     result = runner.invoke(cli, ["doctor", "--json"])
@@ -564,10 +567,7 @@ def test_probe_served_backend_identity_failure_does_not_change_status(tmp_path, 
     profile = _current_served_profile(tmp_path, monkeypatch)
 
     def _reject(served_profile, *, repo_id):
-        class Rejected(Exception):
-            __module__ = "vuoro_client.errors"
-
-        raise Rejected("repo-not-authorized: identity has no grant")
+        raise _Rejected("repo-not-authorized", 403)
 
     monkeypatch.setattr(doctor._served, "identity_current", _reject)
 
@@ -576,7 +576,7 @@ def test_probe_served_backend_identity_failure_does_not_change_status(tmp_path, 
     assert result["status"] == "current"
     assert result["error"] is None
     assert result["authenticated_actor"] is None
-    assert result["identity_error"] == "repo-not-authorized: identity has no grant"
+    assert result["identity_error"] == "the server answered HTTP 403"
 
 
 def test_probe_served_backend_skips_identity_without_a_repository(tmp_path, monkeypatch):
@@ -609,6 +609,8 @@ class _HttpRefusal(RuntimeError):
         def read_json():
             if body is None:
                 raise ValueError("not JSON")
+            if isinstance(body, Exception):
+                raise body
             return body
 
         self.response = type("Response", (), {"status_code": status_code, "json": staticmethod(read_json)})()
@@ -630,6 +632,8 @@ _REVOKED_BODY = {"error": {"code": "identity-revoked", "message": "expired or re
     (_Rejected("repo-unauthorized", 403), "served-repository-unauthorized", 6),
     (_Rejected("authority-required", 403), "served-check-failed", 1),
     (_HttpRefusal(500, None), "served-check-failed", 1),
+    (_HttpRefusal(500, _REVOKED_BODY), "served-check-failed", 1),
+    (_HttpRefusal(401, RecursionError("nested")), "served-not-authenticated", 4),
     (RuntimeError("something new"), "served-check-failed", 1),
 ])
 def test_doctor_gives_each_served_failure_its_own_finding_and_exit(
@@ -640,7 +644,7 @@ def test_doctor_gives_each_served_failure_its_own_finding_and_exit(
     def fail(*_args, **_kwargs):
         raise error
 
-    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "a"})
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "a", "repo_id": "agentops"})
     monkeypatch.setattr(doctor._served, stage, fail)
     schema = doctor._probe_served_backend({}, profile, repo_id="agentops")
     facts = _fixture("doctor-current.json")
@@ -662,7 +666,7 @@ def test_doctor_reports_an_incomplete_catalog_and_still_proves_the_identity(tmp_
         doctor._served, "catalog_operation_names",
         lambda _: set(doctor._SERVED_EXPECTED_OPERATIONS) - {"work.item.create"},
     )
-    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "owner"})
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "owner", "repo_id": "agentops"})
     facts = _fixture("doctor-current.json")
     facts["schema"] = doctor._probe_served_backend({}, profile, repo_id="agentops")
     report = doctor.evaluate_facts(facts)
@@ -672,10 +676,49 @@ def test_doctor_reports_an_incomplete_catalog_and_still_proves_the_identity(tmp_
     assert doctor.exit_code(report) == 7
 
 
-def test_doctor_does_not_accept_an_answer_for_another_repository(tmp_path, monkeypatch):
+_SECRET = "hunter2-private-repository"
+
+
+def _client_errors():
+    errors = pytest.importorskip("vuoro_client.errors")
+    from json import JSONDecodeError
+
+    refused = errors.InvocationRejectedError
+    return [
+        (refused("repo-unauthorized", f"{_SECRET} only", status_code=403), "the server answered HTTP 403 repo-unauthorized"),
+        (refused("identity-revoked", _SECRET, status_code=401), "the server answered HTTP 401 identity-revoked"),
+        (refused(_SECRET, _SECRET, status_code=401), "the server answered HTTP 401"),
+        (refused("transport-error", _SECRET, status_code=503), "the server answered HTTP 503"),
+        (errors.ClientIncompatibleError(f"profile expects environment '{_SECRET}'"),
+         "the server and this client do not fit together; check the profile's environment and the installed "
+         "versions (ClientIncompatibleError)"),
+        (JSONDecodeError(_SECRET, _SECRET, 0), "the server's answer could not be used (JSONDecodeError)"),
+    ]
+
+
+@pytest.mark.parametrize("stage", ["catalog_operation_names", "identity_current"])
+@pytest.mark.parametrize("index", range(6))
+def test_doctor_repeats_nothing_the_client_or_server_wrote(tmp_path, monkeypatch, stage, index):
+    """With the client's own exceptions: it puts server text and profile values in them."""
+    error, message = _client_errors()[index]
     profile = _current_served_profile(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        doctor._served, "identity_current", lambda *_a, **_k: {"actor": "owner", "repo_id": "other"})
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: {"actor": "a", "repo_id": "agentops"})
+    monkeypatch.setattr(doctor._served, stage, fail)
+    result = doctor._probe_served_backend({}, profile, repo_id="agentops")
+    assert [c["message"] for c in result["conditions"]] == [message]
+    assert _SECRET not in json.dumps(result)
+
+
+@pytest.mark.parametrize("answer", [
+    {"actor": "owner", "repo_id": "other"}, {"actor": "owner"}, {"repo_id": "agentops"},
+    *({"actor": actor, "repo_id": "agentops"} for actor in (None, "", " ", 7, "a\x1b[2J")), {}])
+def test_doctor_does_not_accept_an_answer_that_proves_nothing(tmp_path, monkeypatch, answer):
+    profile = _current_served_profile(tmp_path, monkeypatch)
+    monkeypatch.setattr(doctor._served, "identity_current", lambda *_a, **_k: answer)
     result = doctor._probe_served_backend({}, profile, repo_id="agentops")
     assert result["authenticated_actor"] is None
     assert [c["code"] for c in result["conditions"]] == ["served-check-failed"]
@@ -699,6 +742,33 @@ def test_all_served_checks_share_one_deadline(tmp_path, monkeypatch):
     assert "within 0.2 seconds" in result["identity_error"]
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="served mode requires Python 3.12+")
+def test_a_blocked_name_lookup_does_not_hold_the_process(tmp_path):
+    pytest.importorskip("vuoro_client")
+    credential = tmp_path / "credential"
+    credential.write_text("token")
+    credential.chmod(0o600)
+    profile = _write_served_profile(tmp_path / "profile.json", credential_ref=f"file:{credential}")
+    (tmp_path / ".sprintctl").mkdir()
+    (tmp_path / ".sprintctl" / "backend.json").write_text(json.dumps({"backend": "served", "repo_id": "agentops"}))
+    script = (
+        "import socket, time\n"
+        "from sprintctl import cli, doctor\n"
+        "doctor.SERVED_PROBE_SECONDS = 1\n"
+        "socket.getaddrinfo = lambda *a, **k: time.sleep(40)\n"
+        "cli.cli(['doctor', '--json'])\n"
+    )
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPRINTCTL_")} | {
+        "SPRINTCTL_BACKEND": "served", "SPRINTCTL_VUORO_PROFILE": str(profile), "SPRINTCTL_DB": str(tmp_path / "none.db"),
+        "SPRINTCTL_DEBUG": "1", "PYTHONPATH": str(Path(doctor.__file__).parents[1])}
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert time.monotonic() - started < 25
+    assert result.returncode == 3, result.stderr
+    assert "served-unreachable" in [f["code"] for f in json.loads(result.stdout)["findings"]]
+
+
 def test_debug_output_still_shows_the_doctors_served_calls(tmp_path, monkeypatch, runner):
     """The probe has its own thread, and Click finds the invocation's state per thread."""
     from types import SimpleNamespace
@@ -706,7 +776,7 @@ def test_debug_output_still_shows_the_doctors_served_calls(tmp_path, monkeypatch
     profile = _current_served_profile(tmp_path, monkeypatch)
 
     async def invoke(*_args, **_kwargs):
-        return {"actor": "a"}
+        return {"actor": "a", "repo_id": "agentops"}
 
     def identity(*_args, **_kwargs):
         import asyncio
