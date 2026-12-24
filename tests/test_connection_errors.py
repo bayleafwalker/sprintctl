@@ -471,6 +471,39 @@ def test_no_handler_around_a_served_call_prints_the_exception():
         assert _raw_served_output(both.replace("{}", body, 1)), body
 
 
+#: Functions that may be given a failed served call's exception; none repeats a client's or driver's text.
+DESCRIBERS = {
+    "_connection_errors.describe_served", "_served_condition", "_served_failure_detail", "_served_stream_blocker",
+}
+
+
+def _exception_receivers(source: str) -> set[str]:
+    """Functions to which a handler around a served call passes the exception itself."""
+    found = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Try) and any(
+            isinstance(name, ast.Name) and name.id == "_served"
+            for statement in node.body for name in ast.walk(statement)
+        ):
+            found |= {
+                ast.unparse(call.func) for handler in node.handlers for call in ast.walk(handler)
+                if isinstance(call, ast.Call) and any(
+                    isinstance(value, ast.Name) and value.id == handler.name
+                    for value in [*call.args, *(keyword.value for keyword in call.keywords)])
+            }
+    return found - {"isinstance", "str"}  # Printing str(exc) is what _raw_served_output finds.
+
+
+def test_only_known_functions_describe_a_failed_served_call():
+    """A classifier that formats the exception is as bad as a handler that does."""
+    found = set().union(*(
+        _exception_receivers(path.read_text(encoding="utf-8")) for path in (ROOT / "sprintctl").rglob("*.py")))
+    assert found == DESCRIBERS
+    sample = "try:\n    _served.x()\nexcept Exception as exc:\n    {}"
+    for body in ("found(explain(exc))", "found(detail=explain(error=exc))"):
+        assert _exception_receivers(sample.replace("{}", body)) == {"explain"}, body
+
+
 def test_an_endpoint_with_a_password_is_refused(tmp_path):
     from sprintctl import backend
 
@@ -494,3 +527,52 @@ def test_a_refused_marker_or_profile_value_is_not_repeated(tmp_path):
     with pytest.raises(backend.BackendConfigError, match="unsupported schema_version") as caught:
         backend._load_served_profile_from_mapping({"schema_version": SECRET}, marker)
     _assert_no_fragment(str(caught.value))
+
+
+def _refused(body):
+    """The shape of an httpx.HTTPStatusError from a refused handshake or catalog read."""
+    error = RuntimeError(f"Client error for url https://user:{SECRET}@h.invalid")
+    error.response = type("Response", (), {"status_code": 401, "json": staticmethod(lambda: body)})()
+    return error
+
+
+@needs_served_mode
+@pytest.mark.parametrize("stage", ["catalog_operation_names", "identity_current"])
+@pytest.mark.parametrize("error", [
+    RuntimeError(f"cannot use {SECRET} here"), TimeoutError(SECRET), ConnectionRefusedError(SECRET), KeyError(SECRET),
+    _refused({"error": {"code": "identity-revoked", "message": SECRET}}),
+    _refused({"error": {"code": SECRET, "message": "no"}}), _refused({"error": SECRET}),
+], ids=["runtime", "timeout", "connection", "key", "message", "code", "shape"])
+def test_the_doctor_repeats_nothing_from_a_failed_served_check(stage, error, tmp_path, monkeypatch, runner):
+    pytest.importorskip("vuoro_client")
+    from sprintctl import doctor, served, vuoro_credentials
+    from tests.test_served_authority_sync import _configure_served_repo
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    _configure_served_repo(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(vuoro_credentials, "resolve_file_credential", lambda _ref: "token")
+    monkeypatch.setattr(served, "catalog_operation_names", lambda _profile: set(doctor._SERVED_EXPECTED_OPERATIONS))
+    monkeypatch.setattr(served, stage, fail)
+    for args in (["doctor"], ["doctor", "--json"]):
+        result = runner.invoke(cli, args)
+        assert result.exit_code in {1, 3, 4, 5}, result.output
+        assert "served-" in result.output
+        _assert_no_fragment(result.output, *args)
+
+
+@needs_served_mode
+def test_the_doctor_does_not_name_the_repository_another_answer_was_for(tmp_path, monkeypatch):
+    pytest.importorskip("vuoro_client")
+    from types import SimpleNamespace
+    from sprintctl import doctor, served, vuoro_credentials
+
+    monkeypatch.setattr(vuoro_credentials, "resolve_file_credential", lambda _ref: "token")
+    monkeypatch.setattr(served, "catalog_operation_names", lambda _profile: set(doctor._SERVED_EXPECTED_OPERATIONS))
+    monkeypatch.setattr(served, "identity_current", lambda *_a, **_k: {"actor": "a", "repo_id": SECRET})
+    profile = SimpleNamespace(credential_ref="file:/x", name="p", endpoint="https://h.invalid", expected_environment="e")
+    result = doctor._probe_served_backend({}, profile, repo_id="here")
+    assert result["identity_error"] == "the server answered for another repository"
+    _assert_no_fragment(str(result))
