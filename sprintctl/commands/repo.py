@@ -34,16 +34,11 @@ def _registered_store(obj: dict[str, Any]) -> tuple[Any, Any]:
 @repo.command("list")
 @click.pass_obj
 def repo_list(obj: dict[str, Any]) -> None:
-    """List all repo_ids present in remote postgres."""
-    store, _module = _registered_store(obj)
-    if not hasattr(store, "conn"):
-        click.echo(
-            "Error: repo list requires remote backend "
-            "(SPRINTCTL_BACKEND=remote)",
-            err=True,
-        )
-        sys.exit(1)
-    from .. import pg as _pg
-
-    for repo_id in _pg.list_repos(store.conn):
-        click.echo(repo_id)
+    """Retired: it listed repositories over the direct PostgreSQL client."""
+    _registered_store(obj)
+    click.echo(
+        "Error: repo list used the retired direct PostgreSQL client and has no "
+        "local or served route.",
+        err=True,
+    )
+    sys.exit(1)

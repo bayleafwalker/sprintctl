@@ -553,7 +553,7 @@ def test_unreadable_cursor_is_reported_and_retries_reuse_one_request(
     for _attempt in range(3):
         result = runner.invoke(cli, argv)
         assert result.exit_code == 1
-        assert "served cursor could not be read (cursor)" in result.output
+        assert "served cursor could not be read (the server did not answer in time (TimeoutError))" in result.output
         assert "sequence 1 (claim.renew) can never be sent" in result.output
     assert len({record["event_id"] for record in sent}) == 1
     assert len(_local_records(tmp_path)) == 2

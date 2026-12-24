@@ -32,10 +32,10 @@ def _remote_schema_store(pg_url: str | None):
     try:
         return _pg.get_connection(url)
     except Exception as exc:
-        detail = cli_support._redacted_postgres_error(exc, url)
+        detail = cli_support._redacted_postgres_error(exc)
         raise click.ClickException(
             f"could not connect to PostgreSQL for remote schema operation: {detail}"
-        ) from exc
+        ) from None
 
 
 def _historical_storage_text(handshake) -> str:

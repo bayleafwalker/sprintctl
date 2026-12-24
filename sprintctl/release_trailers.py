@@ -28,8 +28,8 @@ the outbox: every record shares one contiguous origin stream, so it could
 be neither sent nor skipped.
 
 Local (SQLite) mode has no harvest: it has no ingest ledger and no
-synchronization pass (``sprintctl sync`` and ``authority sync`` refuse the
-local backend), so there is nothing to observe the trailers into.
+synchronization pass (``authority sync`` refuses the local backend), so there
+is nothing to observe the trailers into.
 """
 
 from __future__ import annotations

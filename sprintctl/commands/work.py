@@ -1653,7 +1653,7 @@ def _served_item_status(config, item_id, new_status, actor, reason, as_json) -> 
         click.echo(
             "Error: served item status failed after preserving durable authority request "
             f"{durable.event_id} (origin stream {durable.origin_stream_id}, "
-            f"sequence {durable.origin_seq}): {exc}. {advice}", err=True,
+            f"sequence {durable.origin_seq}): {_served_failure_detail(exc)}. {advice}", err=True,
         )
         sys.exit(1)
     _authority_config.mark_terminal_authority_decision(
