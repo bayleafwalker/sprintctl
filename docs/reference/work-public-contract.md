@@ -48,7 +48,8 @@ List item (all fields required, `additionalProperties: false`):
 | `updated_at` | string | item `updated_at` |
 
 Item adds: `created_at` (string), `resolution` (string or null),
-`blocked_by` (array of `work_id`, the unresolved blockers).
+`blocked_by` (array of `work_id`, the unresolved blockers in this repository;
+an item held only by another repository has `blocked: true` and an empty array).
 
 The list returns every item whose status is not `done`, ordered by native
 priority (unset last), then creation order — the next-work order. A consumer

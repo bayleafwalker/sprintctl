@@ -364,6 +364,15 @@ def _served_reservation_holders(config, sprint_id: int) -> dict[int, dict]:
     return _orientation.reserved_by(snapshot)
 
 
+def _echo_waiting_on_other_repositories(result) -> None:
+    for row in result.get("waiting_on_other_repositories", ()):
+        refs = ", ".join(
+            view["ref"] or "an item in a repository you cannot read"
+            for view in row["unresolved_remote_blockers"]
+        )
+        click.echo(f"  Not ready: #{row['id']} {row['title']} waits on {refs}")
+
+
 @click.command("next-work")
 @click.option("--sprint-id", type=str, default=None, help="Sprint ID or repo#id (defaults to active)")
 @click.option(
@@ -438,6 +447,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 return
             if not ready:
                 click.echo(f"No pending items ready to start in sprint #{s['id']} ({s['name']}).")
+                _echo_waiting_on_other_repositories(result)
                 click.echo(_render_resolved_context(context))
                 return
             click.echo(f"Ready to start in sprint #{s['id']} ({s['name']}):")
@@ -451,6 +461,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_waiting_on_other_repositories(result)
             click.echo(_render_resolved_context(context))
             return
 
@@ -477,6 +488,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                     f"No pending items ready to start in sprint #{sprint_row['id']} "
                     f"({sprint_row['name']})."
                 )
+                _echo_waiting_on_other_repositories(entry)
                 continue
             rows = []
             for item_row in tagged_ready:
@@ -491,6 +503,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_waiting_on_other_repositories(entry)
         click.echo(_render_resolved_context(context))
         return
 
@@ -1379,6 +1392,7 @@ def remote_backfill_cmd(
     exactly this reason when importing into a shared database.
     """
     from .. import pg as _pg  # noqa: PLC0415
+    from .. import project_deps as _project_deps  # noqa: PLC0415
 
     dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
     if not dest_url:
@@ -1398,6 +1412,7 @@ def remote_backfill_cmd(
         sys.exit(1)
 
     source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+    omitted = _project_deps.count_active(source_store.conn, repo_id)
     if sum(source_counts.values()) == 0:
         click.echo(f"Error: no rows found for repo_id '{repo_id}' at --source-url.", err=True)
         source_store.conn.close()
@@ -1416,11 +1431,14 @@ def remote_backfill_cmd(
                 "repo_id": repo_id,
                 "source_counts": source_counts,
                 "existing_destination_counts": existing_dest_counts,
+                "omitted_project_dependencies": omitted,
             }, indent=2))
         else:
             click.echo(f"Dry run for repo '{repo_id}'")
             for table, count in source_counts.items():
                 click.echo(f"  {table}: {count} rows")
+            if omitted:
+                click.echo(f"  {_project_deps.omission_note(omitted)}")
             if existing_total > 0:
                 click.echo(
                     f"Note: destination already has {existing_total} row(s) "
@@ -1482,12 +1500,15 @@ def remote_backfill_cmd(
             "imported_counts": imported_counts,
             "parity": parity,
             "parity_ok": all_match,
+            "omitted_project_dependencies": omitted,
         }, indent=2))
     else:
         click.echo(f"Backfilled repo '{repo_id}'.")
         for table, v in parity.items():
             mark = "ok" if v["source"] == v["destination"] else "MISMATCH"
             click.echo(f"  {table}: source={v['source']} destination={v['destination']} [{mark}]")
+        if omitted:
+            click.echo(f"  {_project_deps.omission_note(omitted)}")
         if not all_match:
             click.echo("Error: row count parity check failed after import.", err=True)
             sys.exit(1)

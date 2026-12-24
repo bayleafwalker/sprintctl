@@ -111,6 +111,7 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
             "work.run.register-correlated-v1",
             "work.run.invocation-receipt-get-v1",
             "work.item.create-v1", "work.outcome.accept-v1",
+            "work.project.dep.add-v1", "work.project.dep.list-v1", "work.project.dep.remove-v1",
             "work.archive.export-v1", "work.archive.restore-v1", "work.archive.restored-source-v1", "work.outcome.review-v1", "work.outcome.review-queue-v1",
         }
         | AGENT_INBOX_OPERATIONS
@@ -123,6 +124,7 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
     budgeted = {
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
+        "work.read.next-work",  # optional waiting_on_other_repositories (#2215)
     }
     preserved = set(baseline["operation_sha256"]) - budgeted
     assert {k: actual[k] for k in preserved} == {

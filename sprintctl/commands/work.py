@@ -1058,6 +1058,7 @@ def item_show(obj, item_id: str, as_json) -> None:
         refs = result["refs"]
         blocking = result["deps"]["blocked_by"]
         blocked_by_me = result["deps"]["blocks"]
+        remote_deps = _remote_deps(result["deps"])
         terminal_decision = None
         if it.get("terminal_decision_id") is not None:
             decisions_result = _run_served(
@@ -1107,6 +1108,7 @@ def item_show(obj, item_id: str, as_json) -> None:
         refs = m.list_refs(store, item_id)
         blocking = m.list_deps_blocking(store, item_id)
         blocked_by_me = m.list_deps_blocked_by(store, item_id)
+        remote_deps = getattr(m, "remote_deps", lambda *_: {})(store, item_id)
         terminal_decision = None
         if it.get("terminal_decision_id") is not None:
             terminal_decision = _terminal_decision(it, m.list_decisions(store, item_id))
@@ -1118,7 +1120,7 @@ def item_show(obj, item_id: str, as_json) -> None:
             "events": item_events,
             "active_reservations": reservations,
             "refs": refs,
-            "deps": {"blocked_by": blocking, "blocks": blocked_by_me},
+            "deps": {"blocked_by": blocking, "blocks": blocked_by_me, **remote_deps},
             "resolved_context": context,
         }
         if projection_status is not None:
@@ -1176,6 +1178,12 @@ def item_show(obj, item_id: str, as_json) -> None:
         click.echo("\nBlocks:")
         for d in blocked_by_me:
             click.echo(f"  #{d['blocked_item_id']}  [{d['waiting_status']}]  {d['waiting_title']}")
+    for key, heading in (("remote_blocked_by", "Blocked by, in other repositories"),
+                         ("remote_blocks", "Blocks, in other repositories")):
+        if remote_deps.get(key):
+            click.echo(f"\n{heading}:")
+            for d in remote_deps[key]:
+                click.echo(f"  {_remote_dep_line(d)}")
 
     if reservations:
         click.echo("\nActive reservations:")
@@ -1977,8 +1985,17 @@ def _impact_line(row) -> str:
         notes.append(f"{verb} {ids('stopped_by')}")
     elif row["unresolved_blocker_ids"]:
         notes.append(f"waits on {ids('unresolved_blocker_ids')}")
+    remote = [view["ref"] or "a repository you cannot read" for view in row.get("unresolved_remote_blockers", ())]
+    if row.get("stopped_by_remote"):
+        notes.append(f"stopped by {', '.join(row['stopped_by_remote'])}")
+    elif remote:
+        notes.append(f"waits on {', '.join(remote)}")
+    beyond = [view["ref"] or "an item in a repository you cannot read" for view in row.get("remote_blocks", ())]
+    if beyond:
+        notes.append(f"blocks {', '.join(beyond)}")
     if row["stopped_by"] is None:
-        notes.append(f"stop state unknown, blockers not checked: {ids('unchecked_blocker_ids')}")
+        unchecked = ids("unchecked_blocker_ids") or "in other repositories"
+        notes.append(f"stop state unknown, blockers not checked: {unchecked}")
     elif row["unchecked_blocker_ids"]:
         notes.append(f"blockers not checked: {ids('unchecked_blocker_ids')}")
     text = f"#{row['id']} [{row['resolution'] or row['status']}] {row['title']}"
@@ -2191,12 +2208,75 @@ def item_dep() -> None:
     """Manage dependencies between work items."""
 
 
+_project_dep_option = click.option(
+    "--project",
+    "project_path",
+    type=click.Path(path_type=Path),
+    is_flag=False,
+    flag_value=Path("."),
+    help="Work on dependencies between repositories of the project (served mode only).",
+)
+
+
+def _served_project_dep_config(obj):
+    config = _served_config_or_none(obj)
+    if config is None:
+        raise click.ClickException(
+            "dependencies between repositories need the served PostgreSQL authority; "
+            "a local SQLite store holds one repository and cannot check the other item"
+        )
+    return config
+
+
+def _project_reference(config, value: str) -> str:
+    try:
+        repo_id, identifier = _backend.parse_scoped_id(value, field="item")
+    except _backend.ReferenceParseError as exc:
+        raise click.ClickException(str(exc)) from exc
+    return f"{repo_id or config.repo_id}#{identifier}"
+
+
+def _remote_dep_line(view) -> str:
+    dep = f"(project dep #{view['project_dep_id']})"
+    if not view["visible"]:
+        if "resolved" not in view:
+            return f"an item in a repository you cannot read  {dep}"
+        state = "resolved" if view["resolved"] else "unresolved"
+        return f"an item in a repository you cannot read  [{state}]  {dep}"
+    state = f"{view['status']}: {view['resolution']}" if view["resolution"] else view["status"]
+    return f"{view['ref']}  [{state}]  {view['title']}  {dep}"
+
+
+def _remote_deps(deps) -> dict:
+    """The served item's edges to other repositories; absent on an older server."""
+    return {key: deps[key] for key in ("remote_blocked_by", "remote_blocks") if key in deps}
+
+
 @item_dep.command("add")
 @click.option("--id", "item_id", type=str, required=True, help="Blocker item ID or repo#id (must complete first)")
 @click.option("--blocks-item-id", type=str, required=True, help="ID or repo#id of the item being blocked")
+@_project_dep_option
 @click.pass_obj
-def item_dep_add(obj, item_id: str, blocks_item_id: str) -> None:
-    """Record that item --id must complete before --blocks-item-id can start."""
+def item_dep_add(obj, item_id: str, blocks_item_id: str, project_path) -> None:
+    """Record that item --id must complete before --blocks-item-id can start.
+
+    With --project the two items may be in different repositories of the
+    project; name them as repo#id.
+    """
+    if project_path is not None:
+        config = _served_project_dep_config(obj)
+        blocker, blocked = (_project_reference(config, value) for value in (item_id, blocks_item_id))
+        result = _run_served("item dep add --project", _served.project_dep_add, config.served_profile,
+            blocker=blocker, blocked=blocked, resolved_context=_resolved_context(config))
+        note = "" if result["created"] else "  (already recorded)"
+        click.echo(f"Project dep #{result['project_dep_id']}: item {blocker} blocks item {blocked}{note}")
+        return
+    scopes = {value.split("#")[0] for value in (item_id, blocks_item_id) if value.count("#") == 1}
+    if len(scopes) > 1:
+        raise click.ClickException(
+            f"repo scope mismatch: {item_id} and {blocks_item_id} are in different repositories; "
+            "add --project to record a dependency between repositories of a project"
+        )
     item_id = _apply_scoped_id(obj, item_id, field="item")
     blocks_item_id = _apply_scoped_id(obj, blocks_item_id, field="item")
     config = _served_config_or_none(obj)
@@ -2217,22 +2297,49 @@ def item_dep_add(obj, item_id: str, blocks_item_id: str) -> None:
 
 
 @item_dep.command("list")
-@click.option("--id", "item_id", type=str, required=True, help="Work item ID or repo#id")
+@click.option("--id", "item_id", type=str, default=None, help="Work item ID or repo#id (optional with --project)")
+@_project_dep_option
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON")
 @click.pass_obj
-def item_dep_list(obj, item_id: str, as_json) -> None:
-    """List dependencies for a work item (what blocks it and what it blocks)."""
+def item_dep_list(obj, item_id: str | None, project_path, as_json) -> None:
+    """List dependencies for a work item (what blocks it and what it blocks).
+
+    With --project, list the dependencies between repositories of the project,
+    or only those of --id.
+    """
+    if project_path is not None:
+        config = _served_project_dep_config(obj)
+        result = _run_served("item dep list --project", _served.project_deps, config.served_profile,
+            item=None if item_id is None else _project_reference(config, item_id),
+            resolved_context=_resolved_context(config))
+        if as_json:
+            click.echo(json.dumps(result, indent=2))
+            return
+        if not result["dependencies"]:
+            click.echo("No dependencies between repositories.")
+        for edge in result["dependencies"]:
+            blocker, blocked = (edge[side]["ref"] or "(not visible)" for side in ("blocker", "blocked"))
+            state = "resolved" if edge["resolved"] else "unresolved"
+            click.echo(f"{blocker} blocks {blocked}  [{state}]  (project dep #{edge['project_dep_id']})")
+        if result["truncated"]:
+            click.echo("More dependencies exist; name an item with --id to see all of its own.")
+        return
+    if item_id is None:
+        raise click.UsageError("Missing option '--id'.")
     item_id = _apply_scoped_id(obj, item_id, field="item")
     config = _served_config_or_none(obj)
     if config is not None:
         result = _run_served("item dep list", _served.read_item, config.served_profile,
             repo_id=config.repo_id, item_id=item_id, resolved_context=_resolved_context(config))
         blocking, blocked_by_me = result["deps"]["blocked_by"], result["deps"]["blocks"]
-        if as_json: click.echo(json.dumps({"blocked_by": blocking, "blocks": blocked_by_me}, indent=2))
-        elif not blocking and not blocked_by_me: click.echo(f"No dependencies on item #{item_id}.")
+        remote = _remote_deps(result["deps"])
+        if as_json: click.echo(json.dumps({"blocked_by": blocking, "blocks": blocked_by_me, **remote}, indent=2))
+        elif not blocking and not blocked_by_me and not any(remote.values()): click.echo(f"No dependencies on item #{item_id}.")
         else:
             for d in blocking: click.echo(f"Item #{item_id} is blocked by: #{d['item_id']}  [{_blockers.blocker_state(d)}]  {d['blocker_title']}  (dep #{d['id']})")
             for d in blocked_by_me: click.echo(f"Item #{item_id} blocks: #{d['blocked_item_id']}  [{d['waiting_status']}]  {d['waiting_title']}  (dep #{d['id']})")
+            for d in remote.get("remote_blocked_by", ()): click.echo(f"Item #{item_id} is blocked by: {_remote_dep_line(d)}")
+            for d in remote.get("remote_blocks", ()): click.echo(f"Item #{item_id} blocks: {_remote_dep_line(d)}")
         return
     store, m = _get_store(obj)
     if m.get_work_item(store, item_id) is None:
@@ -2258,11 +2365,24 @@ def item_dep_list(obj, item_id: str, as_json) -> None:
 
 @item_dep.command("remove")
 @click.option("--id", "item_id", type=str, required=True, help="Work item ID or repo#id (either side of the dep)")
-@click.option("--dep-id", type=int, required=True, help="Dep ID to remove")
+@click.option("--dep-id", type=int, required=True, help="Dep ID to remove (with --project, a project dep ID)")
+@_project_dep_option
 @click.option("--actor", default=None, help="Actor name for direct backends (default: actor; served mode uses the authenticated identity)")
 @click.pass_obj
-def item_dep_remove(obj, item_id: str, dep_id, actor) -> None:
-    """Remove a dependency and record a dep-removed event on the waiting item."""
+def item_dep_remove(obj, item_id: str, dep_id, project_path, actor) -> None:
+    """Remove a dependency and record a dep-removed event on the waiting item.
+
+    Dependencies between repositories have their own IDs; remove them with
+    --project.
+    """
+    if project_path is not None:
+        config = _served_project_dep_config(obj)
+        result = _run_served("item dep remove --project", _served.project_dep_remove, config.served_profile,
+            item=_project_reference(config, item_id), project_dep_id=dep_id,
+            resolved_context=_resolved_context(config))
+        blocker = result["blocker"] or "an item in a repository you cannot read"
+        click.echo(f"Project dep #{dep_id} removed: {result['blocked']} no longer waits on {blocker}.")
+        return
     item_id = _apply_scoped_id(obj, item_id, field="item")
     config = _served_config_or_none(obj)
     if config is not None:

@@ -17,15 +17,17 @@ every state change is fenced by an exact revision and immutable request ID.
 operator decision, repositories, steps, commands, reviews, verification,
 publication evidence, window, JIT constraints, abort, and audit policy.
 `attest` records that preparation has been independently checked. Preparation
-and attestation may occur while the accountable coordinator's ordinary work
-claims exist.
+and attestation may occur while ordinary reservations are active.
 
-`activate` is different: it queries the authoritative backend claim table and
-fails unless there are zero live ordinary claims. It also requires Plan 1's
-zero-session and zero-claim evidence in the frozen envelope. After activation,
-the maintenance capability—not a claim, lease, credential, approval, recovery
+`activate` is different: it counts reservations in the authoritative backend
+and fails while any is active. On PostgreSQL it also fails while any work lease
+is live, meaning its heartbeat has not expired. The frozen envelope's
+`start_gate` must name `plan-1` and carry `dependent_implementation_sessions`
+and `active_reservations`, each with `expected_count: 0`, `observed_at`,
+`evidence_ref` and `receipt_ref`. After activation,
+the maintenance capability—not a reservation, lease, credential, approval, recovery
 record, or publication grant—is the sole authority for its exact reviewed
-steps. A later work claim does not enlarge the capability.
+steps. A later reservation or lease does not enlarge the capability.
 
 Each `activate` or `observe` effect identifies one exact step and registered
 command plus content-addressed command and effect receipts. Required JIT values
@@ -39,7 +41,7 @@ The durable sequence is `prepared → attested → active → observing →
 reconciled`. `abort` and `revoke` terminalize any non-terminal capability;
 evaluation at or after immutable `expires_at` terminalizes it as `expired`.
 Expiry cannot be renewed or extended. Continuing work requires a new envelope,
-new review, new capability ID, and a new zero-claim activation gate.
+new review, new capability ID, and a new zero-reservation activation gate.
 
 Every request carries a canonical UUID and expected revision. Replaying the
 same request and bytes returns the prior receipt; changing bytes under the same
@@ -50,7 +52,7 @@ or resource binding. Supplied `at` remains audit data and cannot admit an
 expired envelope or reject an otherwise valid one. Exact replay still returns
 the original result even after the window closes. A stale revision, wrong
 plan/step/command, missing receipt,
-late JIT binding, active ordinary claim, invalid transition, or expired window
+late JIT binding, active reservation, invalid transition, or expired window
 has no requested authority effect. SQLite uses `BEGIN IMMEDIATE`; PostgreSQL
 serializes preparation with a repository-and-capability advisory lock, then
 locks the repository-scoped capability row for transitions. This is bounded CAS/idempotency
@@ -63,7 +65,7 @@ input only and return `authority: none`. They cannot prepare, attest, activate,
 advance, reconcile, abort, revoke, or expire a capability. Reconciliation must
 retain command/effect/review/publication/JIT/start-gate/abort receipts, correlate
 the incident and actor, export an append-only or content-addressed history, and
-redact credentials, claim tokens, and capability secrets.
+redact credentials and capability secrets.
 
 PostgreSQL parity tests must use disposable repository scopes. Fault and
 concurrency tests must never run against the shared served backend.

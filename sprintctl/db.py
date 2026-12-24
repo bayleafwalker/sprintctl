@@ -2429,6 +2429,11 @@ def list_deps_blocking(conn: sqlite3.Connection, item_id: int) -> list[dict]:
     return _depcore.list_deps_blocking(_DepSqlite(conn), item_id)
 
 
+#: Every edge that can hold an item. A local store has one repository, so there
+#: are no edges from others to add; ``pg.list_blockers`` adds them.
+list_blockers = list_deps_blocking
+
+
 def list_deps_blocked_by(conn: sqlite3.Connection, item_id: int) -> list[dict]:
     """Return deps where item_id is the blocker — i.e. items waiting on it."""
     return _depcore.list_deps_blocked_by(_DepSqlite(conn), item_id)

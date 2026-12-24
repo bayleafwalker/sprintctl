@@ -83,8 +83,8 @@
   },
   "risk_surfaces": [
     {
-      "id": "claim-ownership",
-      "paths": ["sprintctl/db.py", "sprintctl/pg.py", "tests/test_claims.py", "tests/pg/", "scripts/pg-disposable-tests.sh"],
+      "id": "coordination-and-authority",
+      "paths": ["sprintctl/db.py", "sprintctl/pg.py", "sprintctl/authority.py", "tests/test_reservations.py", "tests/pg/", "scripts/pg-disposable-tests.sh"],
       "skills": ["verify-state-protocols", "reconcile-project-contracts"],
       "default_depth": 2,
       "required_on_change": true
