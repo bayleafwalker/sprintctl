@@ -419,6 +419,16 @@ class TestAccept:
         assert (refused.code, refused.http_status) == ("invalid-arguments", 422)
         assert _get(store, intent["intent_id"])["state"] == "proposed"
 
+    @pytest.mark.parametrize("acceptor", ["github:100:0", "github:100:1"])
+    def test_the_proposer_cannot_accept_under_any_epoch(self, store, acceptor):
+        _item, _run_id, intent = _fresh(store)
+        before = _get(store, intent["intent_id"])
+        assert before["proposer_principal"] == "github:100:0"
+        refused = _refused(lambda: _accept(store, intent, _context(acceptor, {"work.effect.accept"})))
+        assert (refused.code, refused.http_status) == ("effect-self-acceptance-refused", 409)
+        assert _get(store, intent["intent_id"]) == before
+        assert _accept(store, intent)["state"] == "accepted"
+
     def test_an_accepted_intent_cannot_be_accepted_again_or_rejected(self, store):
         _item, _run_id, intent = _fresh(store)
         record = _accept(store, intent)["acceptance"]

@@ -59,6 +59,7 @@ from . import pg_migrations as _pg_migrations
 from . import project_deps as _project_deps
 from . import refcore as _refcore
 from . import rows as _rows
+from .principals import same_principal
 from .run_invocation import owner_record_digest as _run_owner_record_digest
 from .run_invocation import owner_timestamp as _run_owner_timestamp
 from . import sprintcore as _sprintcore
@@ -9325,8 +9326,19 @@ def accept_effect_intent(
     The acceptance record is (intent id, revision, digest, the authenticated
     acceptor principal, the acceptor's policy version -- null for an
     operator acceptance -- and the time).  ``acceptor_principal`` is always
-    the caller's identity, never a wire argument.
+    the caller's identity, never a wire argument. The proposer's own issuer
+    and subject are refused under any epoch, also with a policy version.
     """
+
+    def guard(cur: Any, row: Mapping[str, Any]) -> Mapping[str, Any]:
+        if same_principal(row["proposer_principal"], acceptor_principal):
+            raise EffectRefused(
+                "effect-self-acceptance-refused", "a principal cannot accept its own effect intent"
+            )
+        return _effect_verification_locked(
+            cur, store, row, verification_ref, verification_identity or (acceptor_principal, "", None, None)
+        )
+
     return _effect_transition(
         store, intent_id, revision=revision, canonical_intent_digest=canonical_intent_digest,
         from_state="proposed", to_state="accepted", timestamp_column="accepted_at",
@@ -9334,8 +9346,7 @@ def accept_effect_intent(
             "acceptor_principal": acceptor_principal,
             "acceptor_policy_version": acceptor_policy_version,
         },
-        guard=lambda cur, row: _effect_verification_locked(cur, store, row, verification_ref,
-            verification_identity or (acceptor_principal, "", None, None)),
+        guard=guard,
     )
 
 

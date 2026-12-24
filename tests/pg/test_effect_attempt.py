@@ -483,3 +483,236 @@ def test_get_snapshot_cannot_mix_old_state_with_new_history(attempts_store, monk
     assert not thread.is_alive() and errors == []
     assert results[0]["state"] == "accepted" and len(results[0]["events"]) == 1
     assert current(store, consume)["state"] == "redeemed" and len(current(store, consume)["events"]) == 2
+
+
+# --- expiry (vuoro#2235) ----------------------------------------------------
+
+
+def _advance_clock(monkeypatch, *attempt_ids):
+    """Make the owner read these authorizations as past their stored expiry."""
+    real = effect_attempt_pg._expired
+
+    def expired(cur, attempt):
+        real(cur, attempt)  # the real query still has to run
+        return attempt["attempt_id"] in attempt_ids
+
+    monkeypatch.setattr(effect_attempt_pg, "_expired", expired)
+
+
+def _open_with_ttl(store, ttl, *, pr=False):
+    item, intent, arguments = prepared(store, pr=pr)
+    arguments["ttl_seconds"] = ttl
+    result = _app(store).invoke(contract.OPERATION_OPEN, arguments, APPLIER)
+    return item, arguments, result, {
+        "attempt_id": result["authorization"]["attempt_id"],
+        "authorization_digest": result["authorization_digest"],
+        "idempotency_key": "consume-" + uuid.uuid4().hex}
+
+
+def _expired_events(store, item):
+    with store.conn.cursor() as cur:
+        cur.execute("SELECT actor, source_type, payload FROM event WHERE repo_id=%s AND work_item_id=%s "
+                    "AND event_type=%s ORDER BY id", (store.repo_id, item, contract.EXPIRED_EVENT_TYPE))
+        rows = cur.fetchall()
+    store.conn.rollback()
+    return rows
+
+
+def _seconds_left(store, expires_at):
+    with store.conn.cursor() as cur:
+        cur.execute("SELECT extract(epoch FROM %s::timestamptz - clock_timestamp())::float AS s", (expires_at,))
+        seconds = cur.fetchone()["s"]
+    store.conn.rollback()
+    return seconds
+
+
+def test_open_applies_the_owner_maximum_and_the_digest_covers_the_expiry(attempts_store):
+    store = attempts_store
+    _, _, arguments, default, _ = opened(store)
+    assert "ttl_seconds" not in arguments
+    left = _seconds_left(store, default["authorization"]["expires_at"])
+    assert contract.MAX_TTL_SECONDS - 60 < left <= contract.MAX_TTL_SECONDS
+    _, arguments, short, consume = _open_with_ttl(store, 600)
+    assert 540 < _seconds_left(store, short["authorization"]["expires_at"]) <= 600
+    changed = {**short["authorization"], "expires_at": default["authorization"]["expires_at"]}
+    assert effect_attempt_pg.digest(effect_attempt_pg.AUTHORIZATION_SCHEMA, short["authorization"]) == \
+        short["authorization_digest"] != effect_attempt_pg.digest(effect_attempt_pg.AUTHORIZATION_SCHEMA, changed)
+    replay = _app(store).invoke(contract.OPERATION_OPEN, arguments, APPLIER)
+    assert replay["delivery"] == "replay" and replay["authorization"] == short["authorization"]
+    assert current(store, consume)["authorization"] == short["authorization"]
+
+
+def test_expired_redemption_is_refused_recorded_and_the_authorization_can_be_sealed(attempts_store):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 1)
+    time.sleep(1.2)
+    for _ in range(2):  # the same key gets the same refusal and is recorded once
+        with pytest.raises(ApplicationRejection) as exc:
+            _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+        assert (exc.value.code, exc.value.http_status) == ("effect-attempt-expired", 409)
+    (event,) = _expired_events(store, item)
+    assert event["actor"] == APPLIER.identity.principal_id and event["source_type"] == "system"
+    assert event["payload"]["attempt_id"] == consume["attempt_id"]
+    after = current(store, consume)
+    assert after["state"] == "accepted" and len(after["events"]) == 1
+    # Changing the basis too does not hide the reason.
+    _edit(pg, store, item, "changed after expiry")
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM,
+                           {**consume, "idempotency_key": "later-" + uuid.uuid4().hex}, APPLIER)
+    assert exc.value.code == "effect-attempt-expired" and len(_expired_events(store, item)) == 2
+    sealed = _app(store).invoke(contract.OPERATION_SEAL_UNUSED, consume, APPLIER)
+    assert sealed["receipt"]["event_kind"] == "attempt_closed_without_redemption"
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM,
+                           {**consume, "idempotency_key": "sealed-" + uuid.uuid4().hex}, APPLIER)
+    assert exc.value.code == "effect-attempt-already-consumed" and len(_expired_events(store, item)) == 2
+
+
+def test_a_clock_that_steps_back_cannot_redeem_without_the_basis_check(attempts_store, monkeypatch):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 600)
+    _edit(pg, store, item, "changed, so the basis check would refuse")
+    answers = [True, False]
+    monkeypatch.setattr(effect_attempt_pg, "_expired", lambda cur, attempt: answers.pop(0) if answers else False)
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+    assert exc.value.code == "effect-attempt-expired"
+    assert current(store, consume)["state"] == "accepted" and len(_expired_events(store, item)) == 1
+
+
+def test_expired_redemption_with_another_digest_or_identity_records_nothing(attempts_store, monkeypatch):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 600)
+    _advance_clock(monkeypatch, consume["attempt_id"])
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM, {**consume, "authorization_digest": "0" * 64}, APPLIER)
+    assert exc.value.code == "effect-attempt-digest-mismatch"
+    foreign = copy.deepcopy(APPLIER)
+    foreign.identity.grant_id = "foreign-grant"
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM, consume, foreign)
+    assert exc.value.code == "effect-attempt-not-found"
+    assert _expired_events(store, item) == []
+
+
+def test_redeemed_before_expiry_replays_and_reports_afterwards(attempts_store, monkeypatch):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 600, pr=True)
+    fresh = _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+    _advance_clock(monkeypatch, consume["attempt_id"])
+    replay = _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+    assert replay["receipt"] == fresh["receipt"] and replay["dispatch_permitted"] is False
+    report = {**consume, "idempotency_key": "report-" + uuid.uuid4().hex,
+              "commit_sha": "b" * 40, "pr_url": "https://forge.example/fixture/repository/pulls/1"}
+    assert _app(store).invoke(contract.OPERATION_REPORT, report, APPLIER)["delivery"] == "fresh"
+    assert _expired_events(store, item) == []
+
+
+def test_interrupted_refusal_leaves_neither_event_nor_ledger_result(attempts_store, monkeypatch):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 600)
+    _advance_clock(monkeypatch, consume["attempt_id"])
+    insert = pg._insert_event
+
+    def fail_after_insert(*args, **kwargs):
+        insert(*args, **kwargs)
+        raise RuntimeError("injected after the refusal event")
+
+    monkeypatch.setattr(pg, "_insert_event", fail_after_insert)
+    with pytest.raises(RuntimeError, match="after the refusal event"):
+        _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+    monkeypatch.setattr(pg, "_insert_event", insert)
+    assert _expired_events(store, item) == []
+    with pytest.raises(ApplicationRejection) as exc:
+        _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+    assert exc.value.code == "effect-attempt-expired" and len(_expired_events(store, item)) == 1
+
+
+def test_redemption_that_waits_past_the_expiry_is_refused(attempts_store):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 3)
+    blocker = store.connection_factory()
+    outcome = []
+
+    def redeem():
+        conn = store.connection_factory()
+        try:
+            sibling = pg.PgStore(conn, store.repo_id, connection_factory=store.connection_factory)
+            outcome.append(_app(sibling).invoke(contract.OPERATION_REDEEM, consume, APPLIER))
+        except Exception as exc:
+            outcome.append(exc)
+        finally:
+            conn.close()
+
+    try:
+        with blocker.cursor() as cur:
+            cur.execute("SELECT id FROM work_item WHERE repo_id=%s AND id=%s FOR UPDATE", (store.repo_id, item))
+        thread = threading.Thread(target=redeem)
+        thread.start()
+        # It must be waiting for the item before the expiry, or this proves nothing.
+        with blocker.cursor() as cur:
+            waiting = False
+            while not waiting:
+                cur.execute("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()="
+                            "ANY(pg_blocking_pids(pid))) AS w, clock_timestamp() < %s::timestamptz AS early",
+                            (current(store, consume)["authorization"]["expires_at"],))
+                row = cur.fetchone()
+                waiting = row["w"]
+                assert row["early"], "the redemption never waited for the item lock"
+            cur.execute("SELECT pg_sleep(3.2)")
+        assert outcome == []
+        blocker.rollback()
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+    finally:
+        blocker.close()
+    (refused,) = outcome
+    assert isinstance(refused, ApplicationRejection) and refused.code == "effect-attempt-expired"
+    assert current(store, consume)["state"] == "accepted" and len(_expired_events(store, item)) == 1
+
+
+def test_concurrent_expired_redemptions_with_one_key_record_one_refusal(attempts_store, monkeypatch):
+    store = attempts_store
+    item, _, _, consume = _open_with_ttl(store, 600)
+    _advance_clock(monkeypatch, consume["attempt_id"])
+    barrier = threading.Barrier(2)
+    codes = []
+
+    def call():
+        conn = store.connection_factory()
+        try:
+            sibling = pg.PgStore(conn, store.repo_id, connection_factory=store.connection_factory)
+            barrier.wait(timeout=10)
+            _app(sibling).invoke(contract.OPERATION_REDEEM, consume, APPLIER)
+            codes.append("redeemed")
+        except Exception as exc:
+            codes.append(getattr(exc, "code", repr(exc)))
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=call) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+    assert codes == ["effect-attempt-expired"] * 2 and len(_expired_events(store, item)) == 1
+
+
+def test_authorization_stored_without_an_expiry_stays_readable_and_redeemable(attempts_store, monkeypatch):
+    """What 0.35.0 stored: the same digest domain and no ``expires_at``."""
+    store = attempts_store
+    real = effect_attempt_pg.digest
+
+    def before(domain, body):
+        if domain == effect_attempt_pg.AUTHORIZATION_SCHEMA:
+            body.pop("expires_at", None)
+        return real(domain, body)
+
+    monkeypatch.setattr(effect_attempt_pg, "digest", before)
+    _, _, _, result, consume = opened(store)
+    monkeypatch.setattr(effect_attempt_pg, "digest", real)
+    assert "expires_at" not in result["authorization"]
+    assert "expires_at" not in current(store, consume)["authorization"]
+    assert _app(store).invoke(contract.OPERATION_REDEEM, consume, APPLIER)["dispatch_permitted"] is True

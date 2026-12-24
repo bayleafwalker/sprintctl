@@ -14,6 +14,7 @@ from typing import Any, Mapping
 
 from .effect_intent import AUTHORITY_MARK_APPLIED
 from . import releases
+from .contracts import ATTEMPT_EXPIRED_EVENT_TYPE as EXPIRED_EVENT_TYPE
 
 AUTHORITY = AUTHORITY_MARK_APPLIED
 OPERATION_OPEN = "work.effect.attempt-open-v1"
@@ -24,6 +25,8 @@ OPERATION_GET = "work.effect.attempt-get-v1"
 OPERATION_AUTHORITIES = {operation: AUTHORITY for operation in (
     OPERATION_OPEN, OPERATION_REDEEM, OPERATION_SEAL_UNUSED, OPERATION_REPORT, OPERATION_GET,
 )}
+#: Longest and default lifetime of an authorization, on the owner's clock.
+MAX_TTL_SECONDS = 24 * 60 * 60
 TARGET_SCHEMA = "sprintctl-effect-attempt-target/v1"
 EVENT_KINDS = (
     "attempt_authorization_accepted",
@@ -55,7 +58,8 @@ def validate_arguments(operation: str, value: Any) -> dict[str, Any]:
         OPERATION_SEAL_UNUSED: _CONSUME_FIELDS, OPERATION_REPORT: _REPORT_FIELDS,
         OPERATION_GET: frozenset({"attempt_id"}),
     }.get(operation)
-    if fields is None or not isinstance(value, dict) or set(value) != fields:
+    optional = frozenset({"ttl_seconds"}) if operation == OPERATION_OPEN else frozenset()
+    if fields is None or not isinstance(value, dict) or not fields <= set(value) <= fields | optional:
         raise ValueError("attempt arguments must match the exact operation shape")
     if operation == OPERATION_OPEN:
         if not isinstance(value["intent_id"], str) or not _INTENT.fullmatch(value["intent_id"]):
@@ -69,6 +73,9 @@ def validate_arguments(operation: str, value: Any) -> dict[str, Any]:
             raise ValueError("attempt requires the full observed owner Release revision")
         if not isinstance(value["target"], dict):
             raise ValueError("target must be an object")
+        ttl = value.get("ttl_seconds", MAX_TTL_SECONDS)
+        if type(ttl) is not int or not 1 <= ttl <= MAX_TTL_SECONDS:
+            raise ValueError(f"ttl_seconds must be an integer from 1 to {MAX_TTL_SECONDS}")
     else:
         if not isinstance(value["attempt_id"], str) or not _ATTEMPT.fullmatch(value["attempt_id"]):
             raise ValueError("invalid attempt identifier")
