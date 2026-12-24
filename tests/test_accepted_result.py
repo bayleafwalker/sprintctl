@@ -325,7 +325,7 @@ def test_credentials_and_conflicting_duplicates_are_refused():
     with pytest.raises(PacketError, match="credential-shaped"):
         build(rows)
     rows = chain()
-    with pytest.raises(PacketError, match="supplied twice"):
+    with pytest.raises(PacketError, match="supplied before with different content"):
         build([*rows, ("item", {**rows[0][1], "title": "Other"})])
 
 
@@ -502,14 +502,14 @@ def test_a_handle_inside_content_an_owner_digest_covers_is_refused(kind, field):
     next(row for name, row in rows if name == "reservation")["session_id"] = HANDLE
     row = next(row for name, row in rows if name == kind)
     row[field] = [f"see {HANDLE}"] if field == "context_refs" else f"see {HANDLE}"
-    with pytest.raises(PacketError, match=f"^{kind}:.*session handle.*{field}"):
+    with pytest.raises(PacketError, match=f"^{kind} record 1 .*session handle.*{field}"):
         build(rows)
 
 
 def test_a_session_field_inside_evidence_is_refused():
     rows = chain()
     next(row for name, row in rows if name == "evidence")["provenance"] = {"session_id": HANDLE}
-    with pytest.raises(PacketError, match="session handle.*provenance.session_id"):
+    with pytest.raises(PacketError, match=r"session handle.*provenance \(session_id\)"):
         build(rows)
 
 
@@ -814,10 +814,10 @@ def test_the_longest_handle_is_removed_first():
 
 def test_an_empty_session_field_in_digested_content_is_kept_and_an_event_may_have_no_payload():
     rows = chain()
-    next(row for kind, row in rows if kind == "evidence")["provenance"] = {"session_id": None, "hostname": "runner"}
+    next(row for kind, row in rows if kind == "evidence")["provenance"] = {"session_id": None, "hostname": None}
     next(row for kind, row in rows if kind == "event" and row["id"] == 9)["payload"] = None
     packet = build(rows)
-    assert record(packet, f"evidence:{RUN}/e0")["content"]["provenance"] == {"session_id": None, "hostname": "runner"}
+    assert record(packet, f"evidence:{RUN}/e0")["content"]["provenance"] == {"session_id": None, "hostname": None}
     assert record(packet, "event:9")["content"]["payload"] == {}
     packets.inspect(packet)
 
@@ -825,7 +825,7 @@ def test_an_empty_session_field_in_digested_content_is_kept_and_an_event_may_hav
 def test_a_short_session_field_in_digested_content_refuses_the_export():
     rows = chain()
     next(row for kind, row in rows if kind == "evidence")["provenance"] = {"session_id": "s1"}
-    with pytest.raises(PacketError, match="provenance.session_id"):
+    with pytest.raises(PacketError, match=r"provenance \(session_id\)"):
         build(rows)
 
 
@@ -1077,7 +1077,7 @@ def test_a_retained_packet_names_what_does_not_match():
         packets.retained({"packet_sha256": computed, "packet": changed})
     changed = store_packet()
     content(changed, "item")["title"] = "other"
-    with pytest.raises(PacketError, match="verify: item:7: content does not have the recorded digest"):
+    with pytest.raises(PacketError, match=r"verify: record \d+ \(item\): content does not have the recorded digest"):
         packets.retained({"packet_sha256": changed["packet_sha256"], "packet": changed})
 
 
@@ -1387,10 +1387,10 @@ def test_a_file_that_is_not_a_sprint_export_is_refused(raw, runner, conn, tmp_pa
 
 
 @pytest.mark.parametrize("change,message", [
-    (lambda e: e["tracks"].clear(), "Ship it"), (lambda e: e.update(items=[7]), "list of records"),
+    (lambda e: e["tracks"].clear(), "items record 1 names a track that is not in the file"), (lambda e: e.update(items=[7]), "list of records"),
     (lambda e: e.update(events=7), "list of records"), (lambda e: e["events"][0].update(id="1"), "integer id"),
-    (lambda e: e["sprint"].pop("name"), "a record has no 'name' field"),
-    (lambda e: e["events"][0].update(event_type="item-edited-imported"), "invalid event history"),
+    (lambda e: e["sprint"].pop("name"), "the sprint has no 'name' field"),
+    (lambda e: e["events"][0].update(event_type="item-edited-imported"), "events record 1 has an unsupported value"),
     (lambda e: e["result_packets"].update({"9": {}}), "not in the file"),
     (lambda e: e["result_packet_omissions"].update({"9": "x"}), "not in the file"),
     (lambda e: e["result_packets"].clear(), "result packet is missing"),
@@ -1439,7 +1439,7 @@ def test_the_sprint_export_names_its_repository(runner, conn, sprint, accepted_i
 def test_an_event_type_the_generic_writer_refuses_is_refused_before_the_write(runner, envelope, tmp_path):
     envelope["events"][0]["event_type"] = "work.parked"
     envelope["events"][0]["payload"] = "[]"
-    assert "invalid event history: work.parked is reserved" in refused(runner, tmp_path, envelope)
+    assert "events record 1 has an unsupported value" in refused(runner, tmp_path, envelope)
 
 
 def test_an_import_keeps_status_and_time(runner, conn, sprint, tmp_path):
@@ -1482,4 +1482,181 @@ def test_an_edit_of_the_source_item_is_history_on_the_copy(runner, conn, sprint,
 def test_an_import_does_not_repeat_the_database_error(runner, envelope, tmp_path):
     envelope["items"][0]["title"] = {"password": "hunter2"}
     output = refused(runner, tmp_path, envelope)
-    assert "nothing was written: the local database refused a record (" in output and "hunter2" not in output
+    assert "nothing was written: the local database refused items record 1 (" in output and "hunter2" not in output
+
+
+# -- review of f9ccf04: private fields, refusal text, coverage ------------------------------
+
+PRIVATE_NAMES = ["idempotency_key", "correlation_ref", "correlation_id", "instance_id", "hostname", "worktree_host",
+                 "git_worktree", "pid", "claim_token", "Claim_Token", "CLAIM-TOKEN", "claimToken", "sessionId"]
+PLAIN = {**{name: name for name in PRIVATE_NAMES}, "Claim_Token": "claim_token", "CLAIM-TOKEN": "claim_token",
+         "claimToken": "claim_token", "sessionId": "session_id"}
+
+
+@pytest.mark.parametrize("name", PRIVATE_NAMES)
+@pytest.mark.parametrize("kind,field", [("evidence", "provenance"), ("report", "payload"), ("release", "acceptance_contract")])
+def test_a_private_field_in_digested_content_is_refused(kind, field, name):
+    rows = chain()
+    next(row for found, row in rows if found == kind)[field] = {"steps": [{name: "hunter2"}]}
+    with pytest.raises(PacketError, match=f"^{kind} record 1 .*{field} \\({PLAIN[name]}\\)$") as refusal:
+        build(rows)
+    assert "hunter2" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("name", PRIVATE_NAMES)
+def test_a_foreign_packet_with_a_private_field_is_refused(name):
+    packet = build(chain())
+    content(packet, "evidence")["provenance"] = {name: "hunter2"}
+    with pytest.raises(PacketError, match=r"^packet record \d+ \(evidence\) .*provenance") as refusal:
+        packets.inspect(reseal(packet))
+    assert "hunter2" not in str(refusal.value)
+
+
+def test_an_event_loses_a_private_field_in_any_spelling():
+    rows = chain()
+    next(row for kind, row in rows if kind == "event")["payload"] = {"claimToken": "x", "CLAIM_TOKEN": "x", "kept": 1}
+    held = record(build(rows), "event:10")
+    assert held["content"]["payload"] == {"kept": 1} and held["removed"] == ["payload.CLAIM_TOKEN", "payload.claimToken"]
+
+
+BAD = "hunter2\x1b[2J"
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: content(p, "item").update({BAD: 1}), lambda p: p["records"][0].update(key=BAD),
+    lambda p: content(p, "report").update(report_id=BAD, note=1), lambda p: content(p, "report").update(report_id=BAD, payload={"pid": 1}),
+    lambda p: content(p, "report").update(report_id=BAD, payload={"nested": {BAD: {"hostname": "x"}}}),
+    lambda p: content(p, "evidence")["provenance"].update({BAD: "ghp_" + "a" * 36}),
+    lambda p: p["records"][0].update(removed=[BAD, BAD]), lambda p: p["records"].append({**p["records"][0], "key": BAD}),
+    lambda p: p["source"].update(kind=BAD), lambda p: p["source"]["carried"].update(event=BAD), lambda p: p.update({BAD: 1}),
+])
+def test_an_inspect_refusal_repeats_nothing_from_the_packet(change, runner, tmp_path):
+    packet, path = build(chain()), tmp_path / "packet.json"
+    change(packet)
+    path.write_bytes(canonical(packet))
+    output = run(runner, "result", "packet", "inspect", path, code=1)
+    assert output.startswith("Error: ") and "hunter2" not in output and "\x1b" not in output
+
+
+def test_a_retained_packet_refusal_repeats_no_record_key():
+    packet = build(chain())
+    content(packet, "report")["report_id"] = BAD
+    for row in packet["records"]:
+        row["key"] = packets._key(row["type"], row["content"])
+    packet["records"].sort(key=lambda row: row["key"])
+    with pytest.raises(PacketError, match=r"record \d+ \(report\): content") as refusal:
+        packets.retained({"packet_sha256": packet["packet_sha256"], "packet": packet})
+    assert "hunter2" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("change,message", [
+    (lambda e: next(iter(e["refs"].values()))[0].update(ref_type=BAD), "refs record 1 of entry 1 has an unsupported ref_type"),
+    (lambda e: next(iter(e["refs"].values())).append(BAD), "refs record 2 of entry 1 has an unsupported value"),
+    (lambda e: e.update(refs={**e["refs"], BAD: []}), "refs entry 2 is not filed under an item id"),
+    (lambda e: e.update(refs=[BAD]), "refs must be an object"),
+    (lambda e: e.update(refs={"1": {BAD: 1}}), "refs entry 1 must be a list"),
+    (lambda e: e["items"][0].update(title=BAD, track_id=99), "items record 1 names a track"),
+    (lambda e: e["items"][0].update(status=BAD), "items record 1"),
+    (lambda e: e["sprint"].update(status=BAD), "refused the sprint"),
+    (lambda e: e["tracks"][0].update(name=[BAD]), "tracks record 1"),
+    (lambda e: e["events"][1].update(event_type="work-decision", payload=json.dumps({BAD: 1})), "events record 2"),
+    (lambda e: e["events"][1].update(event_type=[BAD]), "events record 2"),
+    (lambda e: e["events"][1].update(actor=[BAD]), "events record 2"),
+    (lambda e: e["reservations"][0].update(state=BAD), "reservations record 1"),
+    (lambda e: e.update(claim_history=[{"work_item_id": [BAD]}]), "claim_history record 1"),
+    (lambda e: e.update(result_packets={BAD: {}}), "not in the file"),
+])
+def test_an_import_refusal_names_the_position_and_repeats_nothing(change, message, runner, envelope, tmp_path):
+    change(envelope)
+    output = refused(runner, tmp_path, envelope)
+    assert message in output and "hunter2" not in output and "\x1b" not in output
+
+
+@pytest.mark.parametrize("change,message", [
+    (lambda e: e["events"][0].update(work_item_id=1, actor=2 ** 70), "events record 1"),
+    (lambda e: e["items"][0].update(assignee=2 ** 70), "items record 1"),
+    (lambda e: e["sprint"].update(goal=2 ** 70), "the sprint"),
+    (lambda e: e["tracks"][0].update(description=2 ** 70), "tracks record 1"),
+    (lambda e: next(iter(e["refs"].values()))[0].update(label=2 ** 70), "refs record 1 of entry 1"),
+    (lambda e: e["reservations"][0].update(correlation_ref=2 ** 70), "reservations record 1"),
+    (lambda e: e.update(claim_history=[{"work_item_id": e["items"][0]["id"], "agent": 2 ** 70}]), "claim_history record 1"),
+    (lambda e: e["events"][0].update(payload="[" * 200_000), "events record 1"),
+    (lambda e: e["events"][0].update(payload='{"a":' * 200_000), "events record 1"),
+])
+def test_a_huge_integer_or_deep_nesting_is_a_clean_import_refusal(change, message, runner, envelope, tmp_path):
+    change(envelope)
+    assert message in refused(runner, tmp_path, envelope)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("sprint", '{"name":' + "[" * 100_000 + "]" * 100_000 + "}"), ("items", "[" * 5_000 + "]" * 5_000)])
+def test_a_deeply_nested_import_file_is_a_clean_refusal(key, value, runner, conn, tmp_path):
+    path = tmp_path / "deep.json"
+    path.write_text('{"sprint": {"name": "S"}, "' + key + '": ' + value + "}")
+    result = runner.invoke(cli, ["import", "--file", str(path)])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+
+
+def test_a_packet_of_a_copied_item_lists_the_packet_it_leaves_out(runner, envelope, tmp_path):
+    path, own = tmp_path / "ok.json", tmp_path / "own.json"
+    path.write_text(json.dumps(envelope))
+    run(runner, "import", "--file", path)
+    run(runner, "result", "packet", "export", "--item-id", 1, "--output", own)
+    packet = json.loads(own.read_text())
+    (held,) = [row for row in packet["records"] if row["content"].get("event_type") == packets.IMPORTED_EVENT_TYPE]
+    (source,) = envelope["result_packets"].values()
+    assert held["content"]["payload"] == {"packet_sha256": source["packet_sha256"]} and held["removed"] == ["payload.packet"]
+    assert packet["source"]["carried"]["event"] == "complete" and packets.inspect(packet)["integrity"]["problems"] == []
+
+
+def test_what_each_source_carries_is_fixed():
+    everything = set(packets._TYPES)
+    effects = {"effect_attempt", "effect_intent", "protected_receipt", "evidence", "attempt_event"}
+    absent = {name: {kind for kind, claim in carried.items() if claim == "not-carried"} for name, carried in packets.SOURCES.items()
+              if name != "everything"}  # a source of these tests only
+    assert absent == {"store": effects | {"report", "review_receipt"}, "served-reads": effects | {"report", "review_receipt"},
+                      "work-archive": effects | {"reservation", "event"}}
+    assert {kind for kind, claim in packets.SOURCES["served-reads"].items() if claim == "referenced-only"} == {"release", "release_commit"}
+    assert all(set(carried) == everything for carried in packets.SOURCES.values())
+
+
+def test_a_class_an_archive_does_not_carry_is_unknown(runner, conn, tmp_path):
+    source, output = tmp_path / "archive.json", tmp_path / "out.json"
+    source.write_text(json.dumps(archive()))
+    run(runner, "result", "packet", "export", "--item-id", "7", "--archive", source, "--output", output)
+    packet = json.loads(output.read_text())
+    assert (packet["coverage"]["attempt"], packet["coverage"]["observation"]) == (
+        {"state": "unknown", "records": 0, "classes_not_carried": ["reservation", "effect_attempt"]},
+        {"state": "unknown", "records": 0, "classes_not_carried": ["event", "evidence", "attempt_event"]})
+
+
+SECRET = "ghp_" + "a" * 36
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["source"].update(item_revision=SECRET), lambda p: p["source"].update(status_revision=SECRET),
+    lambda p: p["source"].update(observed_at=SECRET), lambda p: p["subject"].update(repo_id=SECRET),
+    lambda p: p["records"][0].update(removed=[SECRET]), lambda p: p["links"][0].update(to=SECRET),
+])
+def test_a_credential_anywhere_in_a_packet_is_refused(change):
+    packet = build(chain())
+    change(packet)
+    packet["packet_sha256"] = packets._digest({k: v for k, v in packet.items() if k != "packet_sha256"})
+    with pytest.raises(PacketError, match="credential-shaped") as refusal:
+        packets.inspect(packet)
+    assert SECRET not in str(refusal.value)
+
+
+def test_an_imported_export_says_when_older_packets_are_left_out(runner, envelope, tmp_path):
+    (packet,) = envelope["result_packets"].values()
+    event = {**imported_event(envelope, {"packet_sha256": packet["packet_sha256"], "packet": packet}),
+             "work_item_id": envelope["items"][0]["id"]}
+    path = tmp_path / "ok.json"
+    for events, note in (([], ""), ([event], "retains 2 imported result packets; this is the newest")):
+        path.write_text(json.dumps({**envelope, "events": [*envelope["events"], *events]}))
+        run(runner, "import", "--file", path)
+        item = 2 if events else 1
+        result = runner.invoke(cli, ["result", "packet", "export", "--item-id", str(item), "--imported",
+                                     "--output", str(tmp_path / f"{item}.json")])
+        assert result.exit_code == 0 and result.stdout.strip() == packet["packet_sha256"]
+        assert (note in result.stderr) if note else result.stderr == ""

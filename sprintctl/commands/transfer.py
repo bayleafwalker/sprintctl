@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -102,10 +103,23 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
     click.echo(f"Exported sprint #{sprint_id} to {dest}")
 
 
-def _failure(exc: Exception) -> str:
-    if isinstance(exc, sqlite3.Error):
-        return f"the local database refused a record ({type(exc).__name__})"
-    return f"a record has no {exc} field" if isinstance(exc, KeyError) else str(exc)
+class _Refused(ValueError):
+    """An import refusal in our own words. It names a position or a known field, never a value from the file."""
+
+
+@contextmanager
+def _reading(where: str):
+    """Turn any failure on one part of the file into a refusal that names the part."""
+    try:
+        yield
+    except (_Refused, PacketError):
+        raise
+    except KeyError as exc:
+        raise _Refused(f"{where} has no {exc} field") from exc
+    except sqlite3.Error as exc:
+        raise _Refused(f"the local database refused {where} ({type(exc).__name__})") from exc
+    except (AttributeError, OverflowError, RecursionError, TypeError, ValueError) as exc:
+        raise _Refused(f"{where} has an unsupported value") from exc
 
 
 def _verified_packets(envelope: dict[str, Any]) -> tuple[dict, dict]:
@@ -147,19 +161,62 @@ def _verified_packets(envelope: dict[str, Any]) -> tuple[dict, dict]:
 def _checked_envelope(envelope: Any) -> dict[str, Any]:
     """Refuse a file whose shape or identifiers the import could not follow."""
     if not isinstance(envelope, dict) or not isinstance(envelope.get("sprint"), dict):
-        raise ValueError("the file is not a sprint export")
+        raise _Refused("the file is not a sprint export")
     envelope = {**envelope}
     for section in ("tracks", "items", "events", "reservations", "claim_history"):
         rows = envelope.setdefault(section, [])
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise ValueError(f"{section} must be a list of records")
+            raise _Refused(f"{section} must be a list of records")
     if any(type(item.get("track_id")) is not int for item in envelope["items"]):
-        raise ValueError("every item needs an integer track_id")
+        raise _Refused("every item needs an integer track_id")
     for section in ("tracks", "items", "events"):
         ids = [row.get("id") for row in envelope[section]]
         if any(type(ident) is not int for ident in ids) or len(set(ids)) != len(ids):
-            raise ValueError(f"every record in {section} needs its own integer id")
+            raise _Refused(f"every record in {section} needs its own integer id")
+    tracks = {track["id"] for track in envelope["tracks"]}
+    for position, item in enumerate(envelope["items"], 1):
+        if item["track_id"] not in tracks:
+            raise _Refused(f"items record {position} names a track that is not in the file")
+    refs = envelope.setdefault("refs", {})
+    if not isinstance(refs, dict):
+        raise _Refused("refs must be an object")
+    for entry, (item_id, rows) in enumerate(refs.items(), 1):
+        if not (item_id.isascii() and item_id.isdigit()):
+            raise _Refused(f"refs entry {entry} is not filed under an item id")
+        if not isinstance(rows, list):
+            raise _Refused(f"refs entry {entry} must be a list")
     return envelope
+
+
+def _prepared_events(envelope: dict[str, Any]) -> tuple[list[dict], int]:
+    """Check and prepare every event before any row is written.
+
+    Local-authority events are retained under explicit imported event types, not replayed.
+    """
+    prepared_events: list[dict] = []
+    imported_history_count = 0
+    for position, event in enumerate(envelope["events"], 1):
+        with _reading(f"events record {position}"):
+            try:
+                payload = json.loads(event.get("payload", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+            event_type = event["event_type"]
+            # Sprint import creates new items, so the source's item edits are
+            # history of other items, not edits of these.
+            archive_only = _contracts.requires_archive_import_handling(event_type, demote_item_edits=True)
+            if archive_only:
+                _contracts.canonicalize_event_for_archive_import(
+                    event_type, payload, event["id"], demote_item_edits=True)
+                imported_history_count += 1
+            else:
+                # Every refusal the generic writer would make happens here,
+                # before anything is written, not halfway through the import.
+                _contracts.require_generic_event_write_allowed(event_type)
+                payload["source_id"] = event["id"]
+                payload = _contracts.canonicalize_event_payload(event_type, payload)
+            prepared_events.append({"event": event, "payload": payload, "archive_only": archive_only})
+    return prepared_events, imported_history_count
 
 
 @click.command("import")
@@ -177,74 +234,20 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
         sys.exit(1)
 
     try:
-        envelope = _checked_envelope(envelope)
-        result_packets, omissions = _verified_packets(envelope)
-    except (KeyError, TypeError, ValueError) as exc:
-        click.echo(f"Import aborted — {_failure(exc)}", err=True)
+        with _reading("the file"):
+            envelope = _checked_envelope(envelope)
+            result_packets, omissions = _verified_packets(envelope)
+            prepared_events, imported_history_count = _prepared_events(envelope)
+    except (_Refused, PacketError) as exc:
+        click.echo(f"Import aborted — {exc}", err=True)
         sys.exit(1)
     src_sprint = envelope["sprint"]
 
-    # Pre-flight: all track_ids referenced by items must be present in tracks list.
-    # Validate before writing anything so the DB is never left in a partial state.
-    exported_track_ids = {track["id"] for track in envelope.get("tracks", [])}
-    missing: list[str] = []
-    for item in envelope.get("items", []):
-        if item["track_id"] not in exported_track_ids:
-            missing.append(
-                f"  item '{item.get('title')}' references track_id {item['track_id']} "
-                "not found in export"
-            )
-    if missing:
-        click.echo("Import aborted — items reference tracks missing from the export file:", err=True)
-        for message in missing:
-            click.echo(message, err=True)
-        sys.exit(1)
-
-    # Validate and prepare every event before creating any rows. Local-authority
-    # events are retained under explicit imported event types rather than replayed.
-    prepared_events: list[dict] = []
-    imported_history_count = 0
     try:
-        for event in envelope.get("events", []):
-            try:
-                payload = json.loads(event.get("payload", "{}"))
-            except (json.JSONDecodeError, TypeError):
-                payload = {}
-            event_type = event["event_type"]
-            source_event_id = event["id"]
-            # Sprint import creates new items, so the source's item edits are
-            # history of other items, not edits of these.
-            archive_only = _contracts.requires_archive_import_handling(
-                event_type, demote_item_edits=True
-            )
-            if archive_only:
-                _contracts.canonicalize_event_for_archive_import(
-                    event_type,
-                    payload,
-                    source_event_id,
-                    demote_item_edits=True,
-                )
-                imported_history_count += 1
-            else:
-                # Every refusal the generic writer would make happens here,
-                # before anything is written, not halfway through the import.
-                _contracts.require_generic_event_write_allowed(event_type)
-                payload["source_id"] = source_event_id
-                payload = _contracts.canonicalize_event_payload(event_type, payload)
-            prepared_events.append({
-                "event": event,
-                "payload": payload,
-                "archive_only": archive_only,
-            })
-    except (KeyError, TypeError, ValueError) as exc:
-        click.echo(f"Import aborted — invalid event history: {exc}", err=True)
-        sys.exit(1)
-
-    try:
-        with _db.one_transaction(conn) as writer:
+        with _reading("the file"), _db.one_transaction(conn) as writer:
             new_sprint_id, item_count = _write_import(writer, envelope, prepared_events, result_packets)
-    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
-        click.echo(f"Import aborted — nothing was written: {_failure(exc)}", err=True)
+    except (_Refused, PacketError) as exc:
+        click.echo(f"Import aborted — nothing was written: {exc}", err=True)
         sys.exit(1)
     click.echo(
         f"Imported sprint '{src_sprint['name']}' as #{new_sprint_id} "
@@ -265,98 +268,102 @@ def _write_import(
     """Write a checked export inside the caller's transaction."""
     src_sprint = envelope["sprint"]
 
-    new_sprint_id = _db.create_sprint(
-        conn,
-        name=src_sprint["name"],
-        goal=src_sprint.get("goal", ""),
-        start_date=src_sprint.get("start_date"),
-        end_date=src_sprint.get("end_date"),
-        status=src_sprint.get("status", "planned"),
-        kind=src_sprint.get("kind", "active_sprint"),
-    )
+    with _reading("the sprint"):
+        new_sprint_id = _db.create_sprint(
+            conn,
+            name=src_sprint["name"],
+            goal=src_sprint.get("goal", ""),
+            start_date=src_sprint.get("start_date"),
+            end_date=src_sprint.get("end_date"),
+            status=src_sprint.get("status", "planned"),
+            kind=src_sprint.get("kind", "active_sprint"),
+        )
 
     # Map old track IDs → new track IDs
     track_id_map: dict[int, int] = {}
-    for track in envelope.get("tracks", []):
-        new_track_id = _db.get_or_create_track(
-            conn,
-            new_sprint_id,
-            track["name"],
-            track.get("description", ""),
-        )
-        track_id_map[track["id"]] = new_track_id
+    for position, track in enumerate(envelope["tracks"], 1):
+        with _reading(f"tracks record {position}"):
+            new_track_id = _db.get_or_create_track(
+                conn,
+                new_sprint_id,
+                track["name"],
+                track.get("description", ""),
+            )
+            track_id_map[track["id"]] = new_track_id
 
     # Map old item IDs → new item IDs
     item_id_map: dict[int, int] = {}
-    for item in envelope.get("items", []):
-        new_track_id = track_id_map[item["track_id"]]  # guaranteed present after pre-flight
-        imported_status = item.get("status", "pending")
-        if imported_status == "done":
-            # Only a decision writes terminal status, and the decision that
-            # closed this item belongs to the source database.  The copy is
-            # carried as legacy history rather than given an invented one.
-            with _db.legacy_import_gate(conn):
-                new_item_id = conn.execute(
-                    "INSERT INTO work_item (sprint_id, track_id, title, description, "
-                    "assignee, status, legacy, aggregate_uuid, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'done', 1, ?, "
-                    "COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ','now')))",
-                    (
-                        new_sprint_id,
-                        new_track_id,
-                        item["title"],
-                        item.get("description", ""),
-                        item.get("assignee"),
-                        str(uuid.uuid4()),
-                        item.get("updated_at", item.get("created_at")),
-                    ),
-                ).lastrowid
-            item_id_map[item["id"]] = new_item_id
-            continue
-        new_item_id = _db.create_work_item(
-            conn,
-            new_sprint_id,
-            new_track_id,
-            item["title"],
-            description=item.get("description", ""),
-            assignee=item.get("assignee"),
-        )
-        # Restore status via raw update (bypasses transition guard for import)
-        if imported_status != "pending":
-            conn.execute(
-                "UPDATE work_item SET status = ?, updated_at = ? WHERE id = ?",
-                (imported_status, item.get("updated_at", item.get("created_at")), new_item_id),
+    for position, item in enumerate(envelope["items"], 1):
+        with _reading(f"items record {position}"):
+            new_track_id = track_id_map[item["track_id"]]  # guaranteed present after pre-flight
+            imported_status = item.get("status", "pending")
+            if imported_status == "done":
+                # Only a decision writes terminal status, and the decision that
+                # closed this item belongs to the source database.  The copy is
+                # carried as legacy history rather than given an invented one.
+                with _db.legacy_import_gate(conn):
+                    new_item_id = conn.execute(
+                        "INSERT INTO work_item (sprint_id, track_id, title, description, "
+                        "assignee, status, legacy, aggregate_uuid, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'done', 1, ?, "
+                        "COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ','now')))",
+                        (
+                            new_sprint_id,
+                            new_track_id,
+                            item["title"],
+                            item.get("description", ""),
+                            item.get("assignee"),
+                            str(uuid.uuid4()),
+                            item.get("updated_at", item.get("created_at")),
+                        ),
+                    ).lastrowid
+                item_id_map[item["id"]] = new_item_id
+                continue
+            new_item_id = _db.create_work_item(
+                conn,
+                new_sprint_id,
+                new_track_id,
+                item["title"],
+                description=item.get("description", ""),
+                assignee=item.get("assignee"),
             )
-        item_id_map[item["id"]] = new_item_id
+            # Restore status via raw update (bypasses transition guard for import)
+            if imported_status != "pending":
+                conn.execute(
+                    "UPDATE work_item SET status = ?, updated_at = ? WHERE id = ?",
+                    (imported_status, item.get("updated_at", item.get("created_at")), new_item_id),
+                )
+            item_id_map[item["id"]] = new_item_id
 
     # Re-insert generic events with source_id. Reserved typed events use an
     # explicit non-authoritative imported representation with an exact wrapper.
-    for prepared in prepared_events:
-        event = prepared["event"]
-        old_item_id = event.get("work_item_id")
-        new_item_id = item_id_map.get(old_item_id) if old_item_id is not None else None
-        if prepared["archive_only"]:
-            _db.create_archive_import_event(
-                conn,
-                new_sprint_id,
-                actor=event["actor"],
-                event_type=event["event_type"],
-                source_event_id=event["id"],
-                work_item_id=new_item_id,
-                payload=prepared["payload"],
-                demote_item_edits=True,
-            )
-        else:
-            _db.create_event(
-                conn,
-                new_sprint_id,
-                actor=event["actor"],
-                event_type=event["event_type"],
-                source_type=event.get("source_type", "system"),
-                work_item_id=new_item_id,
-                payload=prepared["payload"],
-                imported=True,
-            )
+    for position, prepared in enumerate(prepared_events, 1):
+        with _reading(f"events record {position}"):
+            event = prepared["event"]
+            old_item_id = event.get("work_item_id")
+            new_item_id = item_id_map.get(old_item_id) if old_item_id is not None else None
+            if prepared["archive_only"]:
+                _db.create_archive_import_event(
+                    conn,
+                    new_sprint_id,
+                    actor=event["actor"],
+                    event_type=event["event_type"],
+                    source_event_id=event["id"],
+                    work_item_id=new_item_id,
+                    payload=prepared["payload"],
+                    demote_item_edits=True,
+                )
+            else:
+                _db.create_event(
+                    conn,
+                    new_sprint_id,
+                    actor=event["actor"],
+                    event_type=event["event_type"],
+                    source_type=event.get("source_type", "system"),
+                    work_item_id=new_item_id,
+                    payload=prepared["payload"],
+                    imported=True,
+                )
 
     for source_id, packet in result_packets.items():
         _db.create_archive_import_event(
@@ -370,46 +377,45 @@ def _write_import(
         )
 
     # Re-insert refs, remapping old item IDs to new item IDs
-    refs_by_item = envelope.get("refs", {})
-    for old_item_id_str, item_refs in refs_by_item.items():
-        new_item_id = item_id_map.get(int(old_item_id_str))
+    for entry, (source_id, item_refs) in enumerate(envelope["refs"].items(), 1):
+        new_item_id = item_id_map.get(int(source_id))
         if new_item_id is None:
             continue
-        for ref in item_refs:
-            _db.add_ref(
-                conn,
-                new_item_id,
-                ref["ref_type"],
-                ref["url"],
-                ref.get("label", ""),
-            )
+        for position, ref in enumerate(item_refs, 1):
+            where = f"refs record {position} of entry {entry}"
+            with _reading(where):
+                if ref["ref_type"] not in _db.REF_TYPES:
+                    raise _Refused(f"{where} has an unsupported ref_type; use one of: {', '.join(_db.REF_TYPES)}")
+                _db.add_ref(conn, new_item_id, ref["ref_type"], ref["url"], ref.get("label", ""))
 
-    for reservation in envelope.get("reservations", []):
-        new_item_id = item_id_map.get(reservation.get("work_item_id"))
-        if new_item_id is None:
-            continue
-        # Copied items get new identities and no releases, so a copied
-        # reservation is carried as history without one, as before schema 24.
-        with _db.legacy_import_gate(conn):
-            conn.execute(
-                "INSERT INTO reservation(work_item_id, session_id, actor, role, state, created_at, last_activity_at, released_at, interruption_reason, correlation_ref) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (new_item_id, reservation["session_id"], reservation["actor"], reservation["role"],
-                 reservation["state"], reservation["created_at"], reservation["last_activity_at"],
-                 reservation.get("released_at"), reservation.get("interruption_reason"), reservation.get("correlation_ref")),
-            )
+    for position, reservation in enumerate(envelope["reservations"], 1):
+        with _reading(f"reservations record {position}"):
+            new_item_id = item_id_map.get(reservation.get("work_item_id"))
+            if new_item_id is None:
+                continue
+            # Copied items get new identities and no releases, so a copied
+            # reservation is carried as history without one, as before schema 24.
+            with _db.legacy_import_gate(conn):
+                conn.execute(
+                    "INSERT INTO reservation(work_item_id, session_id, actor, role, state, created_at, last_activity_at, released_at, interruption_reason, correlation_ref) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (new_item_id, reservation["session_id"], reservation["actor"], reservation["role"],
+                     reservation["state"], reservation["created_at"], reservation["last_activity_at"],
+                     reservation.get("released_at"), reservation.get("interruption_reason"), reservation.get("correlation_ref")),
+                )
 
     history_columns = [row["name"] for row in conn.execute("PRAGMA table_info(claim_history)")]
-    for historical_claim in envelope.get("claim_history", []):
-        values = dict(historical_claim)
-        new_item_id = item_id_map.get(values.get("work_item_id"))
-        if new_item_id is None:
-            continue
-        values["work_item_id"] = new_item_id
-        columns = [column for column in history_columns if column != "id" and column in values]
-        conn.execute(
-            f"INSERT INTO claim_history ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
-            [values[column] for column in columns],
-        )
+    for position, historical_claim in enumerate(envelope["claim_history"], 1):
+        with _reading(f"claim_history record {position}"):
+            values = dict(historical_claim)
+            new_item_id = item_id_map.get(values.get("work_item_id"))
+            if new_item_id is None:
+                continue
+            values["work_item_id"] = new_item_id
+            columns = [column for column in history_columns if column != "id" and column in values]
+            conn.execute(
+                f"INSERT INTO claim_history ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                [values[column] for column in columns],
+            )
 
     return new_sprint_id, len(item_id_map)

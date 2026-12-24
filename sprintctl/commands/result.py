@@ -136,6 +136,8 @@ def export(obj, item_id, archive, effects, imported, output):
             if not kept:
                 raise PacketError(f'item {number} retains no imported result packet')
             value = accepted_result.retained(kept[-1]['payload'])
+            if len(kept) > 1:
+                click.echo(f'item {number} retains {len(kept)} imported result packets; this is the newest', err=True)
         else:
             value = accepted_result.create(repo_id or 'local', *read, effects=[_read(stream) for stream in effects])
         _publish(value, output)

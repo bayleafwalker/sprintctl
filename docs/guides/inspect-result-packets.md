@@ -36,7 +36,9 @@ it can recompute. It exits 1 when the packet does not match itself or the expect
 digest. `--artifact FILE` also exits 1 unless the accept Decision that closed the item
 names the digest of that file. Changed bytes inherit no acceptance, and neither does a
 file that only some other Decision names. `--require-closed` exits 1 when any join is
-missing or unknown.
+missing or unknown. That includes every item read from the backend whose Decision names
+evidence, because the backend export does not hold the evidence. Add the record with
+`--effect`, or export from a work archive that holds the report.
 
 A packet states what kind of source it came from. It is refused when it claims that
 source carries less than it does, or when its records are not in canonical order.
@@ -51,6 +53,9 @@ Decision of its own. Read the source result back with:
 sprintctl result packet export --item-id NEW_ID --imported --output result.json
 ```
 
+An item copied more than once can hold several source packets. `--imported` writes the
+newest and says how many the item retains; the others stay in its events.
+
 Limits:
 
 - A record that no other record names (a note, commit, blocker or reference) can be
@@ -62,13 +67,18 @@ Limits:
 - A failed read shows the owner's refusal, or a fixed reason and the error type. The
   text of a connection error can hold a credential, so it is not repeated.
 - A served export makes several reads, not one snapshot. The packet says so.
-- Session ids, replay keys, correlation references and host details are taken out.
-  Each record lists what it lost under `removed`. Free text that quotes a session id of
-  the same item gets `[session handle removed]`, if the id has at least 16 characters
-  and a digit. A shorter id, or one from another item, stays in free text.
-- Text that a digest covers cannot be changed. When it holds a session id, the export
-  is refused and names the field.
+- Fields that hold a session id, replay key, correlation reference, claim token or host
+  detail are taken out, and the record lists them under `removed`. Free text that quotes
+  a session id of the same item gets `[session handle removed]`, if the id has at least
+  16 characters and a digit. Free text can still hold a shorter id, one from another
+  item, or a replay key or host name.
+- Content that a digest covers cannot be changed. When it holds such a field or session
+  id, the export is refused and names the field. This covers the item, Releases, reports,
+  receipts and effect records.
+- The packet of a copied item keeps the event that holds the source's packet, and lists
+  the packet itself under `removed`.
 - Content that looks like a credential is refused.
+- A refusal names a record by its position and never repeats a value from the file.
 
 ## Package saved owner responses
 
