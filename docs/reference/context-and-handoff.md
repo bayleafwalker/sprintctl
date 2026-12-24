@@ -57,8 +57,10 @@ top-level contract.
 `next-work --explain` enriches readiness output with exclusion reasons,
 conflicts, and a next-step recommendation. In served mode it invokes the
 single `work.read.next-work-explain` catalog aggregate; the client only
-renders that response and never reads a local store. Project `--explain`
-remains unavailable until a project aggregate is published.
+renders that response and never reads a local store. With `--project` it invokes
+`work.project.next-work-explain`. Each ready and waiting item also carries
+`graph_ready`, `dispatch_admissible` and `reasons`; see
+[what is known against each item](../guides/project-scope.md#what-is-known-against-each-item).
 
 - text mode (`next-work --explain`) renders a human-readable summary
 - JSON mode (`next-work --json --explain`) emits the full typed contract below
@@ -92,7 +94,7 @@ Field intent:
 - `active_reservations`: current active reservation slice without secrets
 - `active_unreserved_items`: active items with no live reservation
 - `conflicts`: reservation, unreserved-active-work, and dependency conflicts derived from current sprint state
-- `next_action`: one concise recommendation based on the same conflict/priority rules used by context surfaces
+- `next_action`: the same recommendation as `usage --context`. It can name a blocked or stale item, which `conflicts` here does not list; see [the suggested next action](../guides/project-scope.md#the-suggested-next-action)
 - `recommended_commands`: ordered command bundle aligned with `next_action`; some entries intentionally use placeholders like `<name>` where input is required
 - `recommended_command_bundle`: structured version of `recommended_commands` with ordered `steps`; each step includes `kind`, `command`, `placeholders`, and `is_executable`/`requires_input` flags for automation
 - `projection`: projection-read status (`enabled`, `source`, `fallback_reason`, watermark offset/age, `schema_version`) for how this payload was read
@@ -130,7 +132,7 @@ Command bundle schema:
 
 Compatibility note:
 
-- `next-work --json` (without `--explain`) preserves the legacy list-only output shape.
+- `next-work --json` (without `--explain`) preserves the legacy list-only output shape. Items carry the three dispatch fields as additions.
 
 ## `context-candidates --json`
 
@@ -370,6 +372,31 @@ they retain their own format, scope and provenance. Capture integrity, source
 coverage, independent effect observation and work acceptance remain separate
 questions. The [portable workflow refinement](../plans/2026-10-24-portable-agent-workflows.md#implementation-refinement-handoff-evidence-and-admission-2026-10-30)
 specifies their use in a clean-host successor check without opening raw logs.
+
+## Review mode
+
+`sprintctl handoff --mode review --sprint-id N` is for a reviewer, not for
+resuming work. It prints JSON (`bundle_type: review-handoff`), or text with
+`--format text`; it writes a file only when `--output` names one. It records no
+event and writes nothing to the store: the local database is opened read-only,
+and the served form uses read operations only. SQLite may leave empty `-wal` and
+`-shm` files beside a database in WAL mode.
+
+- It lists completed items only. Open items, reservations and resume guidance
+  are left out.
+- `acceptance` comes from the terminal decision alone: `accepted`, `rejected`,
+  `withdrawn`, `superseded`, or `unknown` when none is recorded, as for items
+  closed before decisions existed.
+- `decision` holds its kind, rationale and evidence digests, and `release` the
+  release it names. `decision_notes` and `reported_results` are what people wrote
+  on the item. They are not acceptance. `other_events` counts what is not shown.
+- `gaps` names what is missing for an item. A `null` list was not readable; an
+  empty list was read and is empty. `completeness` is `partial` if any read failed.
+- `read_consistency` is `single-snapshot` locally and `non-atomic` when served,
+  because the served form makes several reads.
+
+It fetches no artifact, runs no check and verifies no reported result. Text
+output escapes control and bidirectional characters.
 
 ## `run brief`
 

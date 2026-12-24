@@ -23,6 +23,7 @@ from typing import Any
 
 import click
 
+from .. import connection_errors as _connection_errors
 from .. import served as _served
 from ..cli_runtime import _served_config_or_none
 
@@ -61,7 +62,8 @@ def _call(operation: str, arguments: dict[str, Any], *, raise_refusal: bool = Fa
             raise
         if raise_refusal:
             raise _OwnerReadRefused(exc.code) from None
-        message = str(exc).partition(": ")[2] or str(exc)
+        detail = _connection_errors.describe_served(exc)
+        message = detail.partition(": ")[2] or detail
         click.echo(json.dumps({"error": {"code": exc.code, "message": message}}, indent=2))
         sys.exit(1)
     return result

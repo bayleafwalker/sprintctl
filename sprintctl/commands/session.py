@@ -28,9 +28,12 @@ from .. import commands as _commands
 from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
 from .. import contracts as _contracts
+from .. import dispatchcore as _dispatchcore
 from .. import db as _db
 from .. import reservation as _reservation
 from .. import reservation_policy as _reservation_policy
+from .. import review_handoff as _review
+from .. import debug_diagnostics as _debug_diagnostics
 from .. import doctor as _doctor
 from .. import maintain as _maintain
 from .. import observations as _observations
@@ -57,7 +60,156 @@ def _echo_handoff_plan(sid, dest, content, target) -> None:
     click.echo("nothing written, nothing recorded")
 
 
+def _local_read_failure(path, exc: sqlite3.Error) -> click.ClickException:
+    """A fixed reason; SQLite's own text can quote the file or a statement."""
+    text = str(exc)
+    reason = next((reason for part, reason in (
+        ("not a database", "the file is not a SQLite database"),
+        ("malformed", "the file is damaged"),
+        ("locked", "another process has locked it"),
+        ("no such", "a table or column is missing"),
+        ("readonly", "its directory is read-only, and SQLite needs a -shm file there to read a database in WAL mode"),
+        ("unable to open", "the file cannot be opened"),
+    ) if part in text), "the read failed")
+    return click.ClickException(f"cannot read the local database at {path}: {reason} ({type(exc).__name__})")
+
+
+def _open_local_read_only(obj) -> sqlite3.Connection:
+    """The local store in one read transaction, on a connection that cannot write.
+
+    ``_get_store`` initializes and upgrades the database, so a review does not
+    use it.
+    """
+    path = _db.get_db_path()
+    if not path.is_file():
+        raise click.ClickException(f"no local database at {path}")
+    try:
+        conn = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=ro", uri=True, **_debug_diagnostics.connect_options(obj)
+        )
+        click.get_current_context().call_on_close(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT version FROM schema_version").fetchone()
+    except sqlite3.Error as exc:
+        raise _local_read_failure(path, exc) from None
+    version = row[0] if row else None
+    if isinstance(version, int) and version > _db.CURRENT_SCHEMA_VERSION:
+        raise click.ClickException(
+            f"the local database has schema {version}; this sprintctl reads {_db.CURRENT_SCHEMA_VERSION}. Upgrade sprintctl."
+        )
+    if version != _db.CURRENT_SCHEMA_VERSION:
+        raise click.ClickException(
+            f"the local database has schema {version}; this sprintctl reads {_db.CURRENT_SCHEMA_VERSION}. "
+            "A review never upgrades it. Run 'sprintctl sprint list' to upgrade it, then retry."
+        )
+    _debug_diagnostics.capture_local(obj, conn, path)
+    return conn
+
+
+def _served_review_facts(config, sprint_id: int) -> dict[str, Any]:
+    """Compose the review from existing owner reads; several reads, no snapshot."""
+    context = _resolved_context(config)
+
+    def read(calls):
+        results = _run_served(
+            "handoff", _served.read_many, config.served_profile, calls,
+            repo_id=config.repo_id, resolved_context=context,
+        )
+        if any(result is not None and result["repo_id"] != config.repo_id for result in results):
+            raise click.ClickException(f"the owner answered for a repository other than {config.repo_id}")
+        return results
+
+    sprint, listing = read([
+        ("work.read.sprint", {"sprint_id": sprint_id}),
+        ("work.read.items", {"sprint_id": sprint_id, "status": "done"}),
+    ])
+    if sprint is None or listing is None:
+        return {"sprint": None}
+    items = listing["items"]
+    ids = [item["id"] for item in items]
+    found = read([
+        (operation, {"item_id": item_id})
+        for operation in ("work.read.item", "work.read.item-decisions") for item_id in ids
+    ])
+    entries = {ident: entry for ident, entry in zip(ids, found) if entry is not None}
+    decisions = {
+        ident: result["decisions"] for ident, result in zip(ids, found[len(ids):]) if result is not None
+    }
+    digests = sorted({
+        row["release_digest"] for rows in decisions.values() for row in rows if row["release_digest"]
+    })
+    releases = dict(zip(digests, read([
+        ("work.read.release", {"release_digest": digest}) for digest in digests
+    ])))
+    return {"sprint": sprint["sprint"], "items": items, "entries": entries,
+            "decisions": decisions, "read_release": releases.get}
+
+
+def _local_review_facts(conn: sqlite3.Connection, sprint_id: int) -> dict[str, Any]:
+    sprint = _db.get_sprint(conn, sprint_id)
+    if sprint is None:
+        return {"sprint": None}
+    items = _db.list_work_items(conn, sprint_id=sprint_id, status="done")
+    events: dict[int, list[dict]] = {item["id"]: [] for item in items}
+    for event in _db.list_events(conn, sprint_id):
+        if event["work_item_id"] in events:
+            events[event["work_item_id"]].append(event)
+
+    def read_release(digest):
+        release = _db.get_release(conn, digest)
+        return release and {"release": release, "commits": _db.list_release_commits(conn, digest)}
+
+    return {
+        "sprint": sprint, "items": items,
+        "entries": {ident: {"refs": _db.list_refs(conn, ident), "events": rows} for ident, rows in events.items()},
+        "decisions": {ident: _db.list_decisions(conn, ident) for ident in events},
+        "read_release": read_release,
+    }
+
+
+def _review_bundle(obj, sprint_id) -> dict[str, Any]:
+    config = _served_config_or_none(obj)
+    if config is not None:
+        facts = _served_review_facts(config, sprint_id)
+    else:
+        config = obj["backend_config"]
+        facts = _local_review_facts(_open_local_read_only(obj), sprint_id)
+    if facts["sprint"] is None:
+        raise click.ClickException(f"Sprint #{sprint_id} not found in repository {config.repo_id or 'unknown'}.")
+    return _review.build_review_bundle(
+        repo_id=config.repo_id, backend=config.mode, atomic=config.mode == "local",
+        version=__version__, generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        **facts,
+    )
+
+
+def _review_handoff(obj, sprint_id, output_path, fmt, dry_run) -> None:
+    try:
+        bundle = _review_bundle(obj, sprint_id)
+    except sqlite3.Error as exc:
+        raise _local_read_failure(_db.get_db_path(), exc) from None
+    content = _review.render_review_text(bundle) if fmt == "text" else json.dumps(bundle, indent=2, default=str)
+    if dry_run:
+        where = "stdout" if output_path in (None, "-") else output_path
+        click.echo(f"dry run: would write {len(content.encode())} bytes to {where}; review mode records nothing")
+        return
+    if output_path in (None, "-"):
+        click.echo(content)
+        return
+    try:
+        with open(output_path, "w", encoding="utf-8") as fh:
+            fh.write(content + "\n")
+    except OSError as exc:
+        raise click.ClickException(f"cannot write {output_path}: {exc.strerror}") from exc
+    click.echo(f"Review handoff for sprint #{sprint_id} written to {output_path}; nothing recorded")
+
+
 @click.command("handoff")
+@click.option(
+    "--mode", default="execution", show_default=True, type=click.Choice(["execution", "review"]),
+    help="execution: resume the work. review: read-only record of completed items, to stdout by default",
+)
 @click.option("--sprint-id", type=int, default=None, help="Sprint ID (defaults to active)")
 @click.option("--output", "output_path", default=None, help="Output file path (default: handoff-N.json or handoff-N.txt)")
 @click.option("--events", "events_limit", type=int, default=50, help="Recent events to include (default: 50)")
@@ -69,7 +221,7 @@ def _echo_handoff_plan(sid, dest, content, target) -> None:
 )
 @click.option("--dry-run", is_flag=True, default=False, help="Print what would be written and recorded; change nothing")
 @click.pass_obj
-def handoff_cmd(obj, sprint_id, output_path, events_limit, fmt, dry_run) -> None:
+def handoff_cmd(obj, mode, sprint_id, output_path, events_limit, fmt, dry_run) -> None:
     """Write a handoff bundle (records an event).
 
     Writes handoff-N.json (or .txt) into the current directory, overwriting
@@ -79,7 +231,19 @@ def handoff_cmd(obj, sprint_id, output_path, events_limit, fmt, dry_run) -> None
     Use --format text for a human-readable summary suitable for LLM context injection.
     Use --format json (default) for a machine-parseable bundle.
     Pass --output - to write to stdout regardless of format.
+
+    --mode review needs --sprint-id. It lists completed items with their
+    decisions, releases, refs and notes, says what is missing, and records
+    nothing. It writes a file only when --output names one.
     """
+    if mode == "review":
+        if sprint_id is None:
+            raise click.UsageError("--mode review requires --sprint-id")
+        source = click.get_current_context().get_parameter_source("events_limit")
+        if source is not click.core.ParameterSource.DEFAULT:
+            raise click.UsageError("--events does not apply to --mode review")
+        _review_handoff(obj, sprint_id, output_path, fmt, dry_run)
+        return
     config = _served_config_or_none(obj)
     if config is not None:
         bundle = _run_served("handoff", _served.read_handoff, config.served_profile,
@@ -103,8 +267,8 @@ def handoff_cmd(obj, sprint_id, output_path, events_limit, fmt, dry_run) -> None
             _served.handoff_record(config.served_profile, repo_id=config.repo_id,
                 sprint_id=sid, bundle=bundle)
         except Exception as error:
-            click.echo(f"Handoff bundle written, but served recording is unconfirmed: {error}", err=True)
-            raise click.exceptions.Exit(1) from error
+            click.echo(f"Handoff bundle written, but served recording is unconfirmed: {_served_failure_detail(error)}", err=True)
+            raise click.exceptions.Exit(1) from None
         if dest != "-":
             click.echo(f"Handoff bundle for sprint #{sid} written to {dest}")
         return
@@ -364,6 +528,46 @@ def _served_reservation_holders(config, sprint_id: int) -> dict[int, dict]:
     return _orientation.reserved_by(snapshot)
 
 
+def _echo_denials(ready) -> None:
+    for line in _dispatchcore.denial_lines(ready):
+        click.echo(f"  Not admissible for dispatch: {line}")
+
+
+def _served_project_explain(config, sprint_id, context, *, as_json: bool) -> None:
+    result = _run_served(
+        "project next-work --explain",
+        _served.project_next_work_explain,
+        config.served_profile,
+        sprint_id=sprint_id,
+        resolved_context=context,
+    )
+    if any(row.get("status") != "unavailable" and "next_work" not in row for row in result["repositories"]):
+        _served_operation_unavailable(
+            "project next-work --explain",
+            replacement="The server is older than this command: it sends no explanation per repository.",
+        )
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+    click.echo(f"Project {result['project_id']}")
+    for entry in result["repositories"]:
+        click.echo(f"\n=== {entry['origin_repo']} ===")
+        if entry.get("status") == "unavailable":
+            click.echo(f"  Unavailable: {entry['message']}")
+        else:
+            click.echo(_render_next_work_explained_text(entry["next_work"]))
+    click.echo(_render_resolved_context(context))
+
+
+def _echo_waiting_on_other_repositories(result) -> None:
+    for row in result.get("waiting_on_other_repositories", ()):
+        refs = ", ".join(
+            view["ref"] or "an item in a repository you cannot read"
+            for view in row["unresolved_remote_blockers"]
+        )
+        click.echo(f"  Not ready: #{row['id']} {row['title']} waits on {refs}")
+
+
 @click.command("next-work")
 @click.option("--sprint-id", type=str, default=None, help="Sprint ID or repo#id (defaults to active)")
 @click.option(
@@ -404,10 +608,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
         context = _resolved_context(config)
         if explain:
             if project_path is not None:
-                _served_operation_unavailable(
-                    "project next-work --explain",
-                    replacement="The project explain aggregate is not yet served.",
-                )
+                _served_project_explain(config, sprint_id, context, as_json=as_json)
+                return
             payload = _run_served(
                 "next-work --explain",
                 _served.read_next_work_explain,
@@ -438,6 +640,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 return
             if not ready:
                 click.echo(f"No pending items ready to start in sprint #{s['id']} ({s['name']}).")
+                _echo_waiting_on_other_repositories(result)
                 click.echo(_render_resolved_context(context))
                 return
             click.echo(f"Ready to start in sprint #{s['id']} ({s['name']}):")
@@ -451,6 +654,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(ready)
+            _echo_waiting_on_other_repositories(result)
             click.echo(_render_resolved_context(context))
             return
 
@@ -477,6 +682,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                     f"No pending items ready to start in sprint #{sprint_row['id']} "
                     f"({sprint_row['name']})."
                 )
+                _echo_waiting_on_other_repositories(entry)
                 continue
             rows = []
             for item_row in tagged_ready:
@@ -491,6 +697,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(tagged_ready)
+            _echo_waiting_on_other_repositories(entry)
         click.echo(_render_resolved_context(context))
         return
 
@@ -505,7 +713,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             s = _resolve_implicit_sprint(store, m=m)
             if s is None:
                 _orientation.no_active_sprint()
-        ready = m.get_ready_items(store, s["id"])
+        ready = _dispatchcore.assess(m, store, m.get_ready_items(store, s["id"]))
         payload = None
         # next-work suggestions require current item/dependency state, which
         # the cached projection never materializes (only observation events
@@ -516,14 +724,9 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             payload = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=s,
-                ready_items=ready,
                 now=datetime.now(timezone.utc),
                 m=m,
-                repo_id=(
-                    obj["backend_config"].repo_id
-                    if obj["backend_config"].mode == "remote"
-                    else None
-                ),
+                repo_id=None,
             )
             payload["projection"] = projection_status
         # Interrupted items surface here too (2450-S6c, agentops#2475): a plain
@@ -568,6 +771,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(ready)
         if checkpoints:
             click.echo("")
             _echo_checkpointed_unacked_section(checkpoints)
@@ -579,7 +783,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
     ready_items: list[dict] = []
     repositories: list[dict] = []
     for repo_id, store, m, sprint_row in resolved:
-        ready = m.get_ready_items(store, sprint_row["id"])
+        ready = _dispatchcore.assess(m, store, m.get_ready_items(store, sprint_row["id"]))
         tagged_ready = [_with_origin(item, repo_id) for item in ready]
         ready_items.extend(tagged_ready)
         entry: dict = {
@@ -598,7 +802,6 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             detailed = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=sprint_row,
-                ready_items=ready,
                 now=now,
                 m=m,
                 repo_id=repo_id,
@@ -656,6 +859,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             )
         for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
             click.echo(f"  {line}")
+        _echo_denials(tagged_ready)
 
 
 @click.command("context-candidates")
@@ -1176,7 +1380,7 @@ def migrate_to_remote_cmd(
 
     if repo_id_assert is not None and repo_id_assert != repo_id:
         click.echo(
-            f"Error: --repo-id='{repo_id_assert}' does not match path-derived repo_id='{repo_id}'.",
+            f"Error: --repo-id does not match path-derived repo_id='{repo_id}'.",
             err=True,
         )
         sys.exit(1)
@@ -1214,7 +1418,7 @@ def migrate_to_remote_cmd(
         pg_store = _pg.get_connection(url)
         _pg.init_db(pg_store)
     except Exception as e:
-        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {e}", err=True)
+        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
 
     # Check for existing pg data
@@ -1379,6 +1583,7 @@ def remote_backfill_cmd(
     exactly this reason when importing into a shared database.
     """
     from .. import pg as _pg  # noqa: PLC0415
+    from .. import project_deps as _project_deps  # noqa: PLC0415
 
     dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
     if not dest_url:
@@ -1388,16 +1593,17 @@ def remote_backfill_cmd(
     try:
         source_store = _pg.get_connection(source_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to --source-url: {e}", err=True)
+        click.echo(f"Error: could not connect to --source-url: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
     try:
         dest_store = _pg.get_connection(dest_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to destination Postgres: {e}", err=True)
+        click.echo(f"Error: could not connect to destination Postgres: {_redacted_postgres_error(e)}", err=True)
         source_store.conn.close()
         sys.exit(1)
 
     source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+    omitted = _project_deps.count_active(source_store.conn, repo_id)
     if sum(source_counts.values()) == 0:
         click.echo(f"Error: no rows found for repo_id '{repo_id}' at --source-url.", err=True)
         source_store.conn.close()
@@ -1416,11 +1622,14 @@ def remote_backfill_cmd(
                 "repo_id": repo_id,
                 "source_counts": source_counts,
                 "existing_destination_counts": existing_dest_counts,
+                "omitted_project_dependencies": omitted,
             }, indent=2))
         else:
             click.echo(f"Dry run for repo '{repo_id}'")
             for table, count in source_counts.items():
                 click.echo(f"  {table}: {count} rows")
+            if omitted:
+                click.echo(f"  {_project_deps.omission_note(omitted)}")
             if existing_total > 0:
                 click.echo(
                     f"Note: destination already has {existing_total} row(s) "
@@ -1482,12 +1691,15 @@ def remote_backfill_cmd(
             "imported_counts": imported_counts,
             "parity": parity,
             "parity_ok": all_match,
+            "omitted_project_dependencies": omitted,
         }, indent=2))
     else:
         click.echo(f"Backfilled repo '{repo_id}'.")
         for table, v in parity.items():
             mark = "ok" if v["source"] == v["destination"] else "MISMATCH"
             click.echo(f"  {table}: source={v['source']} destination={v['destination']} [{mark}]")
+        if omitted:
+            click.echo(f"  {_project_deps.omission_note(omitted)}")
         if not all_match:
             click.echo("Error: row count parity check failed after import.", err=True)
             sys.exit(1)

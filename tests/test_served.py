@@ -576,7 +576,7 @@ def test_expected_operations_matches_all_served_cli_command_paths():
         for route in routes_for(path)
     }
     assert served.EXPECTED_OPERATIONS == expected
-    assert len(served.EXPECTED_OPERATIONS) == 39
+    assert len(served.EXPECTED_OPERATIONS) == 40
     assert served.EXPECTED_OPERATIONS == {
         "work.identity.current",
         "work.read.sprints",
@@ -592,6 +592,7 @@ def test_expected_operations_matches_all_served_cli_command_paths():
         "work.read.next-work",
         "work.read.next-work-explain",
             "work.project.next-work",
+            "work.project.next-work-explain",
             "work.project.items",
             "work.project.context",
         "work.project.sprints",

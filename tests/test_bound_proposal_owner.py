@@ -70,11 +70,13 @@ def test_only_catalog_addition_and_every_existing_descriptor_byte_preserved():
     from sprintctl.effect_attempt import OPERATION_AUTHORITIES
     assert set(actual) - set(baseline['operation_sha256']) == {
         BOUND, "work.sprint.kind", "work.evidence.evaluate-v1", "work.effect.preview-v1",
-        "work.evidence.entry-v1", "work.lease.parking-context-v1",
+        "work.evidence.entry-v1", "work.lease.parking-context-v1", "work.read.repositories",
         "work.effect.acceptance-snapshot-v1", "work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.basis-v1",
+        "work.effect.export-proposal-v4", "work.effect.basis-v2",
         "work.run.continuation-delta-v1", "work.lease.report-outcome-v2", "work.lease.currentness-v1",
         "work.run.register-correlated-v1", "work.run.invocation-receipt-get-v1",
         "work.item.create-v1", "work.outcome.accept-v1",
+        "work.project.dep.add-v1", "work.project.dep.list-v1", "work.project.dep.remove-v1",
         "work.archive.export-v1", "work.archive.restore-v1", "work.archive.restored-source-v1", "work.outcome.review-v1", "work.outcome.review-queue-v1",
     } | set(OPERATION_AUTHORITIES) | AGENT_INBOX_OPERATIONS | SCHEMA26_OPERATIONS | SCHEMA27_OPERATIONS | SCHEMA28_OPERATIONS | {"work.request.continuation-v1", "work.request.continuation-receipt-v1"}
     # Schema 29 adds the captured basis to lease acquire, heartbeat, and read
@@ -83,6 +85,8 @@ def test_only_catalog_addition_and_every_existing_descriptor_byte_preserved():
     budgeted = {
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
+        "work.read.next-work",  # optional waiting_on_other_repositories (#2215)
+        "work.project.next-work-explain",  # optional summary (#2075)
     }
     preserved = set(baseline['operation_sha256']) - budgeted
     assert {k: actual[k] for k in preserved} == {

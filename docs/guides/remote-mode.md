@@ -88,7 +88,7 @@ eligible stale reservations across the selected database: that reservation sweep
 has no sprint filter. Run it only when those changes are intended. A local `render` is a derived snapshot of the selected
 local authority, never a substitute for a shared served snapshot.
 
-Advisory reservations record coordination, not permission or claim proof.
+Advisory reservations record coordination, not permission.
 Served item and sprint status commands carry their immutable basis through the
 owner lifecycle operation; omit `--expected-revision` and `--actor` overrides.
 Direct local status commands instead require the current `status_revision`
@@ -108,9 +108,10 @@ normal work clients:
 - `SPRINTCTL_BACKEND=remote sprintctl db recover-from-remote --output recovery.db --verify`
 
 Treat these as explicitly authorized operational procedures. They are not a
-supported way to resume claims, read work, or mutate shared sprint state.
+supported way to resume work, read work state, or mutate shared sprint state.
 `db recover-from-remote` is read-only against PostgreSQL and writes a new local
-SQLite authority: active claims are closed and all claim tokens are stripped.
+SQLite authority. Active reservations are recorded there as `interrupted`, one
+recovery record says where the data came from, and sessions must reserve again.
 
 ## Operator checklist
 

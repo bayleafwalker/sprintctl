@@ -355,3 +355,30 @@ def test_skill_documents_only_cite_commands_that_exist() -> None:
                 unknown.append(f"{skill.relative_to(REPO_ROOT)}: sprintctl {group} {sub}")
 
     assert not unknown, "skills cite commands that do not exist:\n" + "\n".join(sorted(set(unknown)))
+
+
+RETIRED_CLAIM_TERMS = re.compile(
+    r"claim_token|lease_epoch|claim proof|half-TTL|heartbeat_claim|create_claim|handoff_claim"
+    r"|claim table|claim mutations|zero-claim|live ordinary claim|active ordinary claim"
+    r"|ordinary work\s+claims|refs, claims, deps|describing claim/"
+    r"|test_claims\.py|sprintctl claim|`claim (?:start|heartbeat|release|handoff|resume|recover)"
+)
+# Each names a retired term only to say it is retired.
+RETIRED_CLAIM_TERM_NOTICES = {
+    "docs/protocols/reservation-model.md",
+}
+
+
+def test_current_docs_do_not_teach_the_retired_claim_model() -> None:
+    paths = [REPO_ROOT / name for name in
+             ("README.md", "AGENTS.md", "sprintctl.dispatch.json", "docs/customization.md")]
+    for root in (".agents", "docs/guides", "docs/advanced", "docs/reference", "docs/protocols"):
+        paths.extend(sorted((REPO_ROOT / root).rglob("*.md")))
+    hits = [
+        f"{path.relative_to(REPO_ROOT)}:{number}: {match.group(0)}"
+        for path in paths
+        if str(path.relative_to(REPO_ROOT)) not in RETIRED_CLAIM_TERM_NOTICES
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        for match in RETIRED_CLAIM_TERMS.finditer(line)
+    ]
+    assert not hits, "current docs still teach the retired claim model:\n" + "\n".join(hits)

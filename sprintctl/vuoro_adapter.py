@@ -36,6 +36,7 @@ from . import effect_intent_export as _effect_export
 from . import effect_verification_export as _verification_export
 from . import effect_basis as _effect_basis
 from . import delegation as _delegation
+from . import project_dep_schema as _project_dep_schema
 from . import releases as _releases
 from . import unbound as _unbound
 from .application import (
@@ -1309,6 +1310,7 @@ _COMPLETION_RESULT_PROPERTIES = {
             "blocker_item_ids": {
                 "type": "array", "maxItems": 64, "items": {"type": "integer", "minimum": 1},
             },
+            "remote_blocker_count": {"type": "integer", "minimum": 1},
             "source_completeness": _object_schema(
                 {
                     "current_releases": {"type": "boolean"},
@@ -1340,6 +1342,17 @@ _COMPLETION_RESULT_PROPERTIES = {
 _COMPLETION_RESULT_SCHEMA = _result_schema(
     tuple(_COMPLETION_RESULT_PROPERTIES), _COMPLETION_RESULT_PROPERTIES
 )
+
+_ITEM_REFERENCE: dict[str, Any] = {
+    "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*#[1-9][0-9]*$",
+}
+_PROJECT_DEP_RESULT: dict[str, Any] = {
+    "contract_version": {"const": "project-1"},
+    "project_id": {"type": "string"},
+    "project_dep_id": {"type": "integer", "minimum": 1},
+    "blocker": _ITEM_REFERENCE,
+    "blocked": _ITEM_REFERENCE,
+}
 
 WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
     WorkOperationContract(
@@ -1883,6 +1896,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
                 "workspace_id": {"type": "string", "minLength": 1},
                 "repo_id": {"type": "string", "minLength": 1},
                 "observed_at": {"type": "string"},
+                "omitted_project_dependencies": {"type": "integer", "minimum": 1},
                 **{
                     name: {"type": "array", "items": {"type": "object"}}
                     for name in (
@@ -1906,6 +1920,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
             {
                 "archive_digest": _SHA256_HEX,
                 "item_ids": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+                "omitted_project_dependencies": {"type": "integer", "minimum": 1},
             },
         ),
         "work:review.accept", "write", "required", required_remote_schema_version=35,
@@ -2096,6 +2111,22 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         _effect.AUTHORITY_GET, "read", "not-allowed",
     ),
     WorkOperationContract(
+        _effect.OPERATION_EXPORT_PROPOSAL_V4,
+        _object_schema({"intent_id": _EFFECT_ID_ARGUMENT_SCHEMA,
+                        "intent_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}},
+                       required=("intent_id", "intent_revision")),
+        _verification_export.RESULT_SCHEMA_V4,
+        _effect.AUTHORITY_GET, "read", "not-allowed",
+    ),
+    WorkOperationContract(
+        _effect.OPERATION_BASIS_V2,
+        _object_schema({"intent_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                        "intent_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}},
+                       required=("intent_id", "intent_revision")),
+        _effect_basis.RESULT_SCHEMA_V2,
+        _effect.AUTHORITY_GET, "read", "not-allowed",
+    ),
+    WorkOperationContract(
         _effect.OPERATION_ACCEPTANCE_SNAPSHOT,
         _object_schema({
             "intent_id": _EFFECT_ID_ARGUMENT_SCHEMA,
@@ -2264,6 +2295,28 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         "work:read", "read", "not-allowed",
     ),
     WorkOperationContract(
+        "work.read.repositories",
+        _object_schema({}),
+        _result_schema(
+            ("repo_id", "repositories"),
+            {
+                "repo_id": {"type": "string"},
+                "repositories": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["repo_id"],
+                        "properties": {"repo_id": {"type": "string", "minLength": 1}},
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ),
+        "work:read",
+        "read",
+        "not-allowed",
+    ),
+    WorkOperationContract(
         "work.read.context-candidates",
         _object_schema(
             {
@@ -2345,6 +2398,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         _result_schema(
             ("repo_id", "sprint", "ready_items", "graph_ready", "dispatch_admissible", "dispatch_reason"),
             {
+                "waiting_on_other_repositories": {"type": "array", "items": {"type": "object"}},
                 "repo_id": {"type": "string"},
                 "sprint": {"type": "object"},
                 "ready_items": {"type": "array", "items": {"type": "object"}},
@@ -2937,9 +2991,61 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         _object_schema({"sprint_id": {"type": ["integer", "null"], "minimum": 1}}),
         _result_schema(
             ("contract_version", "project_id", "project", "ready_items", "repositories", "graph_ready", "dispatch_admissible", "dispatch_reason", "explanation"),
-            {"contract_version": {"const": "project-1"}, "project_id": {"type": "string"}, "project": {"type": "object"}, "ready_items": {"type": "array"}, "repositories": {"type": "array"}, "graph_ready": {"type": "boolean"}, "dispatch_admissible": {"enum": ["admissible", "inadmissible", "unknown"]}, "dispatch_reason": {"type": "string"}, "explanation": {"type": "object"}},
+            {"contract_version": {"const": "project-1"}, "project_id": {"type": "string"}, "project": {"type": "object"}, "ready_items": {"type": "array"}, "repositories": {"type": "array"}, "graph_ready": {"type": "boolean"}, "dispatch_admissible": {"enum": ["admissible", "inadmissible", "unknown"]}, "dispatch_reason": {"type": "string"}, "summary": {"type": "object"}, "explanation": {"type": "object"}},
         ),
         "work:project-read", "read", "not-allowed",
+    ),
+    WorkOperationContract(
+        "work.project.dep.add-v1",
+        _object_schema(
+            {
+                "blocker": _ITEM_REFERENCE, "blocked": _ITEM_REFERENCE,
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+            },
+            required=("blocker", "blocked", "idempotency_key"),
+        ),
+        _result_schema(
+            ("contract_version", "project_id", "project_dep_id", "blocker", "blocked", "created"),
+            {**_PROJECT_DEP_RESULT, "created": {"type": "boolean"}},
+        ),
+        "work:lifecycle", "write", "required",
+        required_remote_schema_version=_project_dep_schema.SCHEMA_VERSION,
+    ),
+    WorkOperationContract(
+        "work.project.dep.remove-v1",
+        _object_schema(
+            {
+                "item": _ITEM_REFERENCE,
+                "project_dep_id": {"type": "integer", "minimum": 1},
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+            },
+            required=("item", "project_dep_id", "idempotency_key"),
+        ),
+        _result_schema(
+            ("contract_version", "project_id", "project_dep_id", "blocker", "blocked", "removed"),
+            {
+                **_PROJECT_DEP_RESULT, "removed": {"const": True},
+                "blocker": {"anyOf": [_ITEM_REFERENCE, {"type": "null"}]},  # null: not the caller's to read
+            },
+        ),
+        "work:lifecycle", "write", "required",
+        required_remote_schema_version=_project_dep_schema.SCHEMA_VERSION,
+    ),
+    WorkOperationContract(
+        "work.project.dep.list-v1",
+        _object_schema({"item": {"anyOf": [_ITEM_REFERENCE, {"type": "null"}]}}),
+        _result_schema(
+            ("contract_version", "project_id", "project", "dependencies", "truncated"),
+            {
+                "contract_version": {"const": "project-1"},
+                "project_id": {"type": "string"},
+                "project": {"type": "object"},
+                "dependencies": {"type": "array", "items": {"type": "object"}},
+                "truncated": {"type": "boolean"},
+            },
+        ),
+        "work:project-read", "read", "not-allowed",
+        required_remote_schema_version=_project_dep_schema.SCHEMA_VERSION,
     ),
     WorkOperationContract(
         "work.read.reservations",

@@ -86,54 +86,6 @@ def test_local_schema_probe_is_read_only_and_reports_mismatch(tmp_path):
         ]
 
 
-def test_remote_schema_probe_enforces_read_only_connection(monkeypatch):
-    psycopg = pytest.importorskip("psycopg")
-
-    observed = {}
-
-    class Cursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def execute(self, query):
-            observed.setdefault("queries", []).append(query)
-
-        def fetchone(self):
-            return {
-                0: (doctor.REMOTE_SCHEMA_VERSION,),
-                1: (True,),
-                2: (None,),
-            }[len(observed["queries"]) - 1]
-
-    class Connection:
-        def cursor(self):
-            return Cursor()
-
-        def close(self):
-            observed["closed"] = True
-
-    def connect(url, **kwargs):
-        observed.update({"url": url, "kwargs": kwargs})
-        return Connection()
-
-    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setattr(psycopg, "connect", connect)
-
-    result = doctor._probe_remote_schema({"SPRINTCTL_URL": "postgresql://example/db"})
-
-    assert result["status"] == "current"
-    assert observed["kwargs"]["options"] == "-c default_transaction_read_only=on"
-    assert observed["queries"] == [
-        "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
-        "SELECT EXISTS (SELECT 1 FROM sprint WHERE status = 'active')",
-        "SELECT to_regclass('superseded_marker')",
-    ]
-    assert observed["closed"] is True
-
-
 def test_doctor_does_not_label_retired_remote_target_as_reachable():
     facts = _fixture("doctor-current.json")
     facts["backend"] = {
@@ -151,24 +103,6 @@ def test_doctor_does_not_label_retired_remote_target_as_reachable():
     assert "direct PostgreSQL client" in findings["legacy-direct-remote-retired"]["message"]
     assert "backend-reachable-but-empty" not in findings
     assert "backend-superseded" not in findings
-
-
-def test_remote_schema_error_redacts_credentials(monkeypatch):
-    psycopg = pytest.importorskip("psycopg")
-
-    url = "postgresql://user:password@example.invalid/db"
-    monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda name: object())
-
-    def fail_connect(value, **_kwargs):
-        raise RuntimeError(f"could not connect to {value}")
-
-    monkeypatch.setattr(psycopg, "connect", fail_connect)
-
-    result = doctor._probe_remote_schema({"SPRINTCTL_URL": url})
-
-    assert result["status"] == "unavailable"
-    assert result["error"] == "could not connect to <redacted SPRINTCTL_URL>"
-    assert "password" not in result["error"]
 
 
 def test_doctor_json_reports_config_without_exposing_remote_url(tmp_path, monkeypatch, runner):
@@ -224,8 +158,9 @@ def test_doctor_labels_markerless_remote_backend_as_retired(tmp_path):
     assert "legacy-direct-remote-retired" in findings
     assert "backend-config-invalid" not in findings
     assert "SPRINTCTL_VUORO_PROFILE" in findings["legacy-direct-remote-retired"]["guidance"][0]
-    assert report["backend"]["repo_id"] == "sprintctl"
-    assert report["backend"]["repo_source"] == "env"
+    # The refused configuration's repository name was never checked, so it is not repeated.
+    assert report["backend"]["repo_id"] is None
+    assert report["backend"]["repo_source"] is None
 
 
 def test_doctor_human_output_names_provenance_and_guidance(monkeypatch, runner):
@@ -394,7 +329,7 @@ def test_probe_served_backend_reports_catalog_transport_failure(tmp_path, monkey
 
     assert result["credential_resolved"] is True
     assert result["status"] == "unavailable"
-    assert result["error"] == "connection refused"
+    assert result["error"] == "connection refused; check that the server runs (RuntimeError)"
 
 
 @pytest.mark.skipif(
@@ -629,7 +564,10 @@ def test_probe_served_backend_identity_failure_does_not_change_status(tmp_path, 
     profile = _current_served_profile(tmp_path, monkeypatch)
 
     def _reject(served_profile, *, repo_id):
-        raise RuntimeError("repo-not-authorized: identity has no grant")
+        class Rejected(Exception):
+            __module__ = "vuoro_client.errors"
+
+        raise Rejected("repo-not-authorized: identity has no grant")
 
     monkeypatch.setattr(doctor._served, "identity_current", _reject)
 
@@ -759,3 +697,32 @@ def test_all_served_checks_share_one_deadline(tmp_path, monkeypatch):
     assert time.monotonic() - started < 10
     assert [c["code"] for c in result["conditions"]] == ["served-unreachable"]
     assert "within 0.2 seconds" in result["identity_error"]
+
+
+def test_debug_output_still_shows_the_doctors_served_calls(tmp_path, monkeypatch, runner):
+    """The probe has its own thread, and Click finds the invocation's state per thread."""
+    from types import SimpleNamespace
+
+    profile = _current_served_profile(tmp_path, monkeypatch)
+
+    async def invoke(*_args, **_kwargs):
+        return {"actor": "a"}
+
+    def identity(*_args, **_kwargs):
+        import asyncio
+        from sprintctl import debug_diagnostics
+
+        return asyncio.run(debug_diagnostics.observe_invoke(
+            SimpleNamespace(invoke=invoke), "work.identity.current", {}))
+
+    monkeypatch.setattr(doctor._served, "identity_current", identity)
+    collect = doctor.collect_report
+
+    def report():
+        facts = collect(cwd=tmp_path, environ={"SPRINTCTL_DB": str(tmp_path / "none.db")})
+        doctor._probe_served_backend({}, profile, repo_id="agentops")
+        return facts
+
+    monkeypatch.setattr(doctor, "collect_report", report)
+    result = runner.invoke(cli, ["doctor"], env={"SPRINTCTL_DEBUG": "1"})
+    assert "work.identity.current status=ok" in result.stderr

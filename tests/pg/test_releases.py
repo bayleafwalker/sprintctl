@@ -67,6 +67,23 @@ class TestReserveFreezesARelease:
         assert pg.get_release(store, release["release_digest"])["id"] == release["id"]
         assert pg.current_release(store, item_id)["id"] == release["id"]
 
+    def test_declared_write_scope_is_stored_canonically_under_its_own_digest(self, store):
+        """agentops#2433: both spellings of a scope are one Release."""
+        item_id = _item(store)
+        undeclared = _reserve(store, item_id)["release_digest"]
+        first = _reserve(store, item_id, acceptance_contract={"write_scope": ["tests/", "src"]})
+        second = _reserve(store, item_id, acceptance_contract={"write_scope": ["src", "tests", "src"]})
+        assert first["release_digest"] == second["release_digest"] != undeclared
+        release = pg.current_release(store, item_id)
+        assert release["acceptance_contract"] == {"write_scope": ["src", "tests"]}
+        assert release["release_digest"] == releases.release_digest(
+            pg.get_work_item(store, item_id)["aggregate_uuid"], release["item_revision"],
+            release["acceptance_contract"], release["context_refs"],
+        )
+        with pytest.raises(ValueError, match="write_scope"):
+            _reserve(store, item_id, acceptance_contract={"write_scope": ["../up"]})
+        assert len(pg.list_releases(store, item_id)) == 2
+
     @pytest.mark.parametrize("role", ["verification", "observation"])
     def test_non_execution_reserve_creates_none(self, store, role):
         item_id = _item(store)
@@ -331,6 +348,8 @@ class TestSchema15Migration:
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
                 pg_migrations.migrate_schema(store)
             with conn.cursor() as cur:
+                cur.execute("DROP TABLE project_dep")
+                store.remote_schema_version = 14
                 cur.execute("UPDATE schema_version SET version = 14")
                 cur.execute("SELECT to_regclass('work_release') AS relation")
                 assert cur.fetchone()["relation"] is None

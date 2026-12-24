@@ -16,14 +16,60 @@ create, alter, or repair schema objects.
 work API as `sprintctl-work/v1`, reports the actual remote schema version, and
 reports the minimum and maximum versions this runtime supports.
 
-The current source tree accepts remote schema versions 32 through 34, subject
-to the corresponding storage catalog checks. `MINIMUM_SCHEMA_VERSION` is 32,
-`MAXIMUM_SCHEMA_VERSION` is 34, and `remote-schema-version` in `pyproject.toml`
-is 34. Versions outside that range and incomplete required catalogs fail
-closed before a runtime command is served.
+The current source accepts remote schema versions 32 through 38, subject to the
+corresponding storage catalog checks. `MINIMUM_SCHEMA_VERSION` is 32,
+`MAXIMUM_SCHEMA_VERSION` and `remote-schema-version` are 38. Versions outside
+that range and incomplete required catalogs fail closed before a runtime command
+is served.
+
+Schema 36 adds storage for imported historical evidence. A deployment that
+imports no history does nothing: the migration advances the ledger, installs no
+storage, and `capabilities.historical_import_storage.available` is `false`. To
+install it, provision an empty `work_evidence` namespace owned by the migration
+role and a NOLOGIN importer role, set `SPRINTCTL_WORK_EVIDENCE_IMPORT_ROLE` and
+`SPRINTCTL_WORK_RUNTIME_ROLE` on the migration job, and run
+`sprintctl remote-schema migrate`. This works during the upgrade or at any later
+time. Setting only some of these refuses the migration without changing the
+database. Altered or missing installed storage makes the runtime refuse with
+`historical-import-storage-invalid` or `historical-import-storage-missing`.
+The Work schema must be named `work`. See the
+[schema 36 contract](../plans/s4-historical-persistence-schema36-2026-12-06.md).
+
+Releases that support at most schema 35 refuse schema 36, and there is no
+downgrade: returning to one means restoring the backup taken before the
+migration. `sprintctl remote-schema migrate --target-version 35` upgrades the
+package without taking schema 36 yet.
+
+Schema 38 adds the nullable `maintenance_capability_receipt.decided_at`, the
+database instant that decided a maintenance receipt's admissibility. Existing
+receipts keep NULL, which reads as unknown; there is no backfill. The migration
+changes the maintenance catalog fingerprint, and the handshake expects the
+fingerprint that belongs to the ledger version. Below schema 38 this runtime
+still works and records no instant. A ledger whose receipt table belongs to
+another version is refused as `maintenance-storage-partial`.
+
+A release that supports at most schema 37 refuses schema 38
+(`schema-too-new`). To roll back, restore the backup taken before the migration
+together with the older release. Do not drop the column instead: PostgreSQL
+keeps a dropped column's attribute number, so a later migration would add
+`decided_at` at a different position and its fingerprint would be refused.
 
 Schema 32 adds recipient routing-consent binding storage. It requires an explicit
 deployment-owned migration; this source contract does not activate delivery.
+
+Schema 37 adds `project_dep`, the dependencies between repositories behind
+`work.project.dep.add-v1`, `remove-v1` and `list-v1`. On schemas 32 through 36
+those three operations are not offered and everything else works as before. A
+schema-37 ledger without the table reports `project-dependency-storage-missing`,
+and a pre-existing relation with one of its names refuses the migration. The
+runtime role needs `SELECT, INSERT, UPDATE` on `project_dep`.
+
+Upgrade the runtime before migrating: an older runtime refuses schema 37,
+because it would hand out work that such a dependency still holds. To go back
+from schema 37 to 36, stop the service, keep the rows if they are wanted, and run
+`DROP TABLE project_dep; UPDATE schema_version SET version = 36;` in one
+transaction as the migration role. This releases every item held only by a
+dependency on another repository.
 
 Schema 26 adds `work_approval`, the immutable structured transition
 approvals behind `work.approval.record-v1` and `work.approval.get-v1`. Rows
@@ -113,7 +159,7 @@ recorded stale-install verification. The upgrade path is to reinstall the
 --from /path/to/sprintctl sprintctl[remote,served]` (or the published
 package once released). An install missing those extras cannot use
 `SPRINTCTL_BACKEND=served` or `remote` at all and fails with
-`invalid SPRINTCTL_BACKEND=...` before any schema check runs.
+`invalid SPRINTCTL_BACKEND` before any schema check runs.
 
 Schema 17 (sprintctl 0.8.0) is a coordinated cutover. A 0.8.0 runtime
 admits only schema 17, and a 0.7.x runtime refuses it. Run the deployment

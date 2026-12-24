@@ -267,7 +267,7 @@ def test_served_reservation_rejection_reads_like_every_other_served_failure(monk
     from sprintctl.cli import cli
 
     class _Rejected(Exception):
-        pass
+        __module__ = "vuoro_client.errors"
 
     config = SimpleNamespace(
         mode="served",

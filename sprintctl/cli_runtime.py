@@ -21,7 +21,6 @@ from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, TextIO
-from urllib.parse import urlsplit
 
 import click
 
@@ -31,6 +30,7 @@ from . import backend as _backend
 from . import authority as _authority
 from . import authority_config as _authority_config
 from . import commands as _commands
+from . import connection_errors as _connection_errors
 from . import context_candidates as _context_candidates
 from . import context_contract as _context_contract
 from . import contracts as _contracts
@@ -46,7 +46,6 @@ from . import projection_reads as _projection_reads
 from . import served as _served
 from . import served_routes as _served_routes
 from . import sync as _sync
-from .cli_support import _redacted_postgres_error
 from .render import render_sprint_doc
 def _emit_audit_event(
     event_type: str,
@@ -111,7 +110,7 @@ def _get_conn(obj: dict) -> sqlite3.Connection:
     conn = obj.get("conn")
     if conn is None:
         try:
-            _backend.require_local_backend()
+            _backend.load_backend_config()
         except _backend.BackendConfigError as e:
             click.echo(str(e), err=True)
             sys.exit(1)
@@ -137,7 +136,7 @@ def _apply_scoped_id(obj: dict, value: str | int, *, field: str = "id") -> int:
         explicit_repo_id = obj.get("explicit_repo_id")
         if explicit_repo_id is not None and explicit_repo_id != reference_repo_id:
             raise click.ClickException(
-                f"Error: repo scope mismatch: --repo-id='{explicit_repo_id}' "
+                "Error: repo scope mismatch: --repo-id is another repository, "
                 f"but {field} reference selects '{reference_repo_id}'."
             )
         obj["explicit_repo_id"] = reference_repo_id
@@ -148,11 +147,6 @@ def _backend_target(config) -> str:
     if config.mode == "served":
         assert config.served_profile is not None
         return config.served_profile.endpoint
-    if config.mode == "remote" and config.url:
-        parsed = urlsplit(config.url)
-        host = parsed.hostname or "<unresolved>"
-        port = f":{parsed.port}" if parsed.port is not None else ""
-        return f"{host}{port}{parsed.path or '/'}"
     return "local SQLite"
 
 
@@ -174,12 +168,10 @@ def _render_resolved_context(context: dict[str, str | None]) -> str:
 
 
 def _get_store(obj: dict):
-    """Return a normal local store only; served calls dispatch before this.
+    """Return the local SQLite store; served calls dispatch before this.
 
-    ``load_backend_config`` rejects legacy direct-remote configuration before
-    this function can import the PostgreSQL module.  Keep the remote branch
-    below solely as a defensive invariant for explicitly authorized internal
-    callers that may inject a prevalidated config during recovery work.
+    There is no direct PostgreSQL client. ``load_backend_config`` refuses the
+    retired ``remote`` mode with migration guidance.
     """
     try:
         config = _backend.load_backend_config(
@@ -190,47 +182,26 @@ def _get_store(obj: dict):
         click.echo(str(e), err=True)
         sys.exit(1)
     obj["backend_config"] = config
+    if config.mode != "local":
+        command_path = click.get_current_context().command_path.partition(" ")[2]
+        replacement = _SERVED_REPLACEMENTS.get(command_path)
+        click.echo(
+            f"Error: this command has no {config.mode} route and cannot open a local store."
+            + (f" {replacement}" if replacement else ""),
+            err=True,
+        )
+        sys.exit(1)
 
-    if config.mode == "local":
-        conn = obj.get("conn")
-        db_path = None
-        if conn is None:
-            db_path = _db.get_db_path()
-            conn = _db.get_connection(db_path)
-            _db.init_db(conn)
-            obj["conn"] = conn
-            click.get_current_context().call_on_close(conn.close)
-        _debug_diagnostics.capture_local(obj, conn, db_path)
-        return conn, _db
-
-    # Remote mode — lazy import so psycopg is optional for local-only use
-    from . import pg as _pg  # noqa: PLC0415
-    store = obj.get("pg_store")
-    if store is None:
-        try:
-            store = _pg.get_connection(config.url)
-            tombstone_message = _pg.superseded_marker_message(store)
-            if tombstone_message is not None:
-                raise RuntimeError(
-                    "remote backend is superseded: " + tombstone_message
-                )
-            from . import pg_migrations as _pg_migrations  # noqa: PLC0415
-            obj["remote_compatibility"] = _pg_migrations.startup_schema_handshake(
-                store,
-                os.environ,
-            )
-        except Exception as e:
-            if store is not None:
-                store.conn.close()
-            detail = _redacted_postgres_error(e, config.url)
-            click.echo(
-                f"Error: could not connect to postgres from SPRINTCTL_URL: {detail}",
-                err=True,
-            )
-            sys.exit(1)
-        obj["pg_store"] = store
-        click.get_current_context().call_on_close(store.conn.close)
-    return store, _pg
+    conn = obj.get("conn")
+    db_path = None
+    if conn is None:
+        db_path = _db.get_db_path()
+        conn = _db.get_connection(db_path, **_debug_diagnostics.connect_options(obj))
+        _db.init_db(conn)
+        obj["conn"] = conn
+        click.get_current_context().call_on_close(conn.close)
+    _debug_diagnostics.capture_local(obj, conn, db_path)
+    return conn, _db
 
 
 def _get_project_stores(
@@ -239,7 +210,7 @@ def _get_project_stores(
     *,
     get_store=None,
 ):
-    """Return a validated project plus one read-only store per backlog member."""
+    """Return a validated project plus its single local backlog member's store."""
     try:
         project_path = _project.resolve_project_path(project_value)
         project = _project.load_project(project_path)
@@ -249,25 +220,18 @@ def _get_project_stores(
     store, m = (get_store or _get_store)(obj)
     config = obj["backend_config"]
     members = project.backlog_members
-    if config.mode == "local":
-        if len(members) != 1:
-            raise click.ClickException(
-                "multi-repository --project views require the remote backend; "
-                "local SQLite supports one backlog member only"
-            )
-        member = members[0]
-        if config.repo_id is not None and member.repo_id != config.repo_id:
-            raise click.ClickException(
-                f"local project backlog member {member.repo_id!r} does not match "
-                f"the current repository {config.repo_id!r}"
-            )
-        return project, [(member.repo_id, store, m)]
-
-    scopes = [
-        (member.repo_id, m.PgStore(conn=store.conn, repo_id=member.repo_id), m)
-        for member in members
-    ]
-    return project, scopes
+    if len(members) != 1:
+        raise click.ClickException(
+            "multi-repository --project views require served mode; "
+            "local SQLite supports one backlog member only"
+        )
+    member = members[0]
+    if config.repo_id is not None and member.repo_id != config.repo_id:
+        raise click.ClickException(
+            f"local project backlog member {member.repo_id!r} does not match "
+            f"the current repository {config.repo_id!r}"
+        )
+    return project, [(member.repo_id, store, m)]
 
 
 # The exact served-mode allowlist entries #1195 wires up. Indexing them here
@@ -316,6 +280,7 @@ def _served_config_or_none(obj: dict):
     obj["backend_config"] = config
     if config.mode != "served":
         return None
+    _debug_diagnostics.note_served(obj, config)
     return config
 
 
@@ -352,6 +317,21 @@ def _served_disposition(command_path: str, params: dict[str, object]) -> _served
     return _served_routes.disposition_for(command_path)
 
 
+_SERVED_REPLACEMENTS = {
+    "takeup sweep": (
+        "Legacy ActionQ sweep is retired on all backends. "
+        "Do not switch backend to sweep; use authorized operator review of "
+        "native runtime state and an explicit local release if applicable."
+    ),
+    "session resume": (
+        "The combined session-resume contract is not yet served. "
+        "Use 'sprintctl usage --context --json', 'sprintctl next-work --json --explain', "
+        "and 'sprintctl reservation list --all --json'."
+    ),
+    "sync": "Use 'sprintctl authority sync'.",
+}
+
+
 def _guard_served_command(command_path: str, params: dict[str, object]) -> None:
     """Fail unavailable served commands before their callback can open a store."""
     # This guard is installed around every leaf, including the deliberately
@@ -366,37 +346,12 @@ def _guard_served_command(command_path: str, params: dict[str, object]) -> None:
     config = _served_config_or_none(click.get_current_context().find_root().obj)
     if config is None or disposition == "catalog":
         return
-    replacements = {
-        "takeup sweep": (
-            "Legacy ActionQ sweep is retired on all backends. "
-            "Do not switch backend to sweep; use authorized operator review of "
-            "native runtime state and an explicit local release if applicable."
-        ),
-        "session resume": (
-            "The combined session-resume contract is not yet served. "
-            "Use 'sprintctl usage --context --json', 'sprintctl next-work --json --explain', "
-            "and 'sprintctl reservation list --all --json'."
-        ),
-    }
-    _served_operation_unavailable(command_path, replacement=replacements.get(command_path))
+    _served_operation_unavailable(command_path, replacement=_SERVED_REPLACEMENTS.get(command_path))
 
 
 def _served_failure_detail(exc: BaseException) -> str:
-    """Never render an empty failure detail.
-
-    Transport exceptions (timeouts, closed connections) often stringify to ''.
-    An operator then sees ``Error: served item list failed:`` and nothing else,
-    which reads like an empty result piped through jq (dogfood 2026-09-16).
-    Name the exception type, and its cause when that carries the detail.
-    """
-    detail = str(exc).strip()
-    if detail:
-        return detail
-    cause = exc.__cause__ or exc.__context__
-    cause_detail = str(cause).strip() if cause is not None else ""
-    if cause_detail:
-        return f"{type(exc).__name__}: {type(cause).__name__}: {cause_detail}"
-    return f"{type(exc).__name__} (no detail from the served client)"
+    """Never empty, and never the text of an exception that nobody wrote for the operator."""
+    return _connection_errors.describe_served(exc)
 
 
 def _run_served(operation_label: str, func, *args, resolved_context: dict[str, str | None] | None = None, **kwargs):

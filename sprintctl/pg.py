@@ -41,6 +41,7 @@ _logger = logging.getLogger(__name__)
 from . import reservationcore as _reservationcore
 from . import reservation as _reservation
 from . import reservation_policy as _policy
+from . import connection_errors as _connection_errors
 from . import contracts as _contracts
 from . import backlogcore as _backlogcore
 from . import maintaincore as _maintaincore
@@ -49,11 +50,13 @@ from . import releases as _releases
 from . import releasecore as _releasecore
 from . import blockers as _blockers
 from . import depcore as _depcore
+from . import dispatchcore as _dispatchcore
 from . import effect_intent as _effect_intent
 from . import effect_verification as _effect_verification
 from . import eventcore as _eventcore
 from . import outbox
 from . import pg_migrations as _pg_migrations
+from . import project_deps as _project_deps
 from . import refcore as _refcore
 from . import rows as _rows
 from .run_invocation import owner_record_digest as _run_owner_record_digest
@@ -578,6 +581,9 @@ class PgStore:
     # Keep recovery connection_factory separate: it replaces the ordinary
     # runtime connection, while this guard accounts for transient snapshots.
     snapshot_admission: Callable[[], ContextManager[None]] | None = None
+    # Which other repositories the caller may read. Unset hides what blocks an
+    # item from another repository; it never decides whether it blocks.
+    reads_repo: Callable[[str], bool] | None = None
 
 
 @contextmanager
@@ -597,7 +603,7 @@ def repeatable_read_snapshot(store: PgStore):
         snapshot_conn = (
             store.connection_factory()
             if store.connection_factory is not None
-            else psycopg.connect(store.conn.info.dsn, row_factory=dict_row)
+            else _connect(store.conn.info.dsn)
         )
         snapshot_store = PgStore(
             conn=snapshot_conn,
@@ -606,6 +612,7 @@ def repeatable_read_snapshot(store: PgStore):
             connection_factory=store.connection_factory,
             remote_schema_version=store.remote_schema_version,
             snapshot_admission=admission,
+            reads_repo=store.reads_repo,
         )
         try:
             with snapshot_conn.transaction():
@@ -1169,46 +1176,30 @@ def _connection_liveness_options(url: str) -> dict[str, str]:
     }
 
 
+def _connect(url: str) -> Any:
+    """Open a connection; the only place that hands the driver a connection string.
+
+    The driver's own exception never leaves this function, because its text and
+    any traceback of it can hold part of a password.
+    """
+    try:
+        return psycopg.connect(url, row_factory=dict_row, **_connection_liveness_options(url))
+    except Exception as exc:  # noqa: BLE001 - re-raised below without the driver's text
+        kind = type(exc) if isinstance(exc, psycopg.Error) else psycopg.OperationalError
+        failure = kind(_connection_errors.describe(exc))
+    raise failure
+
+
 def get_connection(url: str) -> PgStore:
     if not _PSYCOPG_AVAILABLE:  # pragma: no cover
-        raise RuntimeError("psycopg is not installed. Install sprintctl[remote].")
+        raise _connection_errors.driver_missing()
     repo_id = _repo_id_from_cwd()
-    options = _connection_liveness_options(url)
-    conn = psycopg.connect(url, row_factory=dict_row, **options)
+    conn = _connect(url)
     return PgStore(
         conn=conn,
         repo_id=repo_id,
-        connection_factory=lambda: psycopg.connect(url, row_factory=dict_row, **options),
+        connection_factory=lambda: _connect(url),
     )
-
-
-def superseded_marker_message(store: PgStore) -> str | None:
-    """Return a remote-target tombstone message, if the optional marker exists.
-
-    This is deliberately read-only and does not require the marker table to be
-    part of Sprintctl's managed schema.  A target that carries a marker was
-    intentionally retired; callers must fail closed rather than proceed with
-    an otherwise valid connection to the wrong authority.
-    """
-    def first_value(row: Any) -> Any:
-        if row is None:
-            return None
-        if isinstance(row, dict):
-            return next(iter(row.values()), None)
-        return row[0]
-
-    with store.conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('superseded_marker')")
-        relation = cur.fetchone()
-        relation_value = first_value(relation)
-        if relation_value is None:
-            return None
-        cur.execute("SELECT message FROM superseded_marker LIMIT 1")
-        marker = cur.fetchone()
-    marker_value = first_value(marker)
-    if marker_value is None:
-        return None
-    return str(marker_value)
 
 
 def _repo_id_from_cwd() -> str:
@@ -1218,9 +1209,9 @@ def _repo_id_from_cwd() -> str:
     return repo_id or "unknown"
 
 
-def init_db(store: PgStore) -> None:
+def init_db(store: PgStore, *, target_version: int | None = None) -> None:
     """Run deployment-owned migrations (legacy explicit-operator alias)."""
-    _pg_migrations.migrate_schema(store)
+    _pg_migrations.migrate_schema(store, target_version=target_version)
 
 
 def _apply_schema_version_2(cur: Any) -> None:
@@ -1508,6 +1499,17 @@ def _apply_schema_version_6(cur: Any) -> None:
     cur.execute(
         "INSERT INTO sprintctl_schema_capability (capability, version) "
         "VALUES ('maintenance-storage', 1) ON CONFLICT (capability) DO NOTHING"
+    )
+
+
+def _apply_maintenance_decision_instant(cur: Any) -> None:
+    """Record the database decision instant on maintenance receipts.
+
+    Existing receipts keep NULL, which reads as unknown.
+    """
+    cur.execute(
+        "ALTER TABLE maintenance_capability_receipt "
+        "ADD COLUMN IF NOT EXISTS decided_at timestamptz"
     )
 
 
@@ -3266,9 +3268,9 @@ def require_compatible_schema(store: PgStore) -> dict[str, Any]:
     return handshake
 
 
-def migrate_schema(store: PgStore) -> dict[str, Any]:
+def migrate_schema(store: PgStore, *, target_version: int | None = None) -> dict[str, Any]:
     """Run the serialized deployment migration package."""
-    return _pg_migrations.migrate_schema(store)
+    return _pg_migrations.migrate_schema(store, target_version=target_version)
 
 
 
@@ -3836,6 +3838,9 @@ def _carryover_transaction(store: PgStore):
             track = _TrackPg(store, commit_insert=False)
             dep = _DepPg(store, commit_insert=False)
             with store.conn.cursor() as cur:
+                remote_edges = _project_deps.available(store)
+                if remote_edges:
+                    _project_deps.lock_graph(cur)  # before any item lock
                 # Copied edges lock the items at their other end, so carries
                 # serialize per repository, in the claim paths' lock order.
                 _lock_repo_for_claims(cur, store)
@@ -3851,6 +3856,10 @@ def _carryover_transaction(store: PgStore):
                     list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
                     list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
                     add_dep=lambda blocker, blocked: _depcore.add_dep(dep, blocker, blocked),
+                    list_holds=lambda iid: _dispatchcore.active_holds(_list_hold_events(store, iid)),
+                    copy_remote_edges=lambda source, copy: _project_deps.copy_edges(
+                        cur, store.repo_id, source, copy, actor="maintain-carryover"
+                    ) if remote_edges else 0,
                 )
     except Exception:
         store.conn.rollback()
@@ -4013,7 +4022,7 @@ def _set_work_item_status_locked(
 
     p = _workitemcore._LockedStatusParticipant(
         lock_item=lambda iid: wi.lock_for_update("work_item", iid),
-        blockers=lambda iid: list_deps_blocking(store, iid),
+        blockers=lambda iid: list_blockers(store, iid),
         write_status=lambda iid, status: wi.execute(
             f"UPDATE work_item SET status = %s, updated_at = {wi.updated_at_sql} WHERE repo_id = %s AND id = %s",
             (status, store.repo_id, iid),
@@ -4369,7 +4378,7 @@ def review_outcome_snapshot(
                     "human-authorization" in config["requirements"]
                     and not set(config["requirements"]) - {"checks", "human-authorization"}
                     and not any(
-                        _blockers.is_unresolved(row) for row in list_deps_blocking(snapshot, item_id)
+                        _blockers.is_unresolved(row) for row in list_blockers(snapshot, item_id)
                     )
                 ):
                     candidate = next((
@@ -4442,11 +4451,12 @@ def accept_reviewed_outcome(
         or set(config["requirements"]) - {"checks", "human-authorization"}
     ):
         raise LeaseRefused("review-verification-unsatisfied", "The report requires different verification")
-    unresolved = [row for row in list_deps_blocking(store, item_id) if _blockers.is_unresolved(row)]
+    unresolved = [row for row in list_blockers(store, item_id) if _blockers.is_unresolved(row)]
     if unresolved:
         raise LeaseRefused(
             "work-blocked",
-            f"The work still has unsettled blockers{_blockers.abandoned_note(unresolved)}",
+            "The work still has unsettled blockers "
+            f"{_blockers.blocker_ids(unresolved, name_visible=True)}{_blockers.abandoned_note(unresolved)}",
         )
     normalized = _decisions.normalize_decision(
         "accept", actor=actor, rationale=rationale,
@@ -4897,6 +4907,22 @@ def _insert_event(
     )
 
 
+def _prepare_dispatch_hold(
+    store: PgStore, sprint_id: int, item_id: int | None, payload: dict | None
+) -> dict:
+    item = None
+    if item_id is not None:
+        item = _WorkItemPg(store).lock_for_update("work_item", item_id)
+    return _dispatchcore.prepare_hold(
+        payload, sprint_id, item, _list_hold_events(store, item_id)
+    )
+
+
+def _list_hold_events(store: PgStore, item_id: int | None) -> list[dict]:
+    item_ids = [] if item_id is None else [item_id]
+    return list_item_events(store, item_ids, [_dispatchcore.HOLD_EVENT_TYPE])
+
+
 def create_event(
     store: PgStore,
     sprint_id: int,
@@ -4908,6 +4934,8 @@ def create_event(
 ) -> int:
     try:
         _contracts.require_generic_event_write_allowed(event_type)
+        if event_type == _dispatchcore.HOLD_EVENT_TYPE:
+            payload = _prepare_dispatch_hold(store, sprint_id, work_item_id, payload)
         canonical_payload = _contracts.canonicalize_event_payload(event_type, payload)
         event_id = _insert_event(
             store,
@@ -4981,6 +5009,10 @@ def close_sprint_with_boundary_event(
 
 def list_events(store: PgStore, sprint_id: int) -> list[dict]:
     return _eventcore.list_events(_EventPg(store), sprint_id)
+
+
+def list_item_events(store: PgStore, item_ids: list[int], event_types: list[str]) -> list[dict]:
+    return _eventcore.list_item_events(_EventPg(store), item_ids, event_types)
 
 
 def list_events_limited(store: PgStore, sprint_id: int, limit: int = 50) -> list[dict]:
@@ -5575,11 +5607,35 @@ def add_dep(store: PgStore, item_id: int, blocked_item_id: int) -> int:
     _depcore._validate_add_dep(
         item_id, blocked_item_id, get_item=lambda ident: get_work_item(store, ident)
     )
+    if _project_deps.available(store):
+        # Refuse only a cycle that leaves the repository; one made of local
+        # edges alone is accepted, as it always was. The lookups above opened a
+        # transaction, so this is a savepoint: a refusal keeps the caller's
+        # writes, and the lock lasts until the insert commits.
+        with store.conn.transaction(), store.conn.cursor() as cur:
+            _project_deps.lock_graph(cur)
+            if _project_deps.closes_cross_repository_cycle(
+                cur, store.repo_id, item_id, blocked_item_id
+            ):
+                raise ValueError(
+                    "This dependency would close a cycle through another repository"
+                )
     return _depcore.add_dep(_DepPg(store), item_id, blocked_item_id)
 
 
 def list_deps_blocking(store: PgStore, item_id: int) -> list[dict]:
+    """The repository's own edges; :func:`list_blockers` is what holds an item."""
     return _depcore.list_deps_blocking(_DepPg(store), item_id)
+
+
+def list_blockers(store: PgStore, item_id: int) -> list[dict]:
+    """Every edge that can hold an item, those from other repositories last."""
+    return list_deps_blocking(store, item_id) + _project_deps.list_blockers(store, item_id)
+
+
+remote_deps = _project_deps.item_view
+visible_blocker_refs = _project_deps.visible_blocker_refs
+item_id_of = _project_deps.item_id_of
 
 
 def list_deps_blocked_by(store: PgStore, item_id: int) -> list[dict]:
@@ -5596,7 +5652,7 @@ def get_ready_items(store: PgStore, sprint_id: int) -> list[dict]:
     with store.conn.cursor() as cur:
         parked = _parked_items(cur, store, [int(item["id"]) for item in items])
     eligible = [item for item in items if int(item["id"]) not in parked]
-    return _depcore._ready_items(eligible, lambda ident: list_deps_blocking(store, ident))
+    return _depcore._ready_items(eligible, lambda ident: list_blockers(store, ident))
 
 
 # ---------------------------------------------------------------------------
@@ -5905,6 +5961,7 @@ def import_ndjson(
             cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", IDENTITY_SEQUENCE_LOCK_KEYS)
 
             if replace:
+                _project_deps.prepare_replace(cur, store.repo_id)
                 # Decisions and legacy evidence are append-only, and evidence
                 # pins the events it names; deleting them is never a
                 # replace.  Refuse before anything is written.
@@ -7038,6 +7095,16 @@ def append_evidence(
             (store.repo_id, run_id),
         )
         tail = cur.fetchone()
+        if (
+            kind == "historical-source/v1"
+            or ref.startswith("historical-material:")
+            or (tail is not None and tail["kind"] == "historical-source/v1")
+        ):
+            # Schema 36 storage enforces this too; refusing here also covers
+            # databases without it, where a stray row would block installing it.
+            raise EvidenceChainConflict(
+                "historical source evidence is written only by the historical importer"
+            )
         expected_seq = 0 if tail is None else int(tail["chain_seq"]) + 1
         expected_prev = None if tail is None else evidence_entry_digest(_evidence_row(tail))
         if chain_seq != expected_seq:
@@ -7534,29 +7601,36 @@ def _lock_repo_for_claims(cur: Any, store: PgStore) -> None:
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (store.repo_id,))
 
 
-def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None, work_item_id: int) -> None:
-    """Refuse work that cannot be claimed now (the item row already locked)."""
+def _maintenance_refusal(cur: Any, store: PgStore) -> LeaseRefused | None:
     cur.execute(
         "SELECT 1 FROM maintenance_capability WHERE repo_id = %s "
         "AND state IN ('active','observing') AND expires_at > statement_timestamp() LIMIT 1",
         (store.repo_id,),
     )
-    if cur.fetchone() is not None:
-        raise LeaseRefused(
-            "maintenance-active",
-            "claims are refused while an exact-plan maintenance capability is active",
-        )
+    if cur.fetchone() is None:
+        return None
+    return LeaseRefused(
+        "maintenance-active",
+        "claims are refused while an exact-plan maintenance capability is active",
+    )
+
+
+def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None, work_item_id: int) -> None:
+    """Refuse work that cannot be claimed now (the item row already locked)."""
+    maintenance = _maintenance_refusal(cur, store)
+    if maintenance is not None:
+        raise maintenance
     if item is None:
         raise LeaseRefused("work-not-found", f"item #{work_item_id} not found")
     if item["status"] == "done":
         raise LeaseRefused("work-settled", f"item #{work_item_id} is already settled")
     if item["status"] == "blocked":
         raise LeaseRefused("work-blocked", f"item #{work_item_id} is blocked")
-    blockers = [b for b in list_deps_blocking(store, work_item_id) if _blockers.is_unresolved(b)]
+    blockers = [b for b in list_blockers(store, work_item_id) if _blockers.is_unresolved(b)]
     if blockers:
         raise LeaseRefused(
             "work-blocked",
-            f"item #{work_item_id} waits on unsettled blockers {_blockers.blocker_ids(blockers)}"
+            f"item #{work_item_id} waits on unsettled blockers {_blockers.blocker_ids(blockers, name_visible=True)}"
             f"{_blockers.abandoned_note(blockers)}",
         )
     _refuse_parked(cur, store, work_item_id)
@@ -7603,18 +7677,42 @@ def _parked_items(cur: Any, store: PgStore, item_ids: list[int]) -> dict[int, di
     return parked
 
 
-def _refuse_parked(cur: Any, store: PgStore, work_item_id: int) -> None:
-    """Refuse a claim on work a holder parked (agentops#2543): a denial is
-    a fact about the work, so the next claimant does not walk into it."""
-    parking = _parked_items(cur, store, [work_item_id]).get(work_item_id)
-    if parking is not None:
-        raise LeaseRefused(
+def _parked_refusals(cur: Any, store: PgStore, item_ids: list[int]) -> dict[int, LeaseRefused]:
+    return {
+        ident: LeaseRefused(
             "work-parked",
-            f"item #{work_item_id} was parked at {parking['parked_at']} "
+            f"item #{ident} was parked at {parking['parked_at']} "
             f"(reason_ref {parking['reason_ref']!r}); it cannot be claimed until it is "
             "released to pending with a reason",
             {"reason_ref": parking["reason_ref"], "report_id": parking["report_id"]},
         )
+        for ident, parking in _parked_items(cur, store, item_ids).items()
+    }
+
+
+def _refuse_parked(cur: Any, store: PgStore, work_item_id: int) -> None:
+    """Refuse a claim on work a holder parked (agentops#2543): a denial is
+    a fact about the work, so the next claimant does not walk into it."""
+    refusal = _parked_refusals(cur, store, [work_item_id]).get(work_item_id)
+    if refusal is not None:
+        raise refusal
+
+
+def _awaiting_refusals(cur: Any, store: PgStore, item_ids: list[int]) -> dict[int, LeaseRefused]:
+    cur.execute(
+        "SELECT DISTINCT ON (work_item_id) work_item_id, report_id FROM work_outcome_report "
+        "WHERE repo_id = %s AND work_item_id = ANY(%s) AND disposition = 'awaiting-verification' "
+        "ORDER BY work_item_id, created_at, report_id",
+        (store.repo_id, item_ids),
+    )
+    return {
+        int(row["work_item_id"]): LeaseRefused(
+            "work-awaiting-verification",
+            f"item #{row['work_item_id']} has outcome report {row['report_id']} awaiting "
+            "its verifier's decision; it cannot be claimed until that decision is recorded",
+        )
+        for row in cur.fetchall()
+    }
 
 
 def _refuse_awaiting_verification(cur: Any, store: PgStore, work_item_id: int) -> None:
@@ -7622,19 +7720,60 @@ def _refuse_awaiting_verification(cur: Any, store: PgStore, work_item_id: int) -
     verifier's decision (agentops#2528): that report is the work the
     verifier is judging, and nobody may take the item over from under it.
     The decision that lands stamps the report (:func:`_decide_locked`)."""
-    cur.execute(
-        "SELECT report_id FROM work_outcome_report WHERE repo_id = %s "
-        "AND work_item_id = %s AND disposition = 'awaiting-verification' "
-        "ORDER BY created_at, report_id LIMIT 1",
-        (store.repo_id, work_item_id),
+    refusal = _awaiting_refusals(cur, store, [work_item_id]).get(work_item_id)
+    if refusal is not None:
+        raise refusal
+
+
+def _verification_refusal(
+    cur: Any, store: PgStore, work_item_id: int, pinned: Mapping[str, Any]
+) -> LeaseRefused | None:
+    """A contract stored before agentops#2539 may name a profile whose
+    verifier the owner cannot check yet.  Leasing the item would promise a
+    settlement bar nothing enforces: refuse, fail closed."""
+    unenforced = set(pinned["requirements"]) - _releases.ENFORCED_REQUIREMENTS
+    if unenforced == {"human-authorization"} and _requires_browser_review(
+        cur, store.repo_id, work_item_id,
+    ):
+        unenforced.clear()
+    if not unenforced:
+        return None
+    return LeaseRefused(
+        "verification-unsupported",
+        f"item #{work_item_id} requires verification profile {pinned['profile']} "
+        f"({', '.join(sorted(unenforced))}), which this authority does not enforce yet; "
+        "it cannot be leased",
     )
-    row = cur.fetchone()
-    if row is not None:
-        raise LeaseRefused(
-            "work-awaiting-verification",
-            f"item #{work_item_id} has outcome report {row['report_id']} awaiting "
-            "its verifier's decision; it cannot be claimed until that decision is recorded",
+
+
+def claim_refusals(store: PgStore, item_ids: list[int]) -> dict[int, list[LeaseRefused]]:
+    """Why a claim of each item would be refused now, open blockers aside.
+
+    The claim gate's own checks without its locks, so the answer can be out of
+    date by the time of a claim.
+    """
+    with store.conn.cursor() as cur:
+        maintenance = _maintenance_refusal(cur, store)
+        parked = _parked_refusals(cur, store, item_ids)
+        awaiting = _awaiting_refusals(cur, store, item_ids)
+        # Without a release the default bar applies, which is enforced.
+        cur.execute(
+            "SELECT DISTINCT work_item_id FROM work_release WHERE repo_id = %s AND work_item_id = ANY(%s)",
+            (store.repo_id, item_ids),
         )
+        released = [int(row["work_item_id"]) for row in cur.fetchall()]
+        unsupported = {
+            ident: _verification_refusal(cur, store, ident, verification_config(cur, store, ident))
+            for ident in released
+        }
+    return {
+        ident: [
+            refusal for refusal in
+            (maintenance, parked.get(ident), awaiting.get(ident), unsupported.get(ident))
+            if refusal is not None
+        ]
+        for ident in item_ids
+    }
 
 
 def _lock_item(cur: Any, store: PgStore, work_item_id: int) -> dict | None:
@@ -7715,21 +7854,9 @@ def _acquire_locked(
     basis_release_digest = (
         basis_release["release_digest"] if basis_release is not None else None
     )
-    unenforced = set(pinned["requirements"]) - _releases.ENFORCED_REQUIREMENTS
-    if unenforced == {"human-authorization"} and _requires_browser_review(
-        cur, store.repo_id, work_item_id,
-    ):
-        unenforced.clear()
-    if unenforced:
-        # A contract stored before agentops#2539 may name a profile whose
-        # verifier the owner cannot check yet.  Leasing the item would
-        # promise a settlement bar nothing enforces: refuse, fail closed.
-        raise LeaseRefused(
-            "verification-unsupported",
-            f"item #{work_item_id} requires verification profile {pinned['profile']} "
-            f"({', '.join(sorted(unenforced))}), which this authority does not enforce yet; "
-            "it cannot be leased",
-        )
+    unsupported = _verification_refusal(cur, store, work_item_id, pinned)
+    if unsupported is not None:
+        raise unsupported
     if previous is not None:
         if previous["own"]:
             cur.execute(
@@ -8520,7 +8647,7 @@ def complete_lease(
         detail = None
         if dead is None and outcome == "succeeded":
             blockers = [
-                b for b in list_deps_blocking(store, int(item["id"])) if _blockers.is_unresolved(b)
+                b for b in list_blockers(store, int(item["id"])) if _blockers.is_unresolved(b)
             ]
             if blockers:
                 dead = (
@@ -8902,6 +9029,8 @@ def effect_causal_admission_in_transaction(
     )
     tail = cur.fetchone()
     expected = causal_basis["evidence_tail"]
+    if tail is not None and tail["kind"] == "historical-source/v1":
+        raise EffectRefused("effect-causal-historical-evidence", "historical source material cannot establish a consequential effect prerequisite")
     if (tail is None or tail["item_id"] != expected["item_id"]
         or int(tail["chain_seq"]) != expected["chain_seq"]
         or evidence_entry_digest(tail) != expected["entry_digest"]):
@@ -9096,7 +9225,7 @@ def _effect_release_locked(
         if release is None:
             return False, None
         try:
-            contract = _releases.normalize_acceptance_contract(release["acceptance_contract"])
+            contract = _releases.read_acceptance_contract(release["acceptance_contract"])
         except (TypeError, ValueError) as exc:
             raise EffectRefused("effect-verification-refused", "invalid frozen verification requirement") from exc
         value = contract.get("effect_verification_required", False)
@@ -9462,6 +9591,9 @@ def evaluate_work_completion_snapshot(
                 (store.repo_id, item_id, assessment.MAX_HISTORY_ROWS + 1),
             )
             blocker_item_ids = [int(row["id"]) for row in cur.fetchall()]
+            remote_blocker_count = sum(
+                map(_blockers.is_unresolved, _project_deps.list_blockers(snapshot, item_id))
+            )
 
             cur.execute(
                 "SELECT count(*) AS n FROM work_lease WHERE repo_id=%s AND work_item_id=%s",
@@ -9530,6 +9662,8 @@ def evaluate_work_completion_snapshot(
             },
             "observed_at": observed_at,
         }
+        if remote_blocker_count:
+            source["remote_blocker_count"] = remote_blocker_count
         return assessment.evaluate(
             repo_id=store.repo_id,
             item_id=item_id,

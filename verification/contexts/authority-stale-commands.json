@@ -43,7 +43,7 @@
     "sprintctl/pg.py:set_work_item_status",
     "sprintctl/pg.py:close_sprint_with_boundary_event",
     "tests/test_authority_fault_protocol.py:test_sqlite_stale_item_and_sprint_commands_reject_without_second_mutation",
-    "tests/test_pg_integration.py:TestAuthorityFaultHistories"
+    "tests/pg/test_authority.py:TestAuthorityFaultHistories"
   ],
   "expansions": ["semantic-doc", "concurrent-history", "fault-scenario"]
 }

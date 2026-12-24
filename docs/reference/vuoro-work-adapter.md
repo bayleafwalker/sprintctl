@@ -18,17 +18,18 @@ no migration or DDL.
 
 | Surface | Operations | Idempotency |
 | --- | --- | --- |
-| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions` | key forbidden |
+| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions`, `work.read.repositories` | key forbidden |
 | Item edit | `work.item.edit` | key forbidden; required `expected_revision` compare-and-swap |
 | Volatile item context | `work.read.item-projection`, `work.validate.item-status-mutation` | read-only, key forbidden; validation is advisory and owner CAS remains final |
-| Reservation start | `work.claim.start` | key forbidden; one-shot create plus activation flow — **retired in v2** |
-| Durable reservations | `work.claim.arbitrate` | key equals immutable command `event_id` — **retired in v2** |
+| Reservations | `work.read.reservations`, `work.read.reservation`, `work.reservation.reserve`, `work.reservation.touch`, `work.reservation.reassign`, `work.reservation.release` | reads forbid a key; writes require an envelope key, which does not deduplicate `reserve`: observe current state before retrying it |
+| Replayable reserve | `work.reservation.reserve-v1` | key required and stored; a retry returns the first admission with `replayed=true` and adds no row |
 | Lifecycle | `work.lifecycle.arbitrate` | key equals immutable command `event_id` |
 | Decisions | `work.decision.record` | key required; a replay with the same key returns the first decision |
 | Decision and release reads | `work.read.item-decisions`, `work.read.release`, `work.read.unbound` | key forbidden |
 | Evidence | `work.evidence.ingest` | key equals canonical record-batch digest |
 | Batching | `work.batch.apply` | key equals canonical ordered-project-batch digest |
 | Project | `work.project.context`, `work.project.sprints`, `work.project.items`, `work.project.next-work`, `work.project.batch` | aggregates require a canonical binding and authorization for every member; writes use canonical ordered-project-batch digest |
+| Project dependencies | `work.project.dep.add-v1`, `work.project.dep.remove-v1`, `work.project.dep.list-v1` | add and remove need `work:lifecycle`, access to both repositories and a caller-supplied key: the same key and body return the first result, a changed body is refused, and access is checked before a replay; list forbids a key |
 | Maintenance capability | `work.read.maintenance-capability`, `work.maintenance.prepare`, `work.maintenance.transition` | read forbids a key; mutations require the invocation key to equal the immutable request ID |
 | Maintenance recovery evidence | `work.maintenance.recovery-record` | key equals the immutable recovery record ID; the result always declares `authority=none` |
 | Cutover evidence | `work.pilot.cutover-evidence` | key forbidden |
@@ -486,9 +487,9 @@ default). A claim naming `ttl_seconds` is `invalid-arguments` (422).
   already pinned under it never settles from the holder's report: its
   report waits, and the next decision on the item ends the wait (an
   `accept` closes the item) while the report is stamped
-  `decided-accept-unverified` or `decided-<kind>`, never `settled`. Only the
-  Python `reserve(acceptance_contract=...)` path can write a non-default
-  contract; without one, every item is `checked`. There is no `parked` lease state: a worker that is denied
+  `decided-accept-unverified` or `decided-<kind>`, never `settled`. Only a
+  reservation made with an explicit acceptance contract can write a
+  non-default one; without one, every item is `checked`. There is no `parked` lease state: a worker that is denied
   reports `failed` with `disposition: "parked"`, which parks the work, not
   the lease (`work.lease.report-outcome-v1`).
 - `work.lease.read-v1` returns the item's current lease (with `stale` as of
@@ -602,15 +603,20 @@ using repository-level owner GET. Preview is a snapshot; owner acceptance must
 still recheck current revision/digest/Release and authority. There is no new
 Decision writer, ledger, lifecycle transition or database migration.
 
-Reservations and lifecycle transitions accept the existing immutable
+Lifecycle transitions accept the existing immutable
 authority-command producer record. Before arbitration, the application
 reparses the nested command and requires its canonical form. The outer record
-actor, nested command actor and authenticated identity must match; for
-`claim.acquire`, the requested reservation agent must match them too. A
+actor, nested command actor and authenticated identity must match. A
 single-command invocation's basis revision and idempotency key must match the
-canonical record. The v3 reservation model removes bearer-token proof: local
-CLI reservations are credential-free and served arbitration resolves proof
-through authenticated identity, not client-supplied secrets.
+canonical record. Reservations carry no proof in either mode, and no
+operation accepts a client-supplied one.
+
+`work.read.repositories` returns the repositories that hold a sprint and that
+the authenticated identity is authorized for. The invocation itself is scoped to
+one authorized repository like every other read. An identity without
+per-repository authorization is refused, and the result gives no count or hint
+of repositories left out.
+
 `work.identity.current` returns only the authenticated work actor and
 repository scope. Served lifecycle clients use it before minting a durable
 command so a local OS username or operator-supplied label cannot create a
@@ -623,19 +629,16 @@ reservation `actor-mismatch` rejection names both the given and the
 authenticated actor.
 
 For `work.batch.apply` only, an already-durable authority command with an
-actor or reservation-agent mismatch is admitted in its producer order and
+actor mismatch is admitted in its producer order and
 receives a durable `command.rejected` decision with reason `actor-mismatch`.
 This consumes the immutable origin sequence without applying a domain effect,
 allowing the next record to replay. Direct single-command operations still
 reject the same mismatch before authority admission; the batch exception
 exists solely for recovery of an existing ordered producer log.
 
-`work.claim.start` is the transitional Click-free equivalent of the legacy
-one-shot command: it creates an execute reservation for the authenticated
-actor and moves a non-active item to active. Because this composition has no
-durable request ledger, its catalog contract forbids idempotency keys and
-callers must not retry an unknown outcome. Retry-safe shared-authority clients
-use an immutable `claim.acquire` record with `work.claim.arbitrate` instead.
+`work.reservation.reserve` is a one-shot advisory create. A client that must
+retry after an unknown outcome uses `work.reservation.reserve-v1`, whose
+write-ledger key returns the first admission instead of adding a second row.
 
 The application delegates arbitration to `sprintctl.authority`. PostgreSQL
 records the request and accepted or rejected decision atomically. Repeating an
@@ -659,8 +662,8 @@ Repository-local ingestion cursors mean two member results may carry the same
 numeric `ingest_offset`; the enclosing member `origin_repo` / `repo_id` is part
 of that cursor identity and must be retained by clients.
 
-Concurrency evidence is deliberately bounded: PostgreSQL reservation
-arbitration locks the authoritative work-item row. Independent connections
+Concurrency evidence is deliberately bounded: PostgreSQL reservation creation
+takes the repository's reservation lock. Independent connections
 demonstrate that overlapping reservation commands are durably recorded and
 surfaced as visible conflicts. This is `concurrency-tested`
 application-invariant evidence, not a general fencing or cross-operation

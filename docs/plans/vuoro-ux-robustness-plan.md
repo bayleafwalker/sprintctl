@@ -45,7 +45,7 @@ agent-guidance work itself (D1-D10).
    `/projects/dev/agentops` returned a real done agentops item, not an error).
 
 2. **Bug #2 (data-plane divergence), now root-caused, not just observed:**
-   `sprintctl-pg` (192.168.20.220, devbox-agent's stale default
+   `sprintctl-pg` (devbox-agent's stale default
    `SPRINTCTL_URL`) is `sprintctl-cnpg-main`, a **legacy, pre-#1195-cutover**
    CloudNativePG cluster in the `vscode` namespace — architecturally separate
    from `vuoro-shared-db`, the database `served` mode actually reads.
@@ -110,11 +110,6 @@ CLI work:
   failing with `permission denied`. A `superseded_marker` tombstone row was
   added (informational only — no CLI wiring to detect it yet, see D-new-1
   below). Appservice commit `707520b0` (local, not pushed).
-  **Durability caveat:** applied via direct `kubectl exec` (no exposed
-  superuser Job path on this cluster), not a Flux-reconciled CNPG
-  managed-roles block — the intent is git-recorded but the permission state
-  itself is not GitOps-enforced. If this database is ever rebuilt from
-  scratch, the revoke will not auto-reapply. Tracked as open question O9.
 - **Confirmed operational consequence:** served-mode `item add` does not
   exist (this tract's D... work does not include building it — that remains
   sprintctl #1984). The legacy DB's direct-remote write path was, in
@@ -206,7 +201,7 @@ diagnosed, not their happy path complete).
 Every command's output — success, not-found, or empty — names
 `backend=<mode> target=<endpoint, credential-redacted> source=<marker|env|
 flag>` alongside D4's repo_id echo. `Item sprintctl#1195 not found
-(backend=remote, target=192.168.20.220:5432/sprintctl, source=env).` This
+(backend=remote, target=<host>:5432/sprintctl, source=env).` This
 one line would have prevented the original devbox-session misdiagnosis
 directly. Redact credentials per the existing `_redacted_postgres_error`
 helper (`cli.py:140`).

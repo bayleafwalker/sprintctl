@@ -18,15 +18,18 @@ import tomllib
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+import click
+from click.globals import push_context
+
 from . import CLI_CAPABILITIES, __version__
 from . import backend as _backend
+from . import connection_errors as _connection_errors
 from . import served as _served
 from .db import CURRENT_SCHEMA_VERSION as SQLITE_SCHEMA_VERSION
-from .pg_migrations import CURRENT_SCHEMA_VERSION as REMOTE_SCHEMA_VERSION
+from .pg_migrations import CURRENT_SCHEMA_VERSION as REMOTE_SCHEMA_VERSION  # noqa: F401
 
 _SERVED_EXPECTED_OPERATIONS = _served.EXPECTED_OPERATIONS
 _VERSION_RE = re.compile(r"\bversion\s+([^\s]+)")
-_POSTGRES_CREDENTIAL_RE = re.compile(r"(postgres(?:ql)?://)[^\s@]+@", re.IGNORECASE)
 
 # All served checks together get this long, however slowly the server answers.
 SERVED_PROBE_SECONDS = 20.0
@@ -52,6 +55,13 @@ SERVED_CONDITIONS: dict[str, tuple[int, str]] = {
         1, "The server answered, but this repository's access is not proven. "
            "Resolve the reported error, then run sprintctl doctor again."),
 }
+
+# Refusal codes that are repeated.  Any other is only counted as a refusal: a
+# proxy or a wrong server can put any text there.
+_SERVER_CODES = frozenset({
+    "authority-denied", "authority-required", "credential-invalid", "identity-invalid",
+    "identity-required", "identity-revoked", "principal-epoch-stale", "repo-unauthorized",
+})
 
 REINSTALL_GUIDANCE = {
     "pipx": "pipx upgrade sprintctl",
@@ -143,6 +153,8 @@ def _probe_path_executable() -> dict[str, Any]:
 
 def _backend_facts(cwd: Path, environ: Mapping[str, str]) -> dict[str, Any]:
     mode = environ.get("SPRINTCTL_BACKEND") or "local"
+    if mode not in {"local", "remote", "served"}:
+        mode = "unrecognized"
     facts: dict[str, Any] = {
         "environment_mode": mode,
         "url_configured": bool(environ.get("SPRINTCTL_URL")),
@@ -164,11 +176,9 @@ def _backend_facts(cwd: Path, environ: Mapping[str, str]) -> dict[str, Any]:
         except _backend.BackendConfigError:
             return facts
         facts["repo_root"] = str(repo_root) if repo_root else None
-        env_repo_id = environ.get("SPRINTCTL_REPO_ID")
-        facts["repo_id"] = env_repo_id or repo_id
-        facts["repo_source"] = (
-            "env" if env_repo_id else "marker" if marker and marker.repo_id else "cwd" if repo_id else None
-        )
+        # The configuration was refused, so an unverified SPRINTCTL_REPO_ID is not repeated.
+        facts["repo_id"] = repo_id
+        facts["repo_source"] = "marker" if marker and marker.repo_id else "cwd" if repo_id else None
         if marker:
             facts["marker"] = {
                 "path": str(marker.path),
@@ -255,74 +265,22 @@ def _probe_local_schema(environ: Mapping[str, str]) -> dict[str, Any]:
     return result
 
 
-def _probe_remote_schema(environ: Mapping[str, str]) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "backend": "remote",
-        "expected_version": REMOTE_SCHEMA_VERSION,
-        "actual_version": None,
-        "compatible": None,
-        "status": "unavailable",
-        "error": None,
-        "has_active_sprint": None,
-        "superseded_marker": None,
-    }
-    if importlib.util.find_spec("psycopg") is None:
-        result["error"] = "psycopg is not installed"
-        return result
-    url = environ.get("SPRINTCTL_URL")
-    if not url:
-        result["error"] = "SPRINTCTL_URL is not configured"
-        return result
-    conn = None
-    try:
-        import psycopg
-
-        conn = psycopg.connect(
-            url,
-            connect_timeout=3,
-            options="-c default_transaction_read_only=on",
-        )
-        with conn.cursor() as cur:
-            cur.execute("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1")
-            row = cur.fetchone()
-            version = int(row[0]) if row is not None else 0
-            if version == REMOTE_SCHEMA_VERSION:
-                cur.execute("SELECT EXISTS (SELECT 1 FROM sprint WHERE status = 'active')")
-                active_row = cur.fetchone()
-                result["has_active_sprint"] = bool(active_row[0]) if active_row is not None else False
-                cur.execute("SELECT to_regclass('superseded_marker')")
-                marker_row = cur.fetchone()
-                if marker_row is not None and marker_row[0] is not None:
-                    cur.execute("SELECT message FROM superseded_marker LIMIT 1")
-                    message_row = cur.fetchone()
-                    if message_row is not None and message_row[0] is not None:
-                        result["superseded_marker"] = str(message_row[0])
-    except Exception as exc:  # driver exceptions vary by psycopg implementation
-        message = str(exc).replace(url, "<redacted SPRINTCTL_URL>")
-        result["error"] = _POSTGRES_CREDENTIAL_RE.sub(r"\1<redacted>@", message)
-        return result
-    finally:
-        if conn is not None:
-            conn.close()
-    result.update(
-        {
-            "actual_version": version,
-            "compatible": version == REMOTE_SCHEMA_VERSION,
-            "status": "current" if version == REMOTE_SCHEMA_VERSION else "mismatch",
-        }
-    )
-    return result
+class ProbeTimeout(TimeoutError):
+    """The served checks ran out of time; the message is ours, so it can be shown."""
 
 
 def _within(deadline: float, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Return ``func``'s result, or raise ``TimeoutError`` at ``deadline``.
+    """Return ``func``'s result, or raise ``ProbeTimeout`` at ``deadline``.
 
     The client bounds each network step but not their sum, so a server that
     keeps trickling bytes could hold a diagnostic forever.
     """
     outcome: queue.SimpleQueue = queue.SimpleQueue()
+    context = click.get_current_context(silent=True)
 
     def run() -> None:
+        if context is not None:
+            push_context(context)  # Per thread; debug diagnostics look it up.
         try:
             outcome.put((func(*args, **kwargs), None))
         except Exception as exc:
@@ -332,7 +290,7 @@ def _within(deadline: float, func: Callable[..., Any], *args: Any, **kwargs: Any
     try:
         value, error = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
     except queue.Empty:
-        raise TimeoutError(
+        raise ProbeTimeout(
             f"no complete answer within {SERVED_PROBE_SECONDS:g} seconds"
         ) from None
     if error is not None:
@@ -341,21 +299,25 @@ def _within(deadline: float, func: Callable[..., Any], *args: Any, **kwargs: Any
 
 
 def _served_rejection(exc: Exception) -> tuple[str | None, int | None, str]:
-    """Return the server's error code, HTTP status and message, if it answered.
+    """Return the server's error code, HTTP status and what to tell the operator.
 
     An invocation rejection carries the code itself.  A refused handshake or
-    catalog read is a plain HTTP error with the code in its JSON body.
+    catalog read is a plain HTTP error with the code in its JSON body.  Neither
+    that body nor a client's exception text is repeated.
     """
     code, status = getattr(exc, "code", None), getattr(exc, "status_code", None)
-    detail = str(exc) or type(exc).__name__
+    detail = _connection_errors.describe_served(exc)
     response = getattr(exc, "response", None)
     if response is not None:
         status = getattr(response, "status_code", None)
         try:
-            error = response.json()["error"]
-            code, detail = error["code"], f"{error['code']}: {error['message']}"
+            code = response.json()["error"]["code"]
         except (AttributeError, KeyError, TypeError, ValueError):
             pass
+        if isinstance(status, int):
+            detail = f"the server answered HTTP {status}"
+            if isinstance(code, str) and code in _SERVER_CODES:
+                detail += f" {code}"
     return (code if isinstance(code, str) else None,
             status if isinstance(status, int) else None, detail)
 
@@ -465,7 +427,7 @@ def _probe_served_backend(
     try:
         identity = _within(deadline, _served.identity_current, served_profile, repo_id=repo_id)
         if identity.get("repo_id", repo_id) != repo_id:
-            raise ValueError(f"the server answered for repository {identity['repo_id']!r}")
+            raise _served.ServedRequestError("the server answered for another repository")
         result["authenticated_actor"] = identity["actor"]
     except Exception as exc:  # rejection, transport, and shape failures vary by client
         code, detail = _served_condition(exc)

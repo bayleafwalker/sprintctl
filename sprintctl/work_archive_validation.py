@@ -69,7 +69,15 @@ def validate_archive(archive: dict, *, expected_repo_id: str) -> None:
     The archive is caller-supplied history. These checks do not authenticate
     the source or establish a current authorization or a destination receipt.
     """
-    _require(isinstance(archive, dict) and set(archive) == {*_METADATA, *_SECTIONS}, "archive fields are invalid")
+    _require(
+        isinstance(archive, dict)
+        and set(archive) - {work_archive.OMITTED} == {*_METADATA, *_SECTIONS},
+        "archive fields are invalid",
+    )
+    _require(
+        work_archive.OMITTED not in archive or _id(archive[work_archive.OMITTED]),
+        "invalid omitted dependency count",
+    )
     _require(archive["schema_version"] == work_archive.SCHEMA_VERSION, "unsupported archive version")
     _require(_text(expected_repo_id) and archive["repo_id"] == expected_repo_id, "archive is for a different repository")
     _require(_text(archive["workspace_id"]), "archive workspace identity is missing")

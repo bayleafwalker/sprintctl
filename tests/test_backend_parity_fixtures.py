@@ -10,7 +10,6 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -194,59 +193,6 @@ def _populate_sqlite(db_path: Path) -> None:
     conn.commit()
     conn.close()
 
-
-# ---------------------------------------------------------------------------
-# Remote PG mock setup
-# ---------------------------------------------------------------------------
-
-
-def _mock_remote_pg(monkeypatch, repo_id: str) -> None:
-    """Run the real PG read functions over a deterministic cursor fixture."""
-    from sprintctl import pg
-
-    class Cursor:
-        def __init__(self):
-            self.rows = []
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def execute(self, query, params):
-            if "FROM sprint " in query:
-                self.rows = sorted(
-                    (dict(row) for row in reversed(CANONICAL_SPRINTS)),
-                    key=lambda row: row["created_at"],
-                    reverse=True,
-                )
-                return
-            assert "FROM work_item" in query
-            sprint_id, track_name, status = params[1:]
-            self.rows = sorted(
-                (
-                    dict(row)
-                    for row in reversed(CANONICAL_ITEMS)
-                    if row["sprint_id"] == sprint_id
-                    and row["track_name"] == track_name
-                    and row["status"] == status
-                ),
-                key=lambda row: row["created_at"],
-            )
-
-        def fetchall(self):
-            return self.rows
-
-    connection = MagicMock()
-    connection.cursor.side_effect = Cursor
-    store = pg.PgStore(conn=connection, repo_id=repo_id)
-    monkeypatch.setattr(pg, "get_connection", lambda url: store)
-    monkeypatch.setattr(pg, "superseded_marker_message", lambda s: None)
-
-    import sprintctl.pg_migrations as pgm
-
-    monkeypatch.setattr(pgm, "startup_schema_handshake", lambda s, e: {})
 
 # ---------------------------------------------------------------------------
 # Served mode setup

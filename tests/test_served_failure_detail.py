@@ -18,14 +18,17 @@ def _run(exc: BaseException, capsys) -> str:
 
 
 def test_message_detail_is_kept(capsys):
-    assert _run(RuntimeError("item-not-found: Item #1 not found"), capsys) == (
+    class Rejected(Exception):
+        __module__ = "vuoro_client.errors"
+
+    assert _run(Rejected("item-not-found: Item #1 not found"), capsys) == (
         "Error: served item list failed: item-not-found: Item #1 not found"
     )
 
 
 def test_empty_exception_names_its_type(capsys):
     err = _run(TimeoutError(), capsys)
-    assert err == "Error: served item list failed: TimeoutError (no detail from the served client)"
+    assert err == "Error: served item list failed: the server did not answer in time (TimeoutError)"
 
 
 def test_empty_exception_falls_back_to_its_cause(capsys):
@@ -41,6 +44,6 @@ def test_empty_exception_falls_back_to_its_cause(capsys):
         wrapped = exc
     err = _run(wrapped, capsys)
     assert err == (
-        "Error: served item list failed: TransportError: "
-        "ConnectionResetError: connection reset by peer"
+        "Error: served item list failed: "
+        "the server closed the connection (TransportError)"
     )

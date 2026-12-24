@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 
-from . import pg
+from . import pg, project_deps
 
 SCHEMA_VERSION = "vuoro-work-archive/v1"
+#: Present only when active dependencies with other repositories were left out.
+OMITTED = "omitted_project_dependencies"
 MAX_RECORDS = 10_000
 MAX_BYTES = 8 * 1024 * 1024
 
@@ -69,6 +71,9 @@ def export_repository(store: pg.PgStore, *, workspace_id: str) -> dict:
         cur.execute("SET LOCAL statement_timeout = '5s'")
         cur.execute("SELECT transaction_timestamp() AS at")
         archive["observed_at"] = cur.fetchone()["at"].isoformat()
+        omitted = project_deps.count_active(snapshot.conn, snapshot.repo_id)
+        if omitted:  # An archive holds one repository, so it cannot carry these.
+            archive[OMITTED] = omitted
         for section, query in _REPOSITORY_QUERIES.items():
             cur.execute(query, (snapshot.repo_id, remaining + 1))
             archive[section] = [pg._norm(row) for row in cur]

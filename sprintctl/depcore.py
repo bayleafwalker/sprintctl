@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
-from .blockers import abandoned_reason, is_abandoned, is_unresolved, reports_resolution
+from .blockers import abandoned_reason, is_abandoned, is_remote, is_unresolved, reports_resolution
 from .workitemcore import effective_priority
 
 
@@ -221,15 +221,20 @@ def stop_states(
     A blocker counts when it was abandoned, or has not started and is itself
     stopped. An active one can still finish, so it does not. ``blockers_for``
     returns None for an item it did not read; an item whose answer depends on
-    that, or on an owner that reports no resolutions, gets None: unknown.
+    that, or on an owner that reports no resolutions, gets None: unknown. So
+    does one that waits on unstarted work in another repository, whose own
+    blockers are not read here. The lists name blockers of this repository only.
     """
+    def follows(blocker: dict) -> bool:
+        return is_unstarted(blocker) and not is_remote(blocker)
+
     rows: dict[int, list[dict] | None] = {}
     todo = list(item_ids)
     while todo:
         ident = todo.pop()
         if ident not in rows:
             rows[ident] = blockers_for(ident)
-            todo.extend(b["item_id"] for b in rows[ident] or () if is_unstarted(b))
+            todo.extend(b["item_id"] for b in rows[ident] or () if follows(b))
 
     def reach(direct: Callable[[dict], bool], start: set[int]) -> set[int]:
         found = set(start)
@@ -237,7 +242,7 @@ def stop_states(
             more = {
                 ident for ident, blockers in rows.items()
                 if ident not in found and any(
-                    direct(b) or (is_unstarted(b) and b["item_id"] in found) for b in blockers or ()
+                    direct(b) or (follows(b) and b["item_id"] in found) for b in blockers or ()
                 )
             }
             if not more:
@@ -246,20 +251,22 @@ def stop_states(
 
     stopped = reach(is_abandoned, set())
     unknown = reach(
-        lambda b: not reports_resolution(b),
+        lambda b: not reports_resolution(b) or (is_remote(b) and is_unstarted(b)),
         {ident for ident, blockers in rows.items() if blockers is None},
     )
     return {
         ident: None if ident in unknown and ident not in stopped else [
             b["item_id"] for b in blockers or ()
-            if is_abandoned(b) or (is_unstarted(b) and b["item_id"] in stopped)
+            if not is_remote(b)
+            and (is_abandoned(b) or (is_unstarted(b) and b["item_id"] in stopped))
         ]
         for ident, blockers in rows.items()
     }
 
 
 def is_unstarted(blocker: dict) -> bool:
-    return blocker["blocker_status"] in ("pending", "blocked")
+    # "unknown" is work in a repository the caller may not read.
+    return blocker["blocker_status"] in ("pending", "blocked", "unknown")
 
 
 def waiting_items(
@@ -270,6 +277,10 @@ def waiting_items(
     ``stopped_by`` names the blockers that cannot complete (:func:`stop_states`)
     and ``stop_reason`` says what to do. They are empty and None while
     completing the open blockers would release the item.
+
+    An item waiting on another repository also has ``unresolved_remote_blockers``;
+    ``stopped_by_remote`` names the ones that cannot complete. The id and title
+    lists stay local, so an id always means an item of this repository.
     """
     blockers = {item["id"]: blockers_for(item["id"]) for item in items}
     stops = stop_states(
@@ -280,21 +291,58 @@ def waiting_items(
         unresolved = [b for b in blockers[item["id"]] if is_unresolved(b)]
         if unresolved:
             stopped_by = stops[item["id"]]
-            waiting.append({
+            local = [b for b in unresolved if not is_remote(b)]
+            remote = [b for b in unresolved if is_remote(b)]
+            row = {
                 "id": item["id"],
                 "title": item["title"],
                 "track": item["track_name"],
                 "assignee": item.get("assignee"),
                 "unresolved_blockers": len(unresolved),
-                "unresolved_blocker_ids": [b["item_id"] for b in unresolved],
-                "unresolved_blocker_titles": [b["blocker_title"] for b in unresolved],
+                "unresolved_blocker_ids": [b["item_id"] for b in local],
+                "unresolved_blocker_titles": [b["blocker_title"] for b in local],
                 "stopped_by": stopped_by,
                 "stop_reason": _stop_reason(unresolved, stopped_by),
-            })
+            }
+            if any(is_abandoned(b) for b in local):
+                row["unresolved_blocker_resolutions"] = [b.get("blocker_resolution") for b in local]
+            if remote:
+                row["unresolved_remote_blockers"] = [remote_blocker_view(b) for b in remote]
+                row["stopped_by_remote"] = [
+                    remote_blocker_view(b)["ref"] for b in remote if is_abandoned(b)
+                ]
+            waiting.append(row)
     return waiting
 
 
-def _stop_reason(unresolved: list[dict], stopped_by: list[int]) -> str | None:
+def remote_blocker_view(blocker: dict) -> dict:
+    """A blocker from another repository as readers see it.
+
+    One in a repository the caller may not read shows only whether it still
+    holds its dependent.
+    """
+    view = {"project_dep_id": blocker["id"], "resolved": not is_unresolved(blocker)}
+    if blocker["blocker_repo_id"] is None:
+        return {**view, "visible": False, "ref": None}
+    return {
+        **view,
+        "visible": True,
+        "ref": f"{blocker['blocker_repo_id']}#{blocker['item_id']}",
+        "title": blocker["blocker_title"],
+        "status": blocker["blocker_status"],
+        "resolution": blocker["blocker_resolution"],
+    }
+
+
+def _stop_reason(unresolved: list[dict], stopped_by: list[int] | None) -> str | None:
+    remote = [b for b in unresolved if is_remote(b) and is_abandoned(b)]
+    if remote:
+        first = remote[0]
+        return (
+            f"{first['blocker_repo_id']}#{first['item_id']} was {first['blocker_resolution']} "
+            f"(project dep #{first['id']}). Withdraw this item, or continue without the blocker: "
+            f"sprintctl item dep remove --id {first['blocked_item_id']} --dep-id {first['id']} --project"
+        )
     if not stopped_by:
         return None
     return abandoned_reason(unresolved) or (
@@ -304,22 +352,60 @@ def _stop_reason(unresolved: list[dict], stopped_by: list[int]) -> str | None:
 
 def resumable(waiting: list[dict]) -> list[dict]:
     """The waiting items that completing open work would release."""
-    return [row for row in waiting if not row["stopped_by"]]
+    return [row for row in waiting if not row["stopped_by"] and not row.get("stopped_by_remote")]
+
+
+def first_blocker(row: dict) -> tuple[str, dict]:
+    """The blocker of a waiting item to resolve first: its name and action fields."""
+    if row["unresolved_blocker_ids"]:
+        ident = row["unresolved_blocker_ids"][0]
+        return f"blocker #{ident}", {"blocker_item_id": ident}
+    ref = row["unresolved_remote_blockers"][0]["ref"]
+    if ref is None:
+        return "a blocker in a repository you cannot read", {}
+    return f"blocker {ref}", {"blocker_ref": ref}
+
+
+def blocker_fields(waiting: list[dict]) -> dict:
+    """The blockers of a ``dependency-blocked`` conflict."""
+    fields = {"blocker_ids": sorted({b for row in waiting for b in row["unresolved_blocker_ids"]})}
+    remote = {
+        b["ref"] for row in waiting for b in row.get("unresolved_remote_blockers", ()) if b["visible"]
+    }
+    if remote:
+        fields["blocker_refs"] = sorted(remote)
+    return fields
+
+
+def unblock_action(waiting: list[dict], reason: str) -> dict:
+    """The next action for a ``dependency-blocked`` conflict."""
+    item = resumable(waiting)[0]
+    name, fields = first_blocker(item)
+    return {
+        "kind": "unblock-dependent-work",
+        "summary": f"Resolve {name} to unblock item #{item['id']}.",
+        "item_id": item["id"],
+        **fields,
+        "reason": reason,
+    }
 
 
 def resolve_blocker_action(waiting: list[dict]) -> dict:
     """The next action when every pending item waits; prefers resumable work."""
     item = (resumable(waiting) or waiting)[0]
-    if item["stopped_by"]:
-        blocker = item["stopped_by"][0]
+    if item.get("stopped_by_remote") or item["stopped_by"]:
+        fields = (
+            {"blocker_ref": item["stopped_by_remote"][0]}
+            if item.get("stopped_by_remote") else {"blocker_item_id": item["stopped_by"][0]}
+        )
         summary = f"Item #{item['id']} is stopped and cannot start. {item['stop_reason']}"
     else:
-        blocker = item["unresolved_blocker_ids"][0]
-        summary = f"Resolve blocker #{blocker} to unblock item #{item['id']}."
+        name, fields = first_blocker(item)
+        summary = f"Resolve {name} to unblock item #{item['id']}."
     return {
         "kind": "resolve-blocker",
         "summary": summary,
         "item_id": item["id"],
-        "blocker_item_id": blocker,
+        **fields,
         "reason": "All pending work is currently waiting on dependencies.",
     }

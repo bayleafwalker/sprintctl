@@ -27,6 +27,7 @@ import uuid
 from functools import partial
 from typing import Any
 
+from . import debug_diagnostics as _debug_diagnostics
 from . import reservation as _reservation
 from .backend import ServedProfile
 from .served_routes import doctor_probe_command_paths, doctor_probe_operations
@@ -34,6 +35,10 @@ from .vuoro_credentials import (
     resolve_delegated_profile_credential,
     resolve_file_credential,
 )
+
+
+class ServedRequestError(ValueError):
+    """A request this package refuses to send; its text is written for the operator."""
 
 
 def _client_profile(served_profile: ServedProfile) -> Any:
@@ -86,7 +91,43 @@ async def _invoke_operation(
               _client(served_profile, credential_resolver=_credential_resolver))
     async with client:
         await client.handshake()
-        return await client.invoke(operation, arguments, **kwargs)
+        return await _debug_diagnostics.observe_invoke(client, operation, arguments, **kwargs)
+
+
+_ABSENT_RECORD_CODES = frozenset({"item-not-found", "release-not-found", "sprint-not-found"})
+
+
+async def _invoke_reads(
+    served_profile: ServedProfile, calls: list[tuple[str, dict[str, Any]]], *, repo_id: str
+) -> list[dict[str, Any] | None]:
+    results: list[dict[str, Any] | None] = []
+    async with _client(served_profile) as client:
+        await client.handshake()
+        for operation, arguments in calls:
+            try:
+                results.append(await _debug_diagnostics.observe_invoke(
+                    client, operation, arguments, repo_id=repo_id))
+            except Exception as exc:  # the client's rejection type needs the served extra
+                if getattr(exc, "code", None) not in _ABSENT_RECORD_CODES:
+                    raise
+                results.append(None)
+    return results
+
+
+def read_many(
+    served_profile: ServedProfile, calls: list[tuple[str, dict[str, Any]]], *, repo_id: str
+) -> list[dict[str, Any] | None]:
+    """Run several ``work.read.*`` operations over one client, in order.
+
+    The exception to one operation per call, for a command that composes a
+    report from per-item reads. The reads are not one snapshot. A record the
+    owner does not have is None; every other failure propagates.
+    """
+    if any(not operation.startswith("work.read.") for operation, _ in calls):
+        raise ValueError("read_many runs work.read.* operations only")
+    if not calls:
+        return []
+    return asyncio.run(_invoke_reads(served_profile, calls, repo_id=repo_id))
 
 
 def _with_session_attribution(operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -326,6 +367,13 @@ def read_items(served_profile: ServedProfile, *, repo_id: str, sprint_id: int | 
     }, repo_id=repo_id))
 
 
+def read_repositories(served_profile: ServedProfile, *, repo_id: str) -> dict[str, Any]:
+    """Invoke ``work.read.repositories`` (``sprintctl repo list``)."""
+    return asyncio.run(
+        _invoke_operation(served_profile, "work.read.repositories", {}, repo_id=repo_id)
+    )
+
+
 def read_context(
     served_profile: ServedProfile, *, repo_id: str, sprint_id: int | None = None
 ) -> dict[str, Any]:
@@ -537,7 +585,7 @@ def item_create(
     }
     if require_review:
         if idempotency_key is None:
-            raise ValueError("review-gated task creation requires an idempotency key")
+            raise ServedRequestError("review-gated task creation requires an idempotency key")
         arguments["require_review"] = True
     if idempotency_key is None:
         return asyncio.run(_invoke_operation(
@@ -599,6 +647,46 @@ def project_next_work(
     arguments = {"sprint_id": sprint_id}
     return asyncio.run(
         _invoke_operation(served_profile, "work.project.next-work", arguments)
+    )
+
+
+def project_next_work_explain(
+    served_profile: ServedProfile, *, sprint_id: int | None = None
+) -> dict[str, Any]:
+    """Invoke ``work.project.next-work-explain`` (``sprintctl next-work --project --explain``)."""
+    return asyncio.run(
+        _invoke_operation(served_profile, "work.project.next-work-explain", {"sprint_id": sprint_id})
+    )
+
+
+def project_dep_add(served_profile: ServedProfile, *, blocker: str, blocked: str) -> dict[str, Any]:
+    """Record that ``blocker`` must finish before ``blocked`` (both ``repo#id``)."""
+    return _project_dep_write(
+        served_profile, "work.project.dep.add-v1", {"blocker": blocker, "blocked": blocked}
+    )
+
+
+def project_dep_remove(
+    served_profile: ServedProfile, *, item: str, project_dep_id: int
+) -> dict[str, Any]:
+    return _project_dep_write(
+        served_profile, "work.project.dep.remove-v1", {"item": item, "project_dep_id": project_dep_id}
+    )
+
+
+def _project_dep_write(
+    served_profile: ServedProfile, operation: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    key = uuid.uuid4().hex
+    return asyncio.run(_invoke_operation(
+        served_profile, operation, {**arguments, "idempotency_key": key}, idempotency_key=key
+    ))
+
+
+def project_deps(served_profile: ServedProfile, *, item: str | None = None) -> dict[str, Any]:
+    """List the project's dependencies between repositories, or one item's."""
+    return asyncio.run(
+        _invoke_operation(served_profile, "work.project.dep.list-v1", {"item": item})
     )
 
 
@@ -883,7 +971,11 @@ __all__ = [
     "item_ref_remove",
     "lifecycle_arbitrate",
     "maintain_check",
+    "project_dep_add",
+    "project_dep_remove",
+    "project_deps",
     "project_next_work",
+    "project_next_work_explain",
     "project_items",
     "project_context",
     "project_sprints",
@@ -893,7 +985,9 @@ __all__ = [
     "identity_current",
     "read_context",
     "read_handoff",
+    "read_many",
     "read_next_work",
+    "read_repositories",
     "read_sprint",
     "read_sprints",
     "sprint_create",
@@ -919,7 +1013,7 @@ def invoke_agent_operation(
 ) -> Any:
     """Invoke one operation of :data:`AGENT_OPERATIONS` and return its result."""
     if operation not in AGENT_OPERATIONS:
-        raise ValueError(f"unsupported agent operation: {operation}")
+        raise ServedRequestError(f"unsupported agent operation: {operation}")
     return asyncio.run(_invoke_operation(served_profile, operation, arguments, repo_id=repo_id))
 
 
@@ -928,7 +1022,7 @@ def native_evidence_invoke(
 ) -> Any:
     """Invoke only the two operations used by the typed evidence carrier."""
     if operation not in {"work.run.resolve-v1", "work.evidence.append-v1"}:
-        raise ValueError("unsupported native evidence intake operation")
+        raise ServedRequestError("unsupported native evidence intake operation")
     return asyncio.run(_invoke_operation(served_profile, operation, arguments, repo_id=repo_id))
 
 
@@ -947,16 +1041,16 @@ def native_reserve_invoker(served_profile: ServedProfile, *, repo_id: str):
     def pinned(ref):
         nonlocal snapshot
         if ref != credential_ref:
-            raise ValueError("reserve credential reference changed during sync")
+            raise ServedRequestError("reserve credential reference changed during sync")
         if snapshot is unresolved:
             snapshot = base_resolver(ref)
         return snapshot
 
     def invoke(operation, arguments, key):
         if operation not in {"work.run.resolve-v1", "work.reservation.reserve-v1", "work.read.release"}:
-            raise ValueError("unsupported native reserve intake operation")
+            raise ServedRequestError("unsupported native reserve intake operation")
         if (operation == "work.reservation.reserve-v1") != (key is not None):
-            raise ValueError("only native reserve may carry the captured envelope key")
+            raise ServedRequestError("only native reserve may carry the captured envelope key")
         kwargs = {"repo_id": repo_id}
         if key is not None:
             kwargs["idempotency_key"] = key
@@ -976,14 +1070,14 @@ def native_evidence_invoker(served_profile: ServedProfile, *, repo_id: str):
     def pinned(ref):
         nonlocal snapshot
         if ref != credential_ref:
-            raise ValueError("evidence credential reference changed during sync")
+            raise ServedRequestError("evidence credential reference changed during sync")
         if snapshot is unresolved:
             snapshot = base_resolver(ref)
         return snapshot
 
     def invoke(operation, arguments):
         if operation not in {"work.run.resolve-v1", "work.evidence.append-v1"}:
-            raise ValueError("unsupported native evidence intake operation")
+            raise ServedRequestError("unsupported native evidence intake operation")
         return asyncio.run(_invoke_operation(served_profile, operation, arguments,
             repo_id=repo_id, _credential_resolver=pinned))
 
@@ -999,14 +1093,14 @@ def native_proposal_invoker(served_profile: ServedProfile, *, repo_id: str):
     def pinned(ref):
         nonlocal snapshot
         if ref != credential_ref:
-            raise ValueError("proposal credential reference changed during sync")
+            raise ServedRequestError("proposal credential reference changed during sync")
         if snapshot is unresolved:
             snapshot = base_resolver(ref)
         return snapshot
 
     def invoke(operation, arguments):
         if operation not in {"work.run.resolve-v1", "work.effect.propose-v1", "work.effect.propose-bound-v1"}:
-            raise ValueError("unsupported native proposal intake operation")
+            raise ServedRequestError("unsupported native proposal intake operation")
         return asyncio.run(_invoke_operation(served_profile, operation, arguments,
             repo_id=repo_id, _credential_resolver=pinned))
 

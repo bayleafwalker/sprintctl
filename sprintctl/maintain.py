@@ -25,10 +25,18 @@ _CODE_EVIDENCE_EVENT_TYPES = frozenset({
 _SESSION_END_EVENT_TYPES = frozenset({"session.ended", "session.end-inferred"})
 
 
+def _hours(env: str, raw: str) -> timedelta:
+    try:
+        return timedelta(hours=float(raw))
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f"{env} must be a number of hours")
+
+
 def _stale_threshold() -> timedelta:
     raw = os.environ.get("SPRINTCTL_STALE_THRESHOLD")
     if raw:
-        return timedelta(hours=float(raw))
+        return _hours("SPRINTCTL_STALE_THRESHOLD", raw)
     return DEFAULT_STALE_THRESHOLD
 
 
@@ -36,7 +44,7 @@ def _pending_stale_threshold() -> "timedelta | None":
     """Returns the staleness threshold for pending items, or None (never stale)."""
     raw = os.environ.get("SPRINTCTL_PENDING_STALE_THRESHOLD")
     if raw:
-        return timedelta(hours=float(raw))
+        return _hours("SPRINTCTL_PENDING_STALE_THRESHOLD", raw)
     return None
 
 

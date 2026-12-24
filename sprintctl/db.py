@@ -16,6 +16,7 @@ from . import backlogcore as _backlogcore
 from . import maintaincore as _maintaincore
 from . import decisions as _decisions
 from . import depcore as _depcore
+from . import dispatchcore as _dispatchcore
 from . import eventcore as _eventcore
 from . import refcore as _refcore
 from . import releases as _releases
@@ -82,7 +83,7 @@ SPRINT_KINDS = ("active_sprint", "backlog", "archive")
 
 # Single source of truth for the local schema version; init_db() must end by
 # migrating to exactly this version, and doctor compares databases against it.
-CURRENT_SCHEMA_VERSION = 25
+CURRENT_SCHEMA_VERSION = 26
 RESERVATION_ROLES = _reservation.ROLES
 DEFAULT_RESERVATION_ROLE = _reservation.DEFAULT_ROLE
 ReservationConflict = _reservation.ReservationConflict
@@ -345,12 +346,14 @@ def _is_busy_or_locked(exc: Exception) -> bool:
     }
 
 
-def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
+def get_connection(
+    db_path: Path | None = None, *, factory: type[sqlite3.Connection] = sqlite3.Connection
+) -> sqlite3.Connection:
     if db_path is None:
         db_path = get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(len(_WAL_BUSY_RETRY_DELAYS_SECONDS) + 1):
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(db_path), factory=factory)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
@@ -1207,6 +1210,16 @@ def _migration_25(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_26(conn: sqlite3.Connection) -> None:
+    """Record the database decision instant on maintenance receipts.
+
+    Existing receipts keep NULL, which reads as unknown.
+    """
+    columns = conn.execute("PRAGMA table_info(maintenance_capability_receipt)").fetchall()
+    if "decided_at" not in {column[1] for column in columns}:
+        conn.execute("ALTER TABLE maintenance_capability_receipt ADD COLUMN decided_at text")
+
+
 def _run_migration(
     conn: sqlite3.Connection,
     target_version: int,
@@ -1261,7 +1274,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     _run_migration(conn, 22, _migration_22, foreign_keys_off=True)
     _run_migration(conn, 23, _migration_23)
     _run_migration(conn, 24, _migration_24)
-    _run_migration(conn, CURRENT_SCHEMA_VERSION, _migration_25)
+    _run_migration(conn, 25, _migration_25)
+    _run_migration(conn, CURRENT_SCHEMA_VERSION, _migration_26)
 
 
 # --- Sprint ---
@@ -1569,6 +1583,7 @@ def _carryover_transaction(conn: sqlite3.Connection):
             get_item=lambda iid: get_work_item(conn, iid),
             list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
             list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
+            list_holds=lambda iid: _dispatchcore.active_holds(_list_hold_events(conn, iid)),
             add_dep=lambda blocker, blocked: _depcore.add_dep(dep, blocker, blocked),
         )
         conn.commit()
@@ -1864,6 +1879,29 @@ def _insert_event(
     )
 
 
+def claim_refusals(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int, list]:
+    """Nothing: a local store has no claims, and refuses a start only for blockers."""
+    return {}
+
+
+def _prepare_dispatch_hold(
+    conn: sqlite3.Connection, sprint_id: int, item_id: int | None, payload: dict | None
+) -> dict:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    item = None
+    if item_id is not None:
+        item = _WorkItemSqlite(conn).lock_for_update("work_item", item_id)
+    return _dispatchcore.prepare_hold(
+        payload, sprint_id, item, _list_hold_events(conn, item_id)
+    )
+
+
+def _list_hold_events(conn: sqlite3.Connection, item_id: int | None) -> list[dict]:
+    item_ids = [] if item_id is None else [item_id]
+    return list_item_events(conn, item_ids, [_dispatchcore.HOLD_EVENT_TYPE])
+
+
 def create_event(
     conn: sqlite3.Connection,
     sprint_id: int,
@@ -1872,9 +1910,14 @@ def create_event(
     source_type: str = "actor",
     work_item_id: int | None = None,
     payload: dict | None = None,
+    *,
+    imported: bool = False,
 ) -> int:
+    """Append one event. ``imported`` keeps a copied dispatch hold as it was written."""
     try:
         _contracts.require_generic_event_write_allowed(event_type)
+        if event_type == _dispatchcore.HOLD_EVENT_TYPE and not imported:
+            payload = _prepare_dispatch_hold(conn, sprint_id, work_item_id, payload)
         canonical_payload = _contracts.canonicalize_event_payload(event_type, payload)
         event_id = _insert_event(
             conn,
@@ -1983,6 +2026,10 @@ def close_sprint_with_boundary_event(
 
 def list_events(conn: sqlite3.Connection, sprint_id: int) -> list[dict]:
     return _eventcore.list_events(_EventSqlite(conn), sprint_id)
+
+
+def list_item_events(conn: sqlite3.Connection, item_ids: list[int], event_types: list[str]) -> list[dict]:
+    return _eventcore.list_item_events(_EventSqlite(conn), item_ids, event_types)
 
 
 def list_events_limited(conn: sqlite3.Connection, sprint_id: int, limit: int = 50) -> list[dict]:
@@ -2427,6 +2474,11 @@ def add_dep(
 def list_deps_blocking(conn: sqlite3.Connection, item_id: int) -> list[dict]:
     """Return deps where item_id is blocked — i.e. items that must complete first."""
     return _depcore.list_deps_blocking(_DepSqlite(conn), item_id)
+
+
+#: Every edge that can hold an item. A local store has one repository, so there
+#: are no edges from others to add; ``pg.list_blockers`` adds them.
+list_blockers = list_deps_blocking
 
 
 def list_deps_blocked_by(conn: sqlite3.Connection, item_id: int) -> list[dict]:

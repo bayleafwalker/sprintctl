@@ -259,25 +259,30 @@ the emitted `pipx`, `uv`, or editable-source reinstall guidance explicitly.
 The source-tree entrypoint should expose the same command surface as the
 console script, including `next-work --explain` and `session resume`.
 
-For a timing and metadata summary of an ordinary local SQLite command:
+To see what a command did, on stderr:
 
 ```sh
 SPRINTCTL_DEBUG=1 sprintctl item show --id 1 --json
 ```
 
-The optional human summary goes to stderr; JSON stdout and the command's exit
-status stay unchanged. It reports elapsed command/context time, the local
-SQLite path and actual schema version. Elapsed time runs from the root command
-callback through context cleanup: it excludes Python startup and root-option
-parsing, but includes later subcommand parsing. It is not per-query or server
-timing. Unavailable facts stay unknown. Diagnostic failures preserve the primary
-command's outcome.
+JSON stdout and the exit status stay unchanged, and a diagnostic failure never
+changes the command's outcome. Without the variable nothing is collected.
 
-This mode observes the command's normal effects and adds one schema read on its
-already-open connection. It collects no SQL text, parameters, note content,
-arguments or credentials. It covers commands using the ordinary single local
-store after it initializes; served, project and file-only paths are not
-instrumented. Use `doctor` for installation/backend checks, [event reads](docs/guides/served-coordination.md)
+- Local SQLite: one `debug sql` line per statement, with the time its `execute`
+  call took, then elapsed time, database path and schema version. Fetching rows,
+  opening the database and implicit transaction statements are not timed. Elapsed
+  time excludes Python startup and root-option parsing.
+- Served: one `debug served` line per operation, with duration, status, request id
+  and catalog revision, then `debug stream`: the last sequence in the local
+  outbox, the last one the server accepted from it, and the lag. That comparison
+  costs one extra read, and only when an outbox exists. When the server does not
+  answer, that read waits for its own timeout too. A failed handshake has no line.
+
+Statement text is shown with placeholders and masked literals. Bound values,
+arguments, note content, error messages, URLs, headers and credentials never
+appear in debug lines. Numbers written into a statement are shown; Sprintctl binds
+user values instead. Unavailable facts read `unknown`. Project views, `export` and `import` are
+not instrumented locally. Use `doctor` for installation/backend checks, [event reads](docs/guides/served-coordination.md)
 for recorded history, and [authority preflight](docs/guides/authority-commands.md)
 for the existing selected-stream checks.
 

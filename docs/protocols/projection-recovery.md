@@ -35,6 +35,12 @@ than a fabricated current projection.
 | Complete-log rebuild converges | `sprintctl/pg.py:list_ingested_records` and projection apply | SQLite history above plus `tests/pg/test_outbox.py::TestProducerOutboxIngestion::test_disposable_remote_history_rebuilds_projection` |
 | Retention cannot jump a cursor | `sprintctl/projection.py:ProjectionGapError` | `tests/test_projection.py:test_retained_suffix_cannot_advance_an_empty_projection` |
 
+`tests/_adr_protocol_map.py` names the contexts and tests for all 14 failure
+cases and 9 invariants of the [outbox ADR](../plans/adr-outbox-sync-model.md),
+and each invariant is broken on purpose to show that its test notices:
+invariants 2 and 8 in `tests/pg/test_seeded_protocol_violations.py`, which needs
+PostgreSQL, and the others in `tests/test_adr_protocol_coverage.py`.
+
 The PostgreSQL expansion is guarded by disposable credentials and repository
 scope. The committed packet
 `verification/contexts/projection-fault-recovery.json` is reusable intent, not
@@ -76,8 +82,8 @@ output:
   its watermark has never advanced -- see `apply_ingested_records`),
   `"stale"` (watermark age exceeds the threshold), `"schema-upgrade-required"`
   (the cache's `cached_projection_meta.schema_version` does not match
-  `projection.PROJECTION_SCHEMA_VERSION` -- run `sprintctl sync` against
-  a rebuilt cache, or delete and resynchronize the projection file), or
+  `projection.PROJECTION_SCHEMA_VERSION` -- delete
+  the projection file; no current client command fills it again), or
   `"unsupported-read-surface"` (the cache is healthy but this particular
   surface has no projection-backed content -- see below).
 - `watermark_offset`, `watermark_age_seconds`, `schema_version`: always
@@ -93,15 +99,15 @@ never silently substituted.
 Only observation-classified events (see `contracts.SPRINTCTL_RECORD_TYPE_CLASSES`)
 are appended to the normal durable outbox and, from there, into the
 cached projection -- authority commands (item status/title/assignee changes,
-claim mutations, sprint transitions) are never mirrored. This bounds what a
+reservation changes, sprint transitions) are never mirrored. This bounds what a
 guarded read can honestly reconstruct:
 
 | Read surface | Projection-backed content | Always backend-sourced |
 |---|---|---|
-| `item show` | The item's event/notes history (`events`), reconstructed from cached observation records filtered by `refs.work_item_id` | Item core fields (status, title, assignee, sprint), refs, claims, deps |
+| `item show` | The item's event/notes history (`events`), reconstructed from cached observation records filtered by `refs.work_item_id` | Item core fields (status, title, assignee, sprint), refs, reservations, deps |
 | `item list` | none | The full listing (requires materialized item-table state the cache does not have) |
 | `next-work` | none | Ready-item suggestions (requires item/dependency state) |
-| `usage --context` | none | Sprint summary, claims, ready/blocked/stale items, recent decisions |
+| `usage --context` | none | Sprint summary, reservations, ready/blocked/stale items, recent decisions |
 
 `item show` is therefore the one surface where `source` can read
 `"projection"`; the other three surfaces always disclose freshness (when the
@@ -112,7 +118,7 @@ backend-mode behavior. `item list --json` and `next-work --json` (without
 the `"projection"` key entirely; use `sprintctl projection-reads status --json`
 to check freshness for those two commands.
 
-Extending materialized coverage to item/sprint/claim state would require
+Extending materialized coverage to item/sprint/reservation state would require
 either mirroring authority-command effects into the cache (a write-path
 change explicitly out of this item's scope) or a separate read-model
 materializer outside `sprintctl/projection.py`'s existing ingest-envelope
