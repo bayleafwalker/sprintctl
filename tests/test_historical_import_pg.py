@@ -1427,7 +1427,7 @@ def _unsafe_definer_functions(conn):
     """Functions that run as their owner without naming pg_temp last in search_path."""
     unsafe = {}
     for row in conn.execute(
-        "SELECT p.oid::regprocedure::text AS name,p.proconfig FROM pg_proc p "
+        "SELECT n.nspname||'.'||p.proname AS name,p.proconfig FROM pg_proc p "
         "JOIN pg_namespace n ON n.oid=p.pronamespace "
         "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')"
     ):
@@ -1456,5 +1456,5 @@ def test_no_definer_function_in_any_schema_has_an_unsafe_search_path(estate):
                 f"SECURITY DEFINER {path} AS 'SELECT 1'"
             )
         assert set(_unsafe_definer_functions(conn)) == {
-            "work.none()", "work.bare()", "work.early()"
+            "work.none", "work.bare", "work.early"
         }
