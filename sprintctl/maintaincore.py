@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Callable
 
-from . import blockers, contracts, decisions, calc
+from . import blockers, contracts, decisions, dispatchcore, calc
 from datetime import datetime, timedelta
 
 
@@ -24,6 +24,8 @@ class CarryoverParticipant:
     list_blocking: Callable[[int], list[dict]]
     list_blocked_by: Callable[[int], list[dict]]
     add_dep: Callable[[int, int], int]
+    #: Dispatch holds that are still in force, from ``dispatchcore.active_holds``.
+    list_holds: Callable[[int], list[dict]]
     #: Copies the edges to other repositories and returns how many; SQLite has none.
     copy_remote_edges: Callable[[int, int], int] = lambda source, copy: 0
 
@@ -73,6 +75,9 @@ def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: i
                            "original_status": item["status"],
                            "waits_on_item_ids": waits_on, "blocks_item_ids": blocks,
                            **({"remote_edges_copied": remote_edges} if remote_edges else {})})
+    for hold in p.list_holds(item_id):
+        generic_event(target, dispatchcore.HOLD_EVENT_TYPE, work_item_id=new_id,
+                      payload=dispatchcore.carried_hold_payload(hold))
     decision = decisions.normalize_decision(
         "supersede", actor="maintain-carryover",
         rationale=f"carried over to sprint #{target} as item #{new_id}",

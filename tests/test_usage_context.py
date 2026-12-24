@@ -67,7 +67,7 @@ class TestUsageContext:
         data = json.loads(result.output)
         assert len(data["ready_items"]) == 1
         assert data["ready_items"][0]["title"] == "Ready Item"
-        assert data["next_action"]["kind"] == "start-ready-item"
+        assert data["next_action"]["kind"] == "document-ready-item"
 
     def test_context_json_has_blocked_items(self, runner, conn, active_sprint):
         iid = _add_item(conn, active_sprint["id"], "Blocked Item")

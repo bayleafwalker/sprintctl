@@ -77,10 +77,99 @@ keeps available suggestions but reports `graph_ready: false`,
 `dispatch_admissible: "unknown"` and `dispatch_reason: "member-unavailable"`.
 Member results retain their own graph and dispatch fields.
 
-The CLI's plain `next-work --json` output remains the suggestion list. Before
-dispatch, check the item's current restrictions, authority, operation support,
-basis and referenced artifacts. These graph reads do not implement the full
-contextual dispatch assessment tracked by sprintctl#2095.
+Those fields describe the graph of a repository or project. Read the assessment
+on each item to see whether it may be started.
+
+### What is known against each item
+
+Every item in `ready_items`, `dependency_waiting_items` and
+`waiting_on_other_repositories` carries:
+
+```json
+{
+  "graph_ready": true,
+  "dispatch_admissible": false,
+  "reasons": [
+    {"kind": "do-not-dispatch", "source": "event:812", "summary": "Wait for the cutover",
+     "blocks": [], "hold_id": "5f0c...", "set_by": "coordinator"}
+  ]
+}
+```
+
+An item is started by a claim (`work.lease.acquire-v1`, needs `work:claim`) or by
+a status change (`work.lifecycle.arbitrate`, needs `work:lifecycle`). `blocks`
+lists the operations that refuse because of the reason. An empty list means the
+reason is advice: nothing enforces it.
+
+`dispatch_admissible` is `false` when any reason is advice against starting, or
+when every operation you have the authority for is refused. Otherwise it is
+`"unknown"`, also when only one of two operations is refused; the refusal is then
+still listed. It is never `true`.
+
+| Kind | Reported when | Source | Blocks |
+| --- | --- | --- | --- |
+| `unresolved-dependency` | A blocker in the same repository is open, or was rejected or withdrawn | `item:<id>` | both |
+| `external-dependency` | A blocker in another repository is open, or was rejected or withdrawn | `project-dep:<id>` | both |
+| `external-dependency` | A dispatch hold of that kind is active | `event:<id>` | advice |
+| `do-not-dispatch` | A dispatch hold of that kind is active | `event:<id>` | advice |
+| `missing-governing-artifact` | The item, and any item it was carried over from, has neither a `doc` ref nor a decision note starting `No doc:` | `item:<id>` | advice |
+| `maintenance-active` | An exact-plan maintenance capability is active in the repository. Reservations are refused too | `store` | claim |
+| `work-awaiting-verification` | An outcome report on the item awaits its verifier | `item:<id>` | claim |
+| `verification-unsupported` | A Release of the item requires a verification that the authority does not enforce | `item:<id>` | claim |
+| `work-parked` | A failure report parked the item, and it was not released to pending since. Such an item is never in `ready_items` | `item:<id>` | claim |
+| `missing-authority` | The served caller has neither `work:lifecycle` nor `work:claim` | `caller` | both |
+| `dispatch-context-required` | Something is left that is not refused; the result is `"unknown"` | `store` | |
+
+A local SQLite store has no claims, so only blockers are refused there.
+
+These refusals are not reported. `work-not-found`, `work-settled`, `lease-held`,
+`not-found` and `invalid-transition` cannot happen to a pending item. `stale-basis`,
+`invalid-command`, `unsupported-command`, `repository-mismatch`, `actor-mismatch`
+and `validation-failed` depend on the command that is sent.
+
+Not checked, so never a reason: whether a named document exists, the intent and
+basis revision of the work, and anything written only in titles or notes. Unmet
+evidence obligations appear after acceptance, so they say nothing about starting.
+The answer is read without locks, so a claim can still be refused later.
+
+### The suggested next action
+
+`next-work --explain`, `usage --context`, `handoff` and `session resume` give the
+same next action for the same caller, and text output prints its reason. Stale
+reservations, active work without a reservation, blockers that can be resolved,
+blocked or stale items and active reservations come first. After those:
+
+1. `start-ready-item`: the first ready item that is not `false`.
+2. `document-ready-item`: the first ready item that lacks only a document. Add a
+   `doc` ref, or a decision note starting `No doc:`. A claim is not refused without
+   one.
+3. `resolve-blocker` or `no-action`: no ready item should be started now. The reason
+   names each ready item with the kinds that speak against it.
+
+`status` suggests reserving an item only when that item is this next action. When
+something else comes first, it lists the ready items without suggesting one.
+
+### Dispatch holds
+
+Record a gate that no dependency can express as a hold on the item:
+
+```bash
+sprintctl event add --sprint-id 17 --item-id 42 --type dispatch-hold \
+  --payload '{"action": "set", "kind": "do-not-dispatch", "summary": "Wait for the cutover"}'
+sprintctl event add --sprint-id 17 --item-id 42 --type dispatch-hold \
+  --payload '{"action": "clear", "hold_id": "<hold_id from the reason>", "summary": "Cutover done"}'
+```
+
+Add `--actor` for a local store. Text output does not show `hold_id`;
+use `--json`. The kinds are `do-not-dispatch` and
+`external-dependency`; `detail` is optional. Any identity that may add events can
+set or clear a hold, and `item show --json` keeps both events with their actors.
+A clear ends only the hold it names, so a hold set at the same moment stays. A
+done item takes no holds. Carryover copies active holds with their `hold_id`.
+
+A hold is advice to whoever dispatches. It does not refuse a reservation, a
+lease or a status change. Releases up to 0.34.0 list the events but do not
+report, check or carry over holds.
 
 ## Dependencies between repositories
 

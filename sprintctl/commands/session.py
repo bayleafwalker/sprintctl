@@ -28,6 +28,7 @@ from .. import commands as _commands
 from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
 from .. import contracts as _contracts
+from .. import dispatchcore as _dispatchcore
 from .. import db as _db
 from .. import reservation as _reservation
 from .. import reservation_policy as _reservation_policy
@@ -364,6 +365,37 @@ def _served_reservation_holders(config, sprint_id: int) -> dict[int, dict]:
     return _orientation.reserved_by(snapshot)
 
 
+def _echo_denials(ready) -> None:
+    for line in _dispatchcore.denial_lines(ready):
+        click.echo(f"  Not admissible for dispatch: {line}")
+
+
+def _served_project_explain(config, sprint_id, context, *, as_json: bool) -> None:
+    result = _run_served(
+        "project next-work --explain",
+        _served.project_next_work_explain,
+        config.served_profile,
+        sprint_id=sprint_id,
+        resolved_context=context,
+    )
+    if any(row.get("status") != "unavailable" and "next_work" not in row for row in result["repositories"]):
+        _served_operation_unavailable(
+            "project next-work --explain",
+            replacement="The server is older than this command: it sends no explanation per repository.",
+        )
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+    click.echo(f"Project {result['project_id']}")
+    for entry in result["repositories"]:
+        click.echo(f"\n=== {entry['origin_repo']} ===")
+        if entry.get("status") == "unavailable":
+            click.echo(f"  Unavailable: {entry['message']}")
+        else:
+            click.echo(_render_next_work_explained_text(entry["next_work"]))
+    click.echo(_render_resolved_context(context))
+
+
 def _echo_waiting_on_other_repositories(result) -> None:
     for row in result.get("waiting_on_other_repositories", ()):
         refs = ", ".join(
@@ -413,10 +445,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
         context = _resolved_context(config)
         if explain:
             if project_path is not None:
-                _served_operation_unavailable(
-                    "project next-work --explain",
-                    replacement="The project explain aggregate is not yet served.",
-                )
+                _served_project_explain(config, sprint_id, context, as_json=as_json)
+                return
             payload = _run_served(
                 "next-work --explain",
                 _served.read_next_work_explain,
@@ -461,6 +491,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(ready)
             _echo_waiting_on_other_repositories(result)
             click.echo(_render_resolved_context(context))
             return
@@ -503,6 +534,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(tagged_ready)
             _echo_waiting_on_other_repositories(entry)
         click.echo(_render_resolved_context(context))
         return
@@ -518,7 +550,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             s = _resolve_implicit_sprint(store, m=m)
             if s is None:
                 _orientation.no_active_sprint()
-        ready = m.get_ready_items(store, s["id"])
+        ready = _dispatchcore.assess(m, store, m.get_ready_items(store, s["id"]))
         payload = None
         # next-work suggestions require current item/dependency state, which
         # the cached projection never materializes (only observation events
@@ -529,7 +561,6 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             payload = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=s,
-                ready_items=ready,
                 now=datetime.now(timezone.utc),
                 m=m,
                 repo_id=(
@@ -581,6 +612,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(ready)
         if checkpoints:
             click.echo("")
             _echo_checkpointed_unacked_section(checkpoints)
@@ -592,7 +624,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
     ready_items: list[dict] = []
     repositories: list[dict] = []
     for repo_id, store, m, sprint_row in resolved:
-        ready = m.get_ready_items(store, sprint_row["id"])
+        ready = _dispatchcore.assess(m, store, m.get_ready_items(store, sprint_row["id"]))
         tagged_ready = [_with_origin(item, repo_id) for item in ready]
         ready_items.extend(tagged_ready)
         entry: dict = {
@@ -611,7 +643,6 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             detailed = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=sprint_row,
-                ready_items=ready,
                 now=now,
                 m=m,
                 repo_id=repo_id,
@@ -669,6 +700,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             )
         for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
             click.echo(f"  {line}")
+        _echo_denials(tagged_ready)
 
 
 @click.command("context-candidates")

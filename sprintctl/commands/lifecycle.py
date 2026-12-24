@@ -31,6 +31,7 @@ from .. import context_contract as _context_contract
 from .. import contracts as _contracts
 from .. import db as _db
 from .. import depcore as _depcore
+from .. import dispatchcore as _dispatchcore
 from .. import doctor as _doctor
 from .. import maintain as _maintain
 from .. import observations as _observations
@@ -519,19 +520,6 @@ def _summarize_event(event: dict) -> dict:
     }
 
 
-def _dependency_waiting_items(conn, sprint_id: int, *, m=None) -> list[dict]:
-    m = m or _db
-    return _depcore.waiting_items(
-        m.list_work_items(conn, sprint_id=sprint_id, status="pending"),
-        lambda ident: m.list_blockers(conn, ident),
-    )
-
-
-def _active_items_without_reservations(active_items: list[dict], active_reservations: list[dict]) -> list[dict]:
-    reserved_item_ids = {reservation["work_item_id"] for reservation in active_reservations}
-    return [item for item in active_items if item["id"] not in reserved_item_ids]
-
-
 def _format_ref_line(ref: dict) -> str:
     label = f"  {ref['label']}" if ref.get("label") else ""
     return f"[{ref['ref_type']}]  {ref['url']}{label}"
@@ -558,36 +546,17 @@ def _collect_next_work_explained_payload(
     *,
     conn,
     sprint: dict,
-    ready_items: list[dict],
     now: datetime,
     m=None,
     repo_id: str | None = None,
 ) -> dict:
     m = m or _db
-    dependency_waiting_items = _dependency_waiting_items(conn, sprint["id"], m=m)
-    active_reservations = m.list_reservations_by_sprint(conn, sprint["id"], active_only=True)
-    active_items = [
-        {"id": item["id"], "title": item["title"], "track": item["track_name"]}
-        for item in m.list_work_items(conn, sprint_id=sprint["id"], status="active")
-    ]
-    active_unreserved_items = _active_items_without_reservations(active_items, active_reservations)
-    conflicts = _derive_conflicts(
-        active_reservations=active_reservations,
-        active_unreserved_items=active_unreserved_items,
-        blocked_items=[],
-        stale_items=[],
-        dependency_waiting_items=dependency_waiting_items,
-        now=now,
-    )
-    next_action = _derive_next_action(
-        active_reservations=active_reservations,
-        active_unreserved_items=active_unreserved_items,
-        conflicts=conflicts,
-        ready_items=ready_items,
-        blocked_items=[],
-        stale_items=[],
-        dependency_waiting_items=dependency_waiting_items,
-    )
+    found = _context_contract.survey(conn, sprint, now, backend=m)
+    ready_items, dependency_waiting_items = found["ready_items"], found["waiting"]
+    active_reservations = found["active_reservations"]
+    active_unreserved_items = found["active_unreserved_items"]
+    conflicts = _context_contract.next_work_conflicts(found["conflicts"])
+    next_action = found["next_action"]
     recommended_commands = _recommended_commands_for_next_action(
         sprint_id=sprint["id"],
         next_action=next_action,
@@ -651,6 +620,13 @@ def _collect_next_work_explained_payload(
     }
 
 
+def _next_action_lines(action: dict) -> list[str]:
+    lines = [f"  [{action['kind']}]  {action['summary']}"]
+    if action.get("reason"):
+        lines.append(f"  Reason: {action['reason']}")
+    return lines
+
+
 def _render_next_work_explained_text(payload: dict) -> str:
     sprint = payload["sprint"]
     summary = payload["summary"]
@@ -697,6 +673,12 @@ def _render_next_work_explained_text(payload: dict) -> str:
     else:
         lines.append("  (none)")
     lines.append("")
+
+    denials = _dispatchcore.denial_lines(ready_items)
+    if denials:
+        lines.append(f"Ready but not admissible for dispatch ({len(denials)}):")
+        lines.extend(f"  {line}" for line in denials)
+        lines.append("")
 
     waiting_items = payload["dependency_waiting_items"]
     lines.append(f"Dependency waiting items ({len(waiting_items)}):")
@@ -771,7 +753,7 @@ def _render_next_work_explained_text(payload: dict) -> str:
 
     next_action = payload["next_action"]
     lines.append("Next action:")
-    lines.append(f"  [{next_action['kind']}]  {next_action['summary']}")
+    lines.extend(_next_action_lines(next_action))
     lines.append("")
 
     commands = payload.get("recommended_commands", [])
@@ -789,11 +771,9 @@ def _collect_session_resume_payload(*, conn, sprint: dict, now: datetime, m=None
     context = _collect_context_contract(conn, sprint, now, m=m)
     current_runtime_session_id = _detect_runtime_session_id(None)
     current_instance_id = os.environ.get("SPRINTCTL_INSTANCE_ID")
-    ready_items = m.get_ready_items(conn, sprint["id"])
     next_work = _collect_next_work_explained_payload(
         conn=conn,
         sprint=sprint,
-        ready_items=ready_items,
         now=now,
         m=m,
     )
@@ -866,7 +846,7 @@ def _render_session_resume_text(payload: dict) -> str:
 
     lines.append("")
     lines.append("Next action:")
-    lines.append(f"  [{next_action['kind']}]  {next_action['summary']}")
+    lines.extend(_next_action_lines(next_action))
     lines.append("")
     lines.append("Git context:")
 
@@ -910,156 +890,6 @@ def _render_session_resume_text(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def _derive_conflicts(
-    *,
-    active_reservations: list[dict],
-    active_unreserved_items: list[dict],
-    blocked_items: list[dict],
-    stale_items: list[dict],
-    dependency_waiting_items: list[dict],
-    now: datetime,
-) -> list[dict]:
-    conflicts: list[dict] = []
-
-    stale_reservations = [reservation for reservation in active_reservations if reservation.get("stale")]
-    if stale_reservations:
-        conflicts.append(
-            {
-                "kind": "stale-reservation",
-                "severity": "warning",
-                "summary": _context_contract._stale_summary(stale_reservations),
-                "reservation_ids": [reservation["id"] for reservation in stale_reservations],
-                "item_ids": [reservation["work_item_id"] for reservation in stale_reservations],
-            }
-        )
-
-    if active_unreserved_items:
-        conflicts.append(
-            {
-                "kind": "unreserved-active-work",
-                "reason_code": "active-item-without-reservation",
-                "severity": "warning",
-                "summary": (
-                    f"{len(active_unreserved_items)} active item(s) have no reservation "
-                    "and need resume, reassignment, or status triage."
-                ),
-                "item_ids": [item["id"] for item in active_unreserved_items],
-            }
-        )
-
-    dependency_waiting_items = _depcore.resumable(dependency_waiting_items)
-    if dependency_waiting_items:
-        conflicts.append(
-            {
-                "kind": "dependency-blocked",
-                "severity": "warning",
-                "summary": (
-                    f"{len(dependency_waiting_items)} pending item(s) are waiting on unresolved blockers."
-                ),
-                "item_ids": [item["id"] for item in dependency_waiting_items],
-                **_depcore.blocker_fields(dependency_waiting_items),
-            }
-        )
-
-    if blocked_items:
-        conflicts.append(
-            {
-                "kind": "blocked-work",
-                "severity": "warning",
-                "summary": f"{len(blocked_items)} item(s) are explicitly blocked and need triage.",
-                "item_ids": [item["id"] for item in blocked_items],
-            }
-        )
-
-    if stale_items:
-        conflicts.append(
-            {
-                "kind": "stale-work",
-                "severity": "warning",
-                "summary": f"{len(stale_items)} item(s) are stale and may be drifting out of date.",
-                "item_ids": [item["id"] for item in stale_items],
-            }
-        )
-
-    return conflicts
-
-
-def _derive_next_action(
-    *,
-    active_reservations: list[dict],
-    active_unreserved_items: list[dict],
-    conflicts: list[dict],
-    ready_items: list[dict],
-    blocked_items: list[dict],
-    stale_items: list[dict],
-    dependency_waiting_items: list[dict],
-) -> dict:
-    if conflicts:
-        first = conflicts[0]
-        if first["kind"] == "stale-reservation":
-            return {
-                "kind": "review-stale-reservation",
-                "summary": "Review or reassign the stale reservation.",
-                "reservation_id": first["reservation_ids"][0],
-                "item_id": first["item_ids"][0],
-                "reason": first["summary"],
-            }
-        if first["kind"] == "unreserved-active-work":
-            item = active_unreserved_items[0]
-            return {
-                "kind": "resume-unreserved-active-item",
-                "summary": f"Resume or triage active item #{item['id']} because it has no reservation.",
-                "item_id": item["id"],
-                "reason": first["summary"],
-            }
-        if first["kind"] == "dependency-blocked":
-            return _depcore.unblock_action(dependency_waiting_items, first["summary"])
-        if first["kind"] == "blocked-work":
-            item = blocked_items[0]
-            return {
-                "kind": "triage-blocked-item",
-                "summary": f"Triage blocked item #{item['id']} before pulling new work.",
-                "item_id": item["id"],
-                "reason": first["summary"],
-            }
-        if first["kind"] == "stale-work":
-            item = stale_items[0]
-            return {
-                "kind": "refresh-stale-item",
-                "summary": f"Refresh stale item #{item['id']} before it drifts further.",
-                "item_id": item["id"],
-                "reason": first["summary"],
-            }
-
-    if active_reservations:
-        reservation = active_reservations[0]
-        return {
-            "kind": "inspect-active-reservation",
-            "summary": f"Inspect reserved item #{reservation['work_item_id']} before starting new work.",
-            "reservation_id": reservation["id"],
-            "item_id": reservation["work_item_id"],
-            "reason": "Active reserved work already exists in this sprint.",
-        }
-
-    if ready_items:
-        item = ready_items[0]
-        return {
-            "kind": "start-ready-item",
-            "summary": f"Start ready item #{item['id']} because it is unblocked and no active reservations are open.",
-            "item_id": item["id"],
-            "reason": "Ready work is available now.",
-        }
-
-    if dependency_waiting_items:
-        return _depcore.resolve_blocker_action(dependency_waiting_items)
-
-    return {
-        "kind": "no-action",
-        "summary": "No immediate action is suggested from current sprint state.",
-        "reason": "There is no ready, active, blocked, or stale work to prioritize.",
-    }
-
-
 def _recommended_commands_for_next_action(
     *, sprint_id: int, next_action: dict, repo_id: str | None = None
 ) -> list[str]:
@@ -1086,6 +916,9 @@ def _recommended_commands_for_next_action(
         if reservation_id is not None:
             commands.append(f"sprintctl reservation show --id {reservation_id} --json")
         return commands
+
+    if kind == "document-ready-item":
+        return _dispatchcore.document_commands(item_ref(item_id))
 
     if kind in {"resume-unreserved-active-item", "start-ready-item"}:
         commands = []
@@ -1247,7 +1080,7 @@ def _render_context_text(snapshot: dict) -> str:
 
     next_action = snapshot["next_action"]
     lines.append("Next action:")
-    lines.append(f"  [{next_action['kind']}]  {next_action['summary']}")
+    lines.extend(_next_action_lines(next_action))
     command = _orientation.next_action_command(next_action)
     if command:
         lines.append(f"  next: {command}")
@@ -1612,7 +1445,7 @@ def _render_handoff_text(bundle: dict) -> str:
         lines.append("")
 
     lines.append("NEXT ACTION:")
-    lines.append(f"  [{next_action['kind']}]  {next_action['summary']}")
+    lines.extend(_next_action_lines(next_action))
     lines.append("")
 
     lines.append("SHUTDOWN PROTOCOL:")
