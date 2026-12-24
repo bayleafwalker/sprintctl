@@ -1465,3 +1465,26 @@ def test_no_definer_function_in_any_schema_has_an_unsafe_search_path(estate):
         assert set(_unsafe_definer_functions(conn)) == {
             "work.none", "work.bare", "work.early", "work.twice", "work.quoted"
         }
+
+
+def test_rows_that_look_imported_stop_the_upgrade_before_schema_36(estate, monkeypatch):
+    """There is no downgrade, so the refusal must come before the ledger moves."""
+    _, connect, _ = estate
+    monkeypatch.delenv(schema.IMPORT_ROLE_ENV)
+    monkeypatch.delenv(schema.RUNTIME_ROLE_ENV)
+    with connect("migration") as conn:
+        conn.execute("DROP SCHEMA work_evidence")
+    migrate(estate, 35)
+    run = registered_run(estate)
+    with connect("runtime") as conn:
+        # Releases up to schema 35 accept any kind.
+        conn.execute(
+            "INSERT INTO work.evidence_item(repo_id,run_id,item_id,idempotency_key,"
+            "request_digest,chain_seq,kind,ref,digest,collector,validity) VALUES("
+            "'fixture-target',%s,'x','look-alike',repeat('a',64),0,'historical-source/v1',"
+            "'r','sha256:'||repeat('a',64),'historical-import','{}')", (run,)
+        )
+    before = work_rows(connect)
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="without its storage"):
+        migrate(estate)
+    assert version(estate) == 35 and work_rows(connect) == before
