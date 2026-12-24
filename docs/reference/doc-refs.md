@@ -69,7 +69,7 @@ Status rules:
   them are execution history.
 
 The frontmatter `status` is editorial authority, not execution state. Item
-status, claims, and completion remain in sprintctl. Do not maintain a second
+status, reservations, and completion remain in sprintctl. Do not maintain a second
 pending/active/done field by hand in the document body.
 
 ## Attaching a doc ref to an item
@@ -106,7 +106,7 @@ sprintctl item ref add \
 
 The path and SHA together identify the exact bytes (`git show
 <sha>:docs/plans/my-feature-plan.md`). Keep the identity-only shaping ref as
-history or remove it explicitly; do not mutate a ref behind an active claim.
+history or remove it explicitly; do not mutate a ref behind an active reservation.
 If scope moves to a newer revision, attach that revision and record the change
 as an item decision.
 
@@ -130,7 +130,7 @@ surfaces render them:
 
 ## Reading a doc ref as an agent
 
-When you claim an item and its ref points at a repo doc:
+When you reserve an item and its ref points at a repo doc:
 
 1. Read the doc **before** writing code. The per-task What/Where/How/Done-when
    in the doc is the scope; the item title is just the handle.

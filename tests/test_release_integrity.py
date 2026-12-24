@@ -75,15 +75,16 @@ class TestReleaseIntegrity:
         and minor 0.34.0 stops work that depends on a withdrawn or rejected item
         while preserving the schema35
         owner and 32-through-35 runtime compatibility contract. Unreleased source
-        adds schema36 historical import storage and accepts 32 through 36."""
+        adds schema36 historical import storage and schema37 dependencies between
+        repositories, schema38 maintenance decision instants, and accepts 32 through 38."""
         from sprintctl import pg_migrations
 
         with (ROOT / "pyproject.toml").open("rb") as fh:
             pyproject = tomllib.load(fh)
         assert pyproject["project"]["version"] == __version__ == "0.34.0"
-        assert pyproject["tool"]["sprintctl"]["remote-schema-version"] == 36
+        assert pyproject["tool"]["sprintctl"]["remote-schema-version"] == 38
         assert pg_migrations.MINIMUM_SCHEMA_VERSION == 32
-        assert pg_migrations.CURRENT_SCHEMA_VERSION == 36
+        assert pg_migrations.CURRENT_SCHEMA_VERSION == 38
 
     def test_release_contract_names_this_version(self):
         """The tag workflow validates the wheel against RELEASE_VERSION; a

@@ -2,8 +2,9 @@
 
 One rule for every reader and writer in both backends: readiness reports,
 activation, claims, outcome reports and completion assessment. Rows are those
-of ``depcore.list_deps_blocking``. This module reads nothing and decides no
-item's status.
+of ``depcore.list_deps_blocking``; on PostgreSQL ``project_deps.list_blockers``
+adds the edges from other repositories. This module reads nothing and decides
+no item's status.
 """
 
 from __future__ import annotations
@@ -38,6 +39,11 @@ def is_unresolved(blocker: Mapping) -> bool:
     return blocker["blocker_status"] != "done" or is_abandoned(blocker)
 
 
+def is_remote(blocker: Mapping) -> bool:
+    """True for a blocker in another repository; its ``item_id`` is not local."""
+    return "blocker_repo_id" in blocker
+
+
 def reports_resolution(blocker: Mapping) -> bool:
     """False for a done blocker read from an owner older than the stop rule."""
     return blocker["blocker_status"] != "done" or "blocker_resolution" in blocker
@@ -53,15 +59,31 @@ def _and_more(total: int) -> str:
     return f" and {total - NAMED_BLOCKERS} more" if total > NAMED_BLOCKERS else ""
 
 
-def blocker_ids(blockers: Iterable[Mapping]) -> str:
-    """The blockers' item ids for a message, naming a few and counting the rest."""
-    ids = [int(b["item_id"]) for b in blockers]
-    return f"{ids[:NAMED_BLOCKERS]}{_and_more(len(ids))}"
+def blocker_ids(blockers: Iterable[Mapping], *, name_visible: bool = False) -> str:
+    """The blockers' item ids for a message, naming a few and counting the rest.
+
+    A refusal can be stored and read by others, so blockers in other
+    repositories are only counted. ``name_visible`` also names those the caller
+    may read, for a refusal that is given once and not kept.
+    """
+    blockers = list(blockers)
+    ids = [int(b["item_id"]) for b in blockers if not is_remote(b)]
+    remote = [b for b in blockers if is_remote(b)]
+    named = [b for b in remote if name_visible and b["blocker_repo_id"] is not None][:NAMED_BLOCKERS]
+    parts = [f"{ids[:NAMED_BLOCKERS]}{_and_more(len(ids))}"] if ids or not remote else []
+    if named:
+        parts.append(", ".join(f"{b['blocker_repo_id']}#{b['item_id']}" for b in named))
+    if len(remote) > len(named):
+        parts.append(
+            f"{len(remote) - len(named)}{' more' if named else ''} in other repositories "
+            f"(sprintctl item dep list --id {remote[0]['blocked_item_id']})"
+        )
+    return " and ".join(parts)
 
 
 def abandoned_reason(blockers: Iterable[Mapping]) -> str:
     """Name the first abandoned blockers and how to continue, or return ``""``."""
-    abandoned = [b for b in blockers if is_abandoned(b)]
+    abandoned = [b for b in blockers if is_abandoned(b) and not is_remote(b)]
     if not abandoned:
         return ""
     named = abandoned[:NAMED_BLOCKERS]

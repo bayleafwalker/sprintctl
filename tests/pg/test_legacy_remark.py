@@ -155,6 +155,7 @@ class TestSchema16Migration:
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
                 pg_migrations.migrate_schema(store)
             with conn.cursor() as cur:
+                cur.execute("DROP TABLE project_dep")
                 cur.execute("UPDATE schema_version SET version = 15")
             conn.commit()
             _s, _t, item_id = _legacy_item(store, "done")

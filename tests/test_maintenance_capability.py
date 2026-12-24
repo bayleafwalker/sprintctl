@@ -496,3 +496,107 @@ def test_caller_time_and_database_decision_time_are_independently_observable(sto
     # which is precisely the separation this change establishes.
     recorded = datetime.fromisoformat(receipt["created_at"].replace("Z", "+00:00"))
     assert abs((datetime.now(timezone.utc) - recorded).total_seconds()) > 3600
+
+
+# ---------------------------------------------------------------------------
+# sprintctl#2098: the receipt records the database instant that decided it.
+# ---------------------------------------------------------------------------
+
+
+def _decided(conn):
+    return {
+        row["action"]: row["decided_at"]
+        for row in conn.execute("SELECT action, decided_at FROM maintenance_capability_receipt")
+    }
+
+
+def test_receipt_records_the_exact_instant_that_decided(store, monkeypatch):
+    base = datetime.now(timezone.utc).replace(microsecond=123000)
+    ticks = [base + timedelta(milliseconds=n) for n in range(3)]
+    clock = iter(ticks)
+    monkeypatch.setattr(store, "_decision_time", lambda: next(clock))
+    attested = _attested(store)
+    active = _activate(store, attested, at=AT)
+    expected = [t.isoformat(timespec="microseconds").replace("+00:00", "Z") for t in ticks]
+    assert _decided(store.conn) == dict(zip(("prepare", "attest", "activate"), expected))
+    assert (attested["decided_at"], active["decided_at"]) == (expected[1], expected[2])
+    # Audit time keeps its meaning.
+    assert {row["created_at"] for row in _receipts(store)} == {AT}
+
+
+def test_expired_receipt_records_an_instant_at_or_after_expiry(store, monkeypatch):
+    value = shifted_envelope(timedelta(hours=-3))
+    result = _activate(store, _attested_before_expiry(store, value, monkeypatch), at=AT)
+    assert result["outcome"] == "expired"
+    recorded = datetime.fromisoformat(_decided(store.conn)["activate"].replace("Z", "+00:00"))
+    assert recorded >= datetime.fromisoformat(value["window"]["expires_at"].replace("Z", "+00:00"))
+
+
+def test_transition_replay_returns_the_original_instant(store, monkeypatch):
+    prepared = prepare(store)
+    arguments = dict(
+        capability_id=CAPABILITY_ID, request_id=str(uuid4()), action="attest",
+        expected_revision=prepared["revision"], actor="operator", effect_ref="sha256:" + "0" * 64,
+    )
+    original = store.transition(**arguments, at=AT)
+    later = datetime.now(timezone.utc) + timedelta(days=2)
+    monkeypatch.setattr(store, "_decision_time", lambda: later)
+    assert store.transition(**arguments, at="2099-01-01T00:00:00Z") == {**original, "duplicate": True}
+    assert original["decided_at"] is not None
+
+
+def test_failure_between_state_and_receipt_leaves_neither(store, monkeypatch):
+    prepared = prepare(store)
+
+    def fail(*_args):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(store, "_receipt", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        transition(store, prepared, "attest")
+    assert store.get(CAPABILITY_ID)["state"] == "prepared"
+    assert set(_decided(store.conn)) == {"prepare"}
+
+
+def test_upgrade_keeps_earlier_receipts_unknown_and_immutable(tmp_path):
+    conn = db.get_connection(tmp_path / "upgrade.db")
+    try:
+        # The previous release's database: every migration but the last.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(db, "_migration_26", lambda _conn: None)
+            db.init_db(conn)
+        conn.execute("UPDATE schema_version SET version = 25")
+        conn.commit()
+        before = SQLiteMaintenanceCapabilityStore(conn)
+        frozen_envelope = envelope()
+        request_id = str(uuid4())
+        with pytest.MonkeyPatch.context() as patch:
+            def previous_receipt(*args):
+                conn.execute(
+                    "INSERT INTO maintenance_capability_receipt (capability_id, request_id, action, "
+                    "outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, "
+                    "audit_bundle_json, request_digest, actor, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args[:14],
+                )
+                return None
+            patch.setattr(before, "_receipt", previous_receipt)
+            arguments = dict(capability_id=CAPABILITY_ID, request_id=request_id,
+                             envelope=frozen_envelope, actor="operator", at=AT)
+            prepared = before.prepare(**arguments)
+        old_row = dict(conn.execute("SELECT * FROM maintenance_capability_receipt").fetchone())
+        assert "decided_at" not in old_row
+
+        db.init_db(conn)
+        db.init_db(conn)
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
+        store = SQLiteMaintenanceCapabilityStore(conn)
+        assert dict(conn.execute("SELECT * FROM maintenance_capability_receipt").fetchone()) == {
+            **old_row, "decided_at": None}
+        assert store.prepare(**arguments) == {**prepared, "decided_at": None, "duplicate": True}
+        assert transition(store, prepared, "attest")["decided_at"] == _decided(conn)["attest"] is not None
+        with pytest.raises(Exception, match="immutable"):
+            conn.execute("UPDATE maintenance_capability_receipt SET decided_at = created_at")
+        conn.rollback()
+        assert _decided(conn)["prepare"] is None
+    finally:
+        conn.close()

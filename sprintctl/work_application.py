@@ -545,8 +545,13 @@ class WorkApplication:
             ),
         }
 
-    def _scoped_for(self, repo_id: str) -> WorkApplication:
+    def _scoped_for(
+        self, repo_id: str, reads_repo: Callable[[str], bool] | None = None
+    ) -> WorkApplication:
         """Return a copy of this application bound to ``repo_id`` for one call.
+
+        ``reads_repo`` is the calling identity's repository check; the scoped
+        store uses it to decide what to show of blockers in other repositories.
 
         The underlying connection (``store.conn``) is shared, unchanged from
         today's single-tenant behavior; only the repository scope is
@@ -566,6 +571,8 @@ class WorkApplication:
         store = self.store
         if is_dataclass(store) and any(field.name == "repo_id" for field in fields(store)):
             scoped_store = replace(store, repo_id=repo_id)
+            if hasattr(scoped_store, "reads_repo"):
+                scoped_store.reads_repo = reads_repo
             return replace(
                 self,
                 repo_id=repo_id,
@@ -781,7 +788,9 @@ class WorkApplication:
                 "run invocation receipts require the compatible PostgreSQL schema 23 owner",
                 503,
             )
-        target = self._scoped_for(requested_repo_id)
+        target = self._scoped_for(
+            requested_repo_id, getattr(context.identity, "authorizes_repo", None)
+        )
         handlers = {
             "work.identity.current": target._identity_current,
             "work.read.sprints": target._read_sprints,
@@ -1023,6 +1032,8 @@ class WorkApplication:
             "deps": {
                 "blocked_by": self.backend.list_deps_blocking(self.store, item_id),
                 "blocks": self.backend.list_deps_blocked_by(self.store, item_id),
+                # Edges to other repositories, when the authority stores them.
+                **getattr(self.backend, "remote_deps", lambda *_: {})(self.store, item_id),
             },
         }
 
@@ -1059,14 +1070,13 @@ class WorkApplication:
             "state": "ok",
         }
 
-    def _public_unresolved_blockers(self, item_id: int) -> list[int]:
-        """Work ids of unresolved dependencies, from the dep rows only.
+    def _public_unresolved_blockers(self, item_id: int) -> list[dict[str, Any]]:
+        """Unresolved dependency rows, never description text.
 
         Same rule as :func:`get_ready_items` (:func:`depcore.is_unresolved`).
         """
         return [
-            int(dep["item_id"])
-            for dep in self.backend.list_deps_blocking(self.store, item_id)
+            dep for dep in self.backend.list_blockers(self.store, item_id)
             if _blockers.is_unresolved(dep)
         ]
 
@@ -1134,7 +1144,10 @@ class WorkApplication:
                 **self._public_list_fields(item, bool(blocked_by)),
                 "created_at": item["created_at"],
                 "resolution": item.get("resolution"),
-                "blocked_by": blocked_by,
+                # A blocker in another repository counts for ``blocked`` only.
+                "blocked_by": [
+                    int(dep["item_id"]) for dep in blocked_by if not _blockers.is_remote(dep)
+                ],
             },
         }
 
@@ -1377,6 +1390,17 @@ class WorkApplication:
         }
         return {"repo_id": self.repo_id, "capability": capability}
 
+    def _maintenance_effect_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Project a lifecycle effect onto its published, closed result schema.
+
+        The receipt's database decision instant stays owner-side evidence:
+        the published result contracts do not declare it.
+        """
+        return {
+            "repo_id": self.repo_id,
+            **{key: value for key, value in result.items() if key != "decided_at"},
+        }
+
     def _maintenance_prepare(
         self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
@@ -1400,7 +1424,7 @@ class WorkApplication:
             actor=context.identity.actor,
             at=self._maintenance_now(),
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def _maintenance_transition(
         self, arguments: dict[str, Any], context: InvocationContext
@@ -1419,7 +1443,7 @@ class WorkApplication:
             effect_ref=arguments.get("effect_ref"),
             reconciliation=arguments.get("reconciliation"),
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def _maintenance_resource_prepare(
         self, arguments: dict[str, Any], context: InvocationContext
@@ -1436,7 +1460,7 @@ class WorkApplication:
             envelope=envelope, actor=context.identity.actor,
             at=self._maintenance_now(), resource=True,
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def maintenance_resource_reference(self, result: dict[str, Any]) -> dict[str, Any]:
         """Owner decoder registered at Vuoro's service composition boundary."""
@@ -3285,6 +3309,9 @@ class WorkApplication:
             # Committed first, refused second: the report stays on the item
             # as evidence (a replay of this key refuses the same way).
             detail = report.get("detail") or report["reason_code"]
+            if report["reason_code"] == "work-blocked":
+                # The kept report only counts blockers in other repositories.
+                detail += self._readable_blockers(report["item_id"])
             raise ApplicationRejection(
                 report["reason_code"],
                 f"{detail}; the outcome was retained as evidence "
@@ -4162,7 +4189,13 @@ class WorkApplication:
         sprint = self._resolve_sprint(sprint_id, prefer_backlog=prefer_backlog)
         ready = self.backend.get_ready_items(self.store, sprint["id"])
         graph_ready = bool(ready)
+        remote = [
+            {key: row[key] for key in ("id", "title", "unresolved_remote_blockers")}
+            for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
+            if "unresolved_remote_blockers" in row
+        ]
         return {
+            **({"waiting_on_other_repositories": remote} if remote else {}),
             "repo_id": self.repo_id,
             "sprint": sprint,
             "ready_items": ready,
@@ -4221,7 +4254,19 @@ class WorkApplication:
     def _lifecycle_arbitrate(
         self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        return self._arbitrate_one(arguments, context, LIFECYCLE_COMMAND_TYPES)
+        result = self._arbitrate_one(arguments, context, LIFECYCLE_COMMAND_TYPES)
+        if result.get("reason_code") == "unresolved-dependencies":
+            # The stored refusal only counts blockers in other repositories.
+            # Name the ones this caller may read in this answer alone.
+            item_id = self.backend.item_id_of(
+                self.store, arguments["record"]["payload"]["refs"]["aggregate_uuid"]
+            )
+            result["reason_detail"] += self._readable_blockers(item_id)
+        return result
+
+    def _readable_blockers(self, item_id: int | None) -> str:
+        refs = [] if item_id is None else self.backend.visible_blocker_refs(self.store, item_id)
+        return f": {', '.join(refs[:_blockers.NAMED_BLOCKERS])}" if refs else ""
 
     def _arbitrate_one(
         self,

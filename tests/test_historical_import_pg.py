@@ -317,7 +317,7 @@ def test_canonical_preconditions_rollback_and_exact_catalog(estate, monkeypatch)
     assert version(estate) == 35
     with connect("migration") as conn:
         conn.execute("DROP TABLE work_evidence.foreign_fixture")
-    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == [36, 37, 38]
     assert migrate(estate)["applied_versions"] == []
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
         migrate(estate, 35)
@@ -365,7 +365,7 @@ def test_canonical_preconditions_rollback_and_exact_catalog(estate, monkeypatch)
 
 def test_manifest_owned_transaction_chain_replay_and_runtime_denials(estate):
     roles, connect, login = estate
-    assert migrate(estate)["to_version"] == 36
+    assert migrate(estate)["to_version"] == 38
     rows = materials()
     run = registered_run(estate)
     ordinary = registered_run(estate)
@@ -981,7 +981,7 @@ def test_full_composed_compatibility_failure_rolls_back_ddl_and_ledger(
             == 0
         )
     monkeypatch.setattr(pg_migrations, "compatibility_handshake", original)
-    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == [36, 37, 38]
 
 
 def test_exact_material_cannot_mint_a_second_chain_item_across_manifests(estate):
@@ -1107,7 +1107,7 @@ def test_offline_reviewed_selection_receipt_reconciliation(estate):
 
 
 def work_rows(connect):
-    """Every row of every Work table except the ledger, as stored."""
+    """Every row of every Work table except the ledger and schema 37, as stored."""
     from psycopg import sql
 
     with connect("migration") as conn:
@@ -1115,7 +1115,7 @@ def work_rows(connect):
             row["relname"]
             for row in conn.execute(
                 "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
-                "WHERE n.nspname='work' AND c.relkind='r' AND c.relname<>'schema_version' ORDER BY 1"
+                "WHERE n.nspname='work' AND c.relkind='r' AND c.relname NOT IN ('schema_version','project_dep') ORDER BY 1"
             )
         ]
         return {
@@ -1156,7 +1156,7 @@ def test_populated_upgrade_without_provisioning_then_later_install(estate, monke
     with connect("migration") as conn:
         conn.execute("DROP SCHEMA work_evidence")
 
-    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == [36, 37, 38]
     assert migrate(estate)["applied_versions"] == []
     assert work_rows(connect) == before
     with connect("runtime") as conn:
@@ -1192,7 +1192,7 @@ def test_populated_upgrade_with_storage_keeps_every_existing_row(estate):
     migrate(estate, 35)
     append_ordinary(connect, registered_run(estate))
     before = work_rows(connect)
-    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == [36, 37, 38]
     assert work_rows(connect) == before
 
 
@@ -1270,7 +1270,7 @@ def test_interrupted_migration_leaves_schema35(estate):
         conn.execute("SELECT 1")
     conn.close()
     assert version(estate) == 35
-    assert migrate(estate)["applied_versions"] == [36]
+    assert migrate(estate)["applied_versions"] == [36, 37, 38]
 
 
 def test_concurrent_import_of_one_material_through_two_manifests(estate):

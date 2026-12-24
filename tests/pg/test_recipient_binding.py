@@ -695,6 +695,9 @@ def test_schema32_remains_compatible_but_private_delivery_fails_closed(case):
         cur.execute("DROP TABLE operator_request_delivery_key")
         cur.execute("DROP TABLE operator_request_delivery")
         cur.execute("DROP FUNCTION sprintctl_request_delivery_append_only()")
+        cur.execute("DROP TABLE project_dep")
+        # Schema 38 added this column; a schema 32 database does not have it.
+        cur.execute("ALTER TABLE maintenance_capability_receipt DROP COLUMN decided_at")
         cur.execute("UPDATE schema_version SET version=32")
         handshake = pg_migrations.compatibility_handshake(store)
         assert handshake["compatible"] and handshake["remote_schema"]["actual"] == 32
@@ -1270,6 +1273,7 @@ def test_migration_fingerprint_and_rollback(case, monkeypatch):
         cur.execute('DROP TABLE operator_request_delivery')
         cur.execute('DROP FUNCTION sprintctl_request_delivery_append_only()')
         cur.execute('DROP TABLE operator_request_recipient_binding')
+        cur.execute("DROP TABLE project_dep")
         cur.execute('UPDATE schema_version SET version=31')
     original = schema.install
     def fail(cur):
@@ -1283,7 +1287,7 @@ def test_migration_fingerprint_and_rollback(case, monkeypatch):
         assert cur.fetchone() == {'version': 31, 'relation': None}
     store.conn.rollback()
     monkeypatch.setattr(schema, 'install', original)
-    assert pg_migrations.migrate_schema(store)['applied_versions'] == [32, 33, 34, 35, 36]
+    assert pg_migrations.migrate_schema(store)['applied_versions'] == [32, 33, 34, 35, 36, 37, 38]
     assert pg_migrations.migrate_schema(store)['applied_versions'] == []
     with store.conn.transaction(), store.conn.cursor() as cur:
         cur.execute('ALTER TABLE operator_request_recipient_binding ADD COLUMN drift integer')
@@ -1513,6 +1517,7 @@ def test_collision_preserves_foreign_relation(case):
         cur.execute('DROP TABLE operator_request_recipient_binding')
         cur.execute('CREATE TABLE operator_request_recipient_binding (foreign_value integer)')
         cur.execute('INSERT INTO operator_request_recipient_binding VALUES (42)')
+        cur.execute("DROP TABLE project_dep")
         cur.execute('UPDATE schema_version SET version=31')
     for _ in range(2):
         with pytest.raises(pg_migrations.RemoteSchemaMigrationError):
