@@ -103,8 +103,10 @@ and `item show` lists both directions under `remote_blocked_by` and
 
 What you may name and see:
 
-- Adding or removing needs the lifecycle authority and access to both
-  repositories. Listing the whole project needs access to every member; listing
+- Adding needs the lifecycle authority and access to both repositories. Removing
+  needs the lifecycle authority and access to the waiting item's repository,
+  which owns the dependency. If you may not read the blocker's repository, the
+  answer does not name the blocker. Listing the whole project needs access to every member; listing
   one item needs access to that item's repository.
   Vuoro currently admits only an identity with access to every member to any
   project operation.
@@ -113,19 +115,34 @@ What you may name and see:
 - If you may not read the blocker's repository, the item is still held. You see
   that something in a repository you cannot read blocks it and whether that is
   resolved, but no repository, item, title or outcome.
+- A refused claim, start, outcome report or acceptance names the blockers you may
+  read and counts the others. Refusals that are kept, for lifecycle commands and
+  outcome reports, only store the count; the names are added to each answer.
+- A `dependency-cycle` refusal can tell you that the blocker already waits on the
+  other item through a repository you cannot read. It does not name the path.
 
 A repeated add of an existing dependency returns it. Removing one keeps its row
 as history and records `project-dep-removed` on the waiting item; adding it again
 makes a new dependency with a new ID. A dependency that would close a cycle
 through more than one repository is refused. When a blocker's repository leaves
-the project the dependency still holds, and can still be removed.
+the project the dependency still holds. Anyone who may write to the waiting item's
+repository can remove it, also when that repository has left the project or the
+dependency was added in another project. `item show` gives its ID.
 
 Limits:
 
 - A local SQLite store holds one repository. `--project` is refused there.
 - Whether a blocker in another repository is itself stopped is not worked out;
   the item is reported as waiting with an unknown stop state.
-- Work archives and NDJSON exports do not contain these dependencies.
+- Copies of a repository leave these dependencies out, so an item they held is
+  ready in the copy. `db recover-from-remote` and `remote-backfill` print how many
+  were left out. A work archive has the count in `omitted_project_dependencies`,
+  only when it is not zero, and restoring it returns the count. Releases without
+  schema 37 refuse an archive with that field.
+- Replacing a repository's rows (`--replace`) is refused with
+  `project-dependencies-active` while an active dependency names one of its items,
+  waiting or blocking. Remove those dependencies first. The replacement deletes the
+  history rows of dependencies already removed.
 - A repository of another PostgreSQL authority cannot be named.
 
 ## Backend boundary

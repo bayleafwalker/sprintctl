@@ -59,19 +59,23 @@ def _and_more(total: int) -> str:
     return f" and {total - NAMED_BLOCKERS} more" if total > NAMED_BLOCKERS else ""
 
 
-def blocker_ids(blockers: Iterable[Mapping]) -> str:
+def blocker_ids(blockers: Iterable[Mapping], *, name_visible: bool = False) -> str:
     """The blockers' item ids for a message, naming a few and counting the rest.
 
-    A refusal can be stored and read by others, so it only counts blockers in
-    other repositories. The command it names shows what the reader may see.
+    A refusal can be stored and read by others, so blockers in other
+    repositories are only counted. ``name_visible`` also names those the caller
+    may read, for a refusal that is given once and not kept.
     """
     blockers = list(blockers)
     ids = [int(b["item_id"]) for b in blockers if not is_remote(b)]
     remote = [b for b in blockers if is_remote(b)]
+    named = [b for b in remote if name_visible and b["blocker_repo_id"] is not None][:NAMED_BLOCKERS]
     parts = [f"{ids[:NAMED_BLOCKERS]}{_and_more(len(ids))}"] if ids or not remote else []
-    if remote:
+    if named:
+        parts.append(", ".join(f"{b['blocker_repo_id']}#{b['item_id']}" for b in named))
+    if len(remote) > len(named):
         parts.append(
-            f"{len(remote)} in other repositories "
+            f"{len(remote) - len(named)}{' more' if named else ''} in other repositories "
             f"(sprintctl item dep list --id {remote[0]['blocked_item_id']})"
         )
     return " and ".join(parts)

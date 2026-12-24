@@ -246,42 +246,44 @@ class ProjectWorkApplication:
                 "blocked": _reference_text(blocked),
             }
 
-        return self._dep_write(PROJECT_DEP_ADD, blocked[0], arguments, context, effect)
+        return self._dep_write(
+            PROJECT_DEP_ADD, self._dep_application(blocked[0]), arguments, context, effect
+        )
 
     def _dep_remove(self, arguments: Mapping[str, Any], context: InvocationContext) -> dict[str, Any]:
         """Remove one edge named by either of its items.
 
-        Only the waiting item's repository must still be a member, so an edge
-        whose blocker has left the project can be removed.
+        The waiting item's repository owns the edge, so access to it is enough,
+        whichever project added the edge and whichever repositories are members
+        now. Otherwise a membership change would leave work held for good.
         """
         item = _item_reference(arguments.get("item"), "item")
         dep_id = min(_positive_int(arguments.get("project_dep_id"), "project_dep_id"), _MAX_ID)
         self._binding()
         unavailable = ApplicationRejection(
             "project-dependency-not-found",
-            f"{_reference_text(item)} has no dependency #{dep_id} in this project that this identity can use",
+            f"{_reference_text(item)} has no dependency #{dep_id} that this identity can remove",
             404,
         )
-        members = [member.origin_repo for member in self.members]
         if not self._authorizes(context, item[0]):
             raise unavailable
+        any_member = self._dep_application(self.members[0].origin_repo)
         # The ledger is claimed after this read, so a replay is authorized again.
-        with self._dep_connection(self._dep_application(members[0]), PROJECT_DEP_REMOVE) as (deps, cur):
-            edge = deps.find_edge(cur, self.project_id, dep_id)
+        with self._dep_connection(any_member, PROJECT_DEP_REMOVE) as (deps, cur):
+            edge = deps.find_edge(cur, dep_id)
         if edge is None:
             raise unavailable
-        ends = {
-            (edge["blocker_repo_id"], edge["blocker_item_id"]), (edge["repo_id"], edge["blocked_item_id"])
-        }
-        if (
-            item not in ends or edge["repo_id"] not in members
-            or not all(self._authorizes(context, repo_id) for repo_id, _ in ends)
-        ):
+        waiting = edge["repo_id"]
+        ends = {(edge["blocker_repo_id"], edge["blocker_item_id"]), (waiting, edge["blocked_item_id"])}
+        if item not in ends or not self._authorizes(context, waiting):
             raise unavailable
+        if waiting in [member.origin_repo for member in self.members]:
+            home = self._dep_application(waiting)
+        else:
+            home = any_member._scoped_for(waiting)
 
         def effect(cur: Any, deps: Any) -> dict[str, Any]:
-            store = self._dep_application(edge["repo_id"]).store
-            if not deps.remove_edge(cur, store, dep_id, actor=context.identity.actor):
+            if not deps.remove_edge(cur, home.store, dep_id, actor=context.identity.actor):
                 raise unavailable
             return {
                 "project_dep_id": dep_id,
@@ -290,7 +292,11 @@ class ProjectWorkApplication:
                 "removed": True,
             }
 
-        return self._dep_write(PROJECT_DEP_REMOVE, edge["repo_id"], arguments, context, effect)
+        result = self._dep_write(PROJECT_DEP_REMOVE, home, arguments, context, effect)
+        # The stored receipt names the blocker. Show it only to its readers.
+        if not self._authorizes(context, edge["blocker_repo_id"]):
+            result = {**result, "blocker": None}
+        return result
 
     def _dep_list(self, arguments: Mapping[str, Any], context: InvocationContext) -> dict[str, Any]:
         binding = self._binding()
@@ -317,7 +323,7 @@ class ProjectWorkApplication:
         }
 
     def _dep_write(
-        self, operation: str, home_repo: str, arguments: Mapping[str, Any],
+        self, operation: str, home: WorkApplication, arguments: Mapping[str, Any],
         context: InvocationContext, effect: Callable[[Any, Any], dict[str, Any]],
     ) -> dict[str, Any]:
         try:
@@ -329,12 +335,11 @@ class ProjectWorkApplication:
             raise ApplicationRejection(
                 "invalid-arguments", "invocation and dependency idempotency keys must match", 422
             )
-        home = self._dep_application(home_repo)
         with self._dep_connection(home, operation) as (deps, _cur):
-            # One ledger per project: a key reused for another repository conflicts.
-            ledger = replace(home, store=replace(
-                home.store, repo_id=min(member.origin_repo for member in self.members)
-            ))
+            # One ledger per project, whatever its members: a key reused for another
+            # repository conflicts, and a late retry still finds its receipt. No
+            # repository can have this id, because repository ids have no colon.
+            ledger = replace(home, store=replace(home.store, repo_id=f"project:{self.project_id}"))
 
             def locked(cur: Any, _digest: str) -> dict[str, Any]:
                 deps.lock_graph(cur)

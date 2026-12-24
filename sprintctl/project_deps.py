@@ -108,15 +108,18 @@ def item_view(store: Any, item_id: int) -> dict[str, list[dict]]:
     }
 
 
-def visible_blocker_refs(store: Any, item_uuid: str) -> list[str]:
-    """The unresolved blockers in other repositories the caller may be told of."""
+def item_id_of(store: Any, item_uuid: str) -> int | None:
     with store.conn.cursor() as cur:
         cur.execute(
             "SELECT id FROM work_item WHERE repo_id = %s AND aggregate_uuid = %s", (store.repo_id, item_uuid)
         )
         row = cur.fetchone()
-    edges = [] if row is None else list_blockers(store, int(row["id"]))
-    views = [remote_blocker_view(edge) for edge in edges]
+    return None if row is None else int(row["id"])
+
+
+def visible_blocker_refs(store: Any, item_id: int) -> list[str]:
+    """The unresolved blockers in other repositories the caller may be told of."""
+    views = [remote_blocker_view(edge) for edge in list_blockers(store, item_id)]
     return [view["ref"] for view in views if view["visible"] and not view["resolved"]]
 
 
@@ -183,9 +186,9 @@ def add_edge(
     return {"project_dep_id": int(cur.fetchone()["id"]), "created": True}
 
 
-def find_edge(cur: Any, project_id: str, dep_id: int) -> dict[str, Any] | None:
-    """One edge of the project, removed or not."""
-    cur.execute("SELECT * FROM project_dep WHERE id = %s AND project_id = %s", (dep_id, project_id))
+def find_edge(cur: Any, dep_id: int) -> dict[str, Any] | None:
+    """One edge of any project, removed or not."""
+    cur.execute("SELECT * FROM project_dep WHERE id = %s", (dep_id,))
     row = cur.fetchone()
     return None if row is None else dict(row)
 
@@ -224,6 +227,50 @@ def remove_edge(cur: Any, store: Any, dep_id: int, *, actor: str) -> bool:
         },
     )
     return True
+
+
+def count_active(conn: Any, repo_id: str) -> int:
+    """Active edges at either end of a repository. Copies of its rows leave them out."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('project_dep') IS NOT NULL AS available")
+        if not cur.fetchone()["available"]:
+            return 0
+        cur.execute(
+            "SELECT count(*) AS n FROM project_dep WHERE removed_at IS NULL AND %s IN (repo_id, blocker_repo_id)",
+            (repo_id,),
+        )
+        return int(cur.fetchone()["n"])
+
+
+def omission_note(count: int) -> str:
+    return f"project_dep: {_active(count)} with other repositories not copied"
+
+
+def _active(count: int) -> str:
+    return f"{count} active {'dependency' if count == 1 else 'dependencies'}"
+
+
+def prepare_replace(cur: Any, repo_id: str) -> None:
+    """Refuse to delete a repository's items while an active edge names one.
+
+    Deleting a waiting item would drop its edge and with it the hold. The graph
+    lock keeps an edge from being added until the caller commits. Removed edges
+    go, since the foreign key of the blocker would stop the delete.
+    """
+    cur.execute("SELECT to_regclass('project_dep') IS NOT NULL AS available")
+    if not cur.fetchone()["available"]:
+        return
+    lock_graph(cur)
+    count = count_active(cur.connection, repo_id)
+    if count:
+        raise ProjectDependencyError(
+            "project-dependencies-active",
+            f"cannot replace repository {repo_id!r}: {_active(count)} with other repositories would be lost; "
+            "list them with 'sprintctl item dep list --project' and remove them first",
+        )
+    cur.execute(
+        "DELETE FROM project_dep WHERE %s IN (repo_id, blocker_repo_id)", (repo_id,)
+    )
 
 
 def copy_edges(cur: Any, repo_id: str, source_id: int, copy_id: int, *, actor: str) -> int:

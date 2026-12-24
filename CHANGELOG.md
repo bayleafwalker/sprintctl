@@ -11,6 +11,7 @@
 - Items can depend on items of another repository in the project: `item dep add|list|remove --project` with `repo#id`, served by `work.project.dep.add-v1`, `list-v1` and `remove-v1` from schema 37. The waiting item leaves ready work and cannot be claimed, started or settled until the blocker is accepted or superseded. `next-work`, `item show`, `item dep list` and `item impact` name the blocker, or say that it is in a repository you cannot read.
 - `item dep add` refuses a dependency that would close a cycle through another repository. Cycles inside one repository are accepted as before.
 - `maintain carryover` copies dependencies on and from other repositories.
+- Recovery, backfill and work archives report how many dependencies between repositories they leave out, and `--replace` is refused while an active one names an item of the repository.
 
 ## 0.34.0
 

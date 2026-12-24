@@ -3287,6 +3287,9 @@ class WorkApplication:
             # Committed first, refused second: the report stays on the item
             # as evidence (a replay of this key refuses the same way).
             detail = report.get("detail") or report["reason_code"]
+            if report["reason_code"] == "work-blocked":
+                # The kept report only counts blockers in other repositories.
+                detail += self._readable_blockers(report["item_id"])
             raise ApplicationRejection(
                 report["reason_code"],
                 f"{detail}; the outcome was retained as evidence "
@@ -4233,12 +4236,15 @@ class WorkApplication:
         if result.get("reason_code") == "unresolved-dependencies":
             # The stored refusal only counts blockers in other repositories.
             # Name the ones this caller may read in this answer alone.
-            refs = self.backend.visible_blocker_refs(
+            item_id = self.backend.item_id_of(
                 self.store, arguments["record"]["payload"]["refs"]["aggregate_uuid"]
             )
-            if refs:
-                result["reason_detail"] += f": {', '.join(refs[:_blockers.NAMED_BLOCKERS])}"
+            result["reason_detail"] += self._readable_blockers(item_id)
         return result
+
+    def _readable_blockers(self, item_id: int | None) -> str:
+        refs = [] if item_id is None else self.backend.visible_blocker_refs(self.store, item_id)
+        return f": {', '.join(refs[:_blockers.NAMED_BLOCKERS])}" if refs else ""
 
     def _arbitrate_one(
         self,

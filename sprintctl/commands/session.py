@@ -1392,6 +1392,7 @@ def remote_backfill_cmd(
     exactly this reason when importing into a shared database.
     """
     from .. import pg as _pg  # noqa: PLC0415
+    from .. import project_deps as _project_deps  # noqa: PLC0415
 
     dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
     if not dest_url:
@@ -1411,6 +1412,7 @@ def remote_backfill_cmd(
         sys.exit(1)
 
     source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+    omitted = _project_deps.count_active(source_store.conn, repo_id)
     if sum(source_counts.values()) == 0:
         click.echo(f"Error: no rows found for repo_id '{repo_id}' at --source-url.", err=True)
         source_store.conn.close()
@@ -1429,11 +1431,14 @@ def remote_backfill_cmd(
                 "repo_id": repo_id,
                 "source_counts": source_counts,
                 "existing_destination_counts": existing_dest_counts,
+                "omitted_project_dependencies": omitted,
             }, indent=2))
         else:
             click.echo(f"Dry run for repo '{repo_id}'")
             for table, count in source_counts.items():
                 click.echo(f"  {table}: {count} rows")
+            if omitted:
+                click.echo(f"  {_project_deps.omission_note(omitted)}")
             if existing_total > 0:
                 click.echo(
                     f"Note: destination already has {existing_total} row(s) "
@@ -1495,12 +1500,15 @@ def remote_backfill_cmd(
             "imported_counts": imported_counts,
             "parity": parity,
             "parity_ok": all_match,
+            "omitted_project_dependencies": omitted,
         }, indent=2))
     else:
         click.echo(f"Backfilled repo '{repo_id}'.")
         for table, v in parity.items():
             mark = "ok" if v["source"] == v["destination"] else "MISMATCH"
             click.echo(f"  {table}: source={v['source']} destination={v['destination']} [{mark}]")
+        if omitted:
+            click.echo(f"  {_project_deps.omission_note(omitted)}")
         if not all_match:
             click.echo("Error: row count parity check failed after import.", err=True)
             sys.exit(1)
