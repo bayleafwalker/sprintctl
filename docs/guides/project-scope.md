@@ -146,7 +146,8 @@ blocked or stale items and active reservations come first. After those:
 3. `resolve-blocker` or `no-action`: no ready item should be started now. The reason
    names each ready item with the kinds that speak against it.
 
-`status` suggests a reservation only when the next action does not advise against it.
+`status` suggests reserving an item only when that item is this next action. When
+something else comes first, it lists the ready items without suggesting one.
 
 ### Dispatch holds
 

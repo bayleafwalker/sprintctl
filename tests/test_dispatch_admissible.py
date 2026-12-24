@@ -86,7 +86,28 @@ def test_local_commands_give_one_next_action_with_its_reason(runner, world, case
         if case != "mixed":
             assert "start-ready-item" not in text
     status = run("status")
-    assert ("reservation reserve" in status) is (case == "mixed")
+    suggested = [line for line in status.splitlines() if "reservation reserve" in line]
+    if case == "mixed":
+        assert len(suggested) == 1 and f"--item-id {clean} " in f"{suggested[0]} "
+    else:
+        assert not suggested
+
+
+@pytest.mark.parametrize("first", ["stale-reservation", "unreserved-active-work"])
+def test_status_names_no_held_item_when_something_else_comes_first(runner, world, first):
+    held = world.item("Held")
+    world.set(held)
+    busy = world.item("Busy")
+    if first == "stale-reservation":
+        world.api.reserve(world.store, busy, actor="old", session_id="s-old")
+        world.store.execute("UPDATE reservation SET last_activity_at='2026-01-01T00:00:00Z'")
+    else:
+        world.store.execute("UPDATE work_item SET status='active' WHERE id=?", (busy,))
+    world.store.commit()
+    result = runner.invoke(cli, ["status"])
+    assert result.exit_code == 0, result.output
+    assert "needs you (" in result.output and f"#{held} Held" in result.output
+    assert "reservation reserve" not in result.output
 
 
 @_requires_312
