@@ -1314,7 +1314,7 @@ def test_an_export_outside_any_repository_is_called_local(runner, accepted_item,
     assert json.loads((tmp_path / "x.json").read_text())["subject"]["repo_id"] == "local"
 
 
-@pytest.mark.parametrize("item", ["postgresql://user:hunter2@host/db", "999"])
+@pytest.mark.parametrize("item", ["postgresql://user:hunter2@host/db", "hunter2", "999"])
 def test_an_item_that_is_not_there_is_refused_without_repeating_the_value(item, runner, accepted_item, tmp_path):
     result = runner.invoke(cli, ["result", "packet", "export", "--item-id", item, "--output", str(tmp_path / "x.json")])
     assert result.exit_code == 1 and result.output.startswith("Error: ") and isinstance(result.exception, SystemExit)
