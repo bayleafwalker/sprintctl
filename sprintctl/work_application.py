@@ -800,6 +800,7 @@ class WorkApplication:
             "work.public.item-v1": target._public_item,
             "work.validate.item-status-mutation": target._validate_item_status_mutation,
             "work.read.items": target._read_items,
+            "work.read.repositories": target._read_repositories,
             "work.read.reservations": target._read_reservations,
             "work.read.reservation": target._read_reservation,
             "work.read.context": target._read_context,
@@ -1184,6 +1185,23 @@ class WorkApplication:
         return {"repo_id": self.repo_id, "items": self.backend.list_work_items(
             self.store, sprint_id=sprint_id, track_name=track_name, status=status
         )}
+
+    def _read_repositories(self, _arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+        """Stored repositories this identity may read; says nothing about others."""
+        authorizes_repo = getattr(context.identity, "authorizes_repo", None)
+        if not callable(authorizes_repo):
+            raise ApplicationRejection(
+                "repository-authorization-required",
+                "repository inventory requires an identity with per-repository authorization",
+                403,
+            )
+        list_repos = getattr(self.backend, "list_repos", None)
+        # A SQLite store holds one repository and does not record its name.
+        stored = [self.repo_id] if list_repos is None else list_repos(self.store.conn)
+        return {
+            "repo_id": self.repo_id,
+            "repositories": [{"repo_id": name} for name in stored if authorizes_repo(name)],
+        }
 
     def _read_context(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         """Return ContextContract v1 from one repeatable-read server snapshot.

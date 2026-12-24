@@ -70,7 +70,7 @@ def test_only_catalog_addition_and_every_existing_descriptor_byte_preserved():
     from sprintctl.effect_attempt import OPERATION_AUTHORITIES
     assert set(actual) - set(baseline['operation_sha256']) == {
         BOUND, "work.sprint.kind", "work.evidence.evaluate-v1", "work.effect.preview-v1",
-        "work.evidence.entry-v1", "work.lease.parking-context-v1",
+        "work.evidence.entry-v1", "work.lease.parking-context-v1", "work.read.repositories",
         "work.effect.acceptance-snapshot-v1", "work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.basis-v1",
         "work.effect.export-proposal-v4", "work.effect.basis-v2",
         "work.run.continuation-delta-v1", "work.lease.report-outcome-v2", "work.lease.currentness-v1",

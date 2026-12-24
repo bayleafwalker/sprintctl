@@ -2302,6 +2302,28 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         "work:read", "read", "not-allowed",
     ),
     WorkOperationContract(
+        "work.read.repositories",
+        _object_schema({}),
+        _result_schema(
+            ("repo_id", "repositories"),
+            {
+                "repo_id": {"type": "string"},
+                "repositories": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["repo_id"],
+                        "properties": {"repo_id": {"type": "string", "minLength": 1}},
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        ),
+        "work:read",
+        "read",
+        "not-allowed",
+    ),
+    WorkOperationContract(
         "work.read.context-candidates",
         _object_schema(
             {

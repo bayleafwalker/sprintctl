@@ -472,7 +472,7 @@ def test_no_command_opens_postgres_outside_the_owner_tools(tmp_path, monkeypatch
     ("args", "message"),
     [
         (["sync"], "in served mode run `sprintctl authority sync`"),
-        (["repo", "list"], "used the retired direct PostgreSQL client"),
+        (["repo", "list"], "requires the served backend"),
     ],
 )
 def test_commands_that_only_the_direct_client_served_say_so(tmp_path, monkeypatch, runner, args, message):
