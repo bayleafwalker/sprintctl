@@ -157,6 +157,9 @@ def test_cli_local_utilities_do_not_resolve_backend_or_use_network(runner, tmp_p
     assert json.loads(inspected.output)['integrity']['external_expectation'] == 'matches'
     wrong = runner.invoke(cli, ['result', 'packet', 'inspect', str(output), '--expected-sha256', 'sha256:' + '0' * 64])
     assert wrong.exit_code == 1 and 'mismatch' in wrong.output
+    changed = tmp_path / 'changed.json'
+    changed.write_text(json.dumps({**json.loads(output.read_text()), 'packaged_at': '2026-01-01T00:00:00Z'}))
+    assert runner.invoke(cli, ['result', 'packet', 'inspect', str(changed)]).exit_code == 1
     again = runner.invoke(cli, ['result', 'packet', 'create', '--acceptance', str(source), '--output', str(output)])
     assert again.exit_code == 1
     assert output.read_text()  # Existing evidence was not truncated.

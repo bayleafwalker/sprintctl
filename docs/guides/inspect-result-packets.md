@@ -15,7 +15,7 @@ sprintctl result packet export --item-id 42 --output result.json
 sprintctl result packet inspect result.json --expected-sha256 sha256:YOUR_64_LOWERCASE_HEX_DIGITS --artifact receipt.json
 ```
 
-`export` reads the item from the selected backend (local, PostgreSQL or served)
+`export` reads the item from the selected backend (local or served)
 and changes nothing there. The packet holds the item, its declared blockers,
 Releases, reservations, commits, events, Decisions and references, and every join
 those records declare. Two options add more:
@@ -57,6 +57,10 @@ Limits:
   dropped without a broken join. Only a packet digest you hold separately shows that.
 - Anyone can recompute the digests of a packet they edited. The digests show change
   against an expectation, not who wrote the packet.
+- A blocker in another repository is counted, not listed. The count is unknown when a
+  work archive or an older server does not give it.
+- A failed read shows only its code or error type, because the text of a connection
+  error can hold a credential.
 - A served export makes several reads, not one snapshot. The packet says so.
 - Session ids, replay keys, correlation references and host details are taken out.
   Each record lists what it lost under `removed`. Free text that quotes a session id of

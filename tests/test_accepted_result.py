@@ -2,19 +2,23 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
+import sqlite3
 
 import pytest
 
 from sprintctl import accepted_result as packets
-from sprintctl import db, effect_attempt_pg, effect_intent, effect_verification, pg, releases
+from sprintctl import db, effect_attempt_pg, effect_intent, effect_verification, pg, releases, work_archive
 from sprintctl.cli import cli
 from sprintctl.result_packet import PacketError, canonical
+from tests.conftest import seed_legacy_claim
 
 AT = "2026-10-18T12:00:00Z"
 UUID = "11111111-2222-4333-8444-555555555555"
-SOURCE = {"kind": "everything", "reads": "one-snapshot", "observed_at": None, "item_revision": None, "status_revision": None}
+SOURCE = {"kind": "everything", "reads": "one-snapshot", "observed_at": None, "item_revision": None, "status_revision": None,
+          "blockers_elsewhere": 0}
 COMPLETE = dict.fromkeys(packets._TYPES, "complete")
 STORE = {**SOURCE, "kind": "store"}
 RUN = "run_" + "0" * 26
@@ -287,6 +291,26 @@ def test_a_changed_artifact_or_request_does_not_inherit_acceptance():
     (lambda p: p["records"].append(p["records"][0]), "duplicate identity"),
     (lambda p: p["records"][0]["content"].update(target="production"), "unsupported fields"),
     (lambda p: p["records"].clear(), "exactly one work item"),
+    (lambda p: p.update(schema="other/v1"), "unsupported packet version"),
+    (lambda p: p.update(serializer_version=True), "unsupported packet version"),
+    (lambda p: p.update(packaged_at="yesterday"), "packaged_at"),
+    (lambda p: p.update(packet_sha256="abc"), "SHA256"),
+    (lambda p: p["subject"].update(note=1), "packet fields"),
+    (lambda p: p["source"].update(note=1), "packet fields"),
+    (lambda p: p["source"]["carried"].update(note=1), "packet fields"),
+    (lambda p: p["source"].update(blockers_elsewhere=True), "other repositories"),
+    (lambda p: p["source"].update(blockers_elsewhere=-1), "other repositories"),
+    (lambda p: p.update(records={}), "must be an array"),
+    (lambda p: p["records"][0].update(note=1), "packet fields"),
+    (lambda p: p["records"][0].update(type=["item"]), "unsupported packet record"),
+    (lambda p: p["records"][0].update(type="run"), "unsupported packet record"),
+    (lambda p: p["records"][0].update(content=[]), "unsupported packet record"),
+    (lambda p: next(r for r in p["records"] if r["type"] == "item")["content"].pop("id"), "no identity"),
+    (lambda p: next(r for r in p["records"] if r["type"] == "dependency")["content"].pop("created_at"), "incomplete"),
+    (lambda p: p["records"][0].update(removed="x"), "list of removed content"),
+    (lambda p: p["records"][0].update(removed=7), "list of removed content"),
+    (lambda p: p["records"][0].update(removed=[1]), "list of removed content"),
+    (lambda p: p["records"][0].update(removed=["b", "a"]), "list of removed content"),
 ])
 def test_malformed_packets_are_refused(change, message):
     packet = build(chain())
@@ -328,6 +352,7 @@ def accepted_item(conn, sprint):
 def run(runner, *args, code=0):
     result = runner.invoke(cli, [str(arg) for arg in args])
     assert result.exit_code == code, result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
     return result.output
 
 
@@ -562,12 +587,19 @@ def test_a_dropped_class_cannot_be_relabelled_as_not_carried():
         packets.inspect(reseal(packet))
 
 
-@pytest.mark.parametrize("kind,claim", [("evidence", "supplied-only"), ("report", "supplied-only")])
+@pytest.mark.parametrize("kind,claim", [
+    ("evidence", "supplied-only"), ("report", "supplied-only"), ("evidence", "complete"), ("evidence", ["x"])])
 def test_supplied_only_needs_a_supplied_record_of_an_effect_class(kind, claim):
     packet = store_packet()
     packet["source"]["carried"][kind] = claim
-    with pytest.raises(PacketError, match=kind):
+    with pytest.raises(PacketError, match=f"{kind} records {'do not match' if claim == 'supplied-only' and kind == 'evidence' else 'are not-carried'}"):
         packets.inspect(reseal(packet))
+
+
+def test_a_served_record_may_lack_a_field_but_a_blocker_may_not():
+    packet = store_packet()
+    del content(packet, "item")["updated_at"]
+    assert packets.inspect(reseal(packet))["integrity"]["problems"] == []
 
 
 def test_records_of_a_class_the_source_does_not_carry_are_refused():
@@ -732,5 +764,706 @@ def test_a_packet_that_cannot_be_exported_is_recorded_in_the_file(runner, accept
     assert envelope["result_packets"] == {}
     assert envelope["result_packet_omissions"] == {str(accepted_item): "JSON input exceeds 2 MiB"}
     monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "second.db"))
-    assert f"Source item {accepted_item} arrived without its result packet: JSON input exceeds 2 MiB" in run(
+    assert f"Source item {accepted_item} arrived without its result packet" in run(
         runner, "import", "--file", path)
+
+
+# -- one spelling per instant, and which handles are looked for ----------------------
+
+def record(packet, key):
+    return next(row for row in packet["records"] if row["key"] == key)
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("2026-10-18T12:00:00+00:00", AT), ("2026-10-18T14:00:00+02:00", AT), ("2026-10-18T12:00:00", AT), (AT, AT),
+    (datetime(2026, 10, 18, 12, tzinfo=timezone.utc), AT), (datetime(2026, 10, 18, 12), AT), ("soon", "soon"), (None, None),
+])
+def test_an_instant_has_one_spelling(value, expected):
+    assert packets._instant(value) == expected
+
+
+def test_only_time_fields_are_respelled_and_an_event_chain_keeps_its_bytes():
+    rows = chain()
+    rows[0][1].update(title="2026-10-18T12:00:00+00:00", created_at="2026-10-18T12:00:00+00:00")
+    packet = build(rows)
+    assert record(packet, "item:7")["content"]["title"] == "2026-10-18T12:00:00+00:00"
+    assert record(packet, "item:7")["content"]["created_at"] == AT and packet["packaged_at"] == AT
+    event = next(row for kind, row in rows if kind == "attempt_event")
+    event["created_at"] = "2026-10-18T12:00:00+00:00"
+    held = record(build(rows), f"attempt_event:{event['attempt_id']}/0")
+    assert held["content"]["created_at"] == "2026-10-18T12:00:00+00:00"
+
+
+@pytest.mark.parametrize("handle,found", [
+    ("a1b2c3d4e5f6a7b8", True), ("a1b2c3d4e5f6a7b", False), ("abcdefghijklmnopqrst", False)])
+def test_free_text_is_searched_only_for_specific_handles(handle, found):
+    rows = chain()
+    next(row for kind, row in rows if kind == "event")["payload"] = {
+        "notes": [{"deep": [{"session_id": handle}]}, f"see {handle}/x"]}
+    held = record(build(rows), "event:10")
+    assert held["content"]["payload"]["notes"][1] == (f"see {packets.REMOVED}/x" if found else f"see {handle}/x")
+
+
+def test_the_longest_handle_is_removed_first():
+    rows = chain()
+    next(row for kind, row in rows if kind == "event")["payload"] = {
+        "session_id": HANDLE, "previous_session_id": f"{HANDLE}-resumed", "note": f"{HANDLE}-resumed then {HANDLE}"}
+    assert record(build(rows), "event:10")["content"]["payload"] == {
+        "note": f"{packets.REMOVED} then {packets.REMOVED}"}
+
+
+def test_an_empty_session_field_in_digested_content_is_kept_and_an_event_may_have_no_payload():
+    rows = chain()
+    next(row for kind, row in rows if kind == "evidence")["provenance"] = {"session_id": None, "hostname": "runner"}
+    next(row for kind, row in rows if kind == "event" and row["id"] == 9)["payload"] = None
+    packet = build(rows)
+    assert record(packet, f"evidence:{RUN}/e0")["content"]["provenance"] == {"session_id": None, "hostname": "runner"}
+    assert record(packet, "event:9")["content"]["payload"] == {}
+    packets.inspect(packet)
+
+
+def test_a_short_session_field_in_digested_content_refuses_the_export():
+    rows = chain()
+    next(row for kind, row in rows if kind == "evidence")["provenance"] = {"session_id": "s1"}
+    with pytest.raises(PacketError, match="provenance.session_id"):
+        build(rows)
+
+
+def test_a_dropped_column_is_listed_only_when_it_held_something():
+    rows = chain()
+    reservation = next(row for kind, row in rows if kind == "reservation")
+    reservation.update(correlation_ref="thread-1", interruption_reason="interrupted by b (s1)")
+    held = record(build(rows), "reservation:3")
+    assert held["removed"] == ["correlation_ref", "interruption_reason", "session_id"]
+    reservation.update(correlation_ref=None, session_id=None, interruption_reason="no activity")
+    held = record(build(rows), "reservation:3")
+    assert held["removed"] == [] and held["content"]["interruption_reason"] == "no activity"
+
+
+# -- each join, its absence, and the conditions around it ----------------------------
+
+def edit(name, /, **changes):
+    rows = chain()
+    for kind, row in rows:
+        if kind == name:
+            row.update(changes)
+    return rows
+
+
+def states(rows, name):
+    return [(row["to"], row["state"], row["reason"]) for row in build(rows)["links"] if row["type"] == name]
+
+
+def test_links_are_sorted_and_counted():
+    packet = build([row for row in chain() if row[0] != "release"])
+    order = [(row["type"], row["from"], str(row["to"])) for row in packet["links"]]
+    assert order == sorted(order)
+    counted = [sum(row["state"] == state for row in packet["links"]) for state in ("present", "missing", "unknown")]
+    assert [packet["closure"][name] for name in ("present", "missing", "unknown")] == counted and all(counted)
+    closed = packets.create("demo", [row for row in chain() if row[0] in ("release", "reservation")] + [
+        ("item", {**chain()[0][1], "status": "active", "resolution": None, "terminal_decision_id": None})],
+        packets._STORE_CARRIED, STORE)
+    assert closed["closure"]["state"] == "closed"
+    assert not [row for row in closed["links"] if row["type"] == "item-terminal-decision"]
+    assert packets.inspect(closed)["integrity"]["problems"] == []
+
+
+def test_an_event_joins_only_what_its_type_says():
+    for changes in (
+        {"event_type": "finding", "payload": {"decision_id": 5, "reservation_id": 3}},
+        {"event_type": "item-decided", "payload": {"reservation_id": 3}},
+        {"event_type": "reservation.reserved", "payload": {"decision_id": 5}},
+    ):
+        rows = [row for row in edit("event", **changes) if row[0] != "event" or row[1]["id"] == 10]
+        assert states(rows, "event-decision") == states(rows, "event-attempt") == []
+
+
+def test_only_a_settled_report_needs_a_decision():
+    assert states(edit("report", disposition="rejected", decision_id=None), "report-decision") == []
+    assert states(edit("report", decision_id=None), "report-decision") == [(None, "missing", "not-declared")]
+
+
+def test_a_decision_joins_evidence_by_kind_and_review_protocol():
+    entry = next(row for kind, row in chain() if kind == "evidence")
+    digest = entry["digest"].removeprefix("sha256:")
+    assert states(edit("decision", evidence_digests=[digest]), "decision-evidence") == [
+        (f"evidence:{RUN}/e0", "present", None)]
+    assert states(edit("decision", evidence_digests=["9" * 64]), "decision-evidence") == [
+        ("sha256:" + "9" * 64, "missing", "named-record-absent")]
+    plain = edit("release", acceptance_contract={})
+    assert states([row for row in plain if row[0] != "review_receipt"], "decision-review-receipt") == []
+    assert states([row for row in plain if row[0] != "effect_intent"], "release-effect-intent") == []
+    revisions = edit("release", acceptance_contract={"effect_check_revisions": {}})
+    assert states([row for row in revisions if row[0] != "effect_intent"], "release-effect-intent") == [
+        (None, "unknown", "required-effect-record-not-supplied")]
+    rejected = edit("decision", kind="reject")
+    for name in ("decision-evidence", "decision-release", "decision-review-receipt"):
+        assert states(rejected, name) == []
+
+
+def test_an_intent_joins_a_receipt_only_once_accepted():
+    assert states(edit("effect_intent", state="proposed"), "intent-receipt") == []
+    unbound = edit("effect_intent", state="accepted", acceptance=None)
+    assert states(unbound, "intent-receipt") == [(None, "missing", "required-receipt-not-bound")]
+    next(row for kind, row in unbound if kind == "release")["acceptance_contract"] = {}
+    assert states(unbound, "intent-receipt") == []
+
+
+def test_a_lost_link_of_a_chain_is_named():
+    lost = [row for row in chain() if row[0] != "evidence" or row[1]["chain_seq"]]
+    assert states(lost, "evidence-previous") == [(f"evidence:{RUN}#0", "missing", "named-record-absent")]
+    attempt = "attempt_" + "0" * 26
+    supplied = {**COMPLETE, "attempt_event": "supplied-only"}
+    lost = [row for row in chain() if row[0] != "attempt_event" or row[1]["event_seq"] != 1]
+    found = [row for row in packets._derive(build(lost)["records"], supplied)["links"] if row["state"] == "missing"]
+    assert {(row["type"], row["to"]) for row in found} == {
+        ("attempt-history", f"attempt_event:{attempt}/1"), ("effect-event-previous", f"attempt_event:{attempt}/1")}
+    assert states(edit("effect_attempt", state="accepted"), "attempt-history") == [
+        (f"attempt_event:{attempt}/0", "present", None)]
+
+
+# -- every owner digest and binding, each broken alone and resealed --------------------
+
+def content(packet, kind, index=0):
+    return [row["content"] for row in packet["records"] if row["type"] == kind][index]
+
+
+def rebind(packet, change):
+    """Change the protected receipt and carry its own digests along, as a careful forger would."""
+    protected, intent, entry = content(packet, "protected_receipt"), content(packet, "effect_intent"), content(packet, "evidence", 1)
+    change(protected["receipt"])
+    protected["evidence_digest"] = entry["digest"] = effect_verification.receipt_digest(protected["receipt"])
+    protected["entry_digest"] = pg.evidence_entry_digest(entry)
+    intent["acceptance"]["verification"] = {name: value for name, value in protected.items() if name != "intent_id"}
+
+
+def reauthorize(packet, **changes):
+    attempt = content(packet, "effect_attempt")
+    attempt["authorization"].update(changes)
+    attempt["authorization_digest"] = effect_attempt_pg.digest(effect_attempt_pg.AUTHORIZATION_SCHEMA, attempt["authorization"])
+    previous = None
+    for index in range(3):
+        event = content(packet, "attempt_event", index)
+        event.update(authorization_digest=attempt["authorization_digest"], previous_event_digest=previous)
+        redigest(event)
+        previous = event["event_digest"]
+
+
+def redigest(event):
+    event["event_digest"] = effect_attempt_pg.digest(
+        effect_attempt_pg.EVENT_SCHEMA, {name: value for name, value in event.items() if name != "event_digest"})
+
+
+def rechain(packet, **changes):
+    event = content(packet, "attempt_event", 2)
+    event.update(changes)
+    redigest(event)
+
+
+OTHER = "e" * 64
+BROKEN = {
+    "report-not-named": (lambda p: content(p, "decision").update(evidence_digests=[OTHER]), "report", "does not name"),
+    "event-kind": (lambda p: content(p, "event")["payload"].update(kind="reject"), "event", "differs from the Decision"),
+    "event-release": (lambda p: content(p, "event")["payload"].update(release_digest=OTHER), "event", "differs from the Decision"),
+    "receipt-report": (lambda p: content(p, "review_receipt").update(payload_digest=OTHER), "review_receipt", "report or Decision"),
+    "receipt-decision": (lambda p: content(p, "review_receipt").update(release_digest=OTHER), "review_receipt", "report or Decision"),
+    "intent": (lambda p: content(p, "effect_intent").update(title="other"), "effect_intent", "recorded intent digest"),
+    "protected-digest": (lambda p: content(p, "protected_receipt")["receipt"].update(note=1), "protected_receipt", "recorded receipt digest"),
+    "protected-artifact": (lambda p: rebind(p, lambda r: r["artifact"].update(digest="sha256:" + OTHER)), "protected_receipt", "does not verify"),
+    "protected-no-artifact": (lambda p: rebind(p, lambda r: r.update(artifact=None)), "protected_receipt", "does not verify"),
+    "protected-intent": (lambda p: rebind(p, lambda r: r.update(canonical_intent_digest=OTHER)), "protected_receipt", "does not verify"),
+    "protected-release": (lambda p: rebind(p, lambda r: r.update(release_digest=OTHER)), "protected_receipt", "does not verify"),
+    "protected-binding": (lambda p: content(p, "effect_intent")["acceptance"]["verification"].update(entry_digest=OTHER), "protected_receipt", "does not verify"),
+    "protected-unbound": (lambda p: content(p, "effect_intent").update(acceptance=None), "protected_receipt", "does not verify"),
+    "protected-unverified": (lambda p: content(p, "effect_intent").update(acceptance={}), "protected_receipt", "does not verify"),
+    "entry-digest": (lambda p: content(p, "evidence", 1).update(digest="sha256:" + OTHER), "protected_receipt", "differs from its run evidence"),
+    "entry-rebound": (lambda p: (content(p, "evidence", 1).update(digest="sha256:" + OTHER), content(p, "protected_receipt").update(
+        entry_digest=pg.evidence_entry_digest(content(p, "evidence", 1)))), "protected_receipt", "differs from its run evidence"),
+    "entry-content": (lambda p: content(p, "evidence", 1).update(chain_prev_digest="sha256:" + OTHER), "protected_receipt", "differs from its run evidence"),
+    "evidence-chain": (lambda p: content(p, "evidence").update(digest="sha256:" + OTHER), "evidence", "does not follow"),
+    "authorization": (lambda p: content(p, "effect_attempt")["authorization"].update(note=1), "effect_attempt", "recorded authorization digest"),
+    "attempt-intent": (lambda p: reauthorize(p, canonical_intent_digest=OTHER), "effect_attempt", "different intent"),
+    "attempt-release": (lambda p: reauthorize(p, release_digest=OTHER), "effect_attempt", "different intent"),
+    "history-content": (lambda p: content(p, "attempt_event", 2).update(payload={"x": 1}), "attempt_event", "event chain"),
+    "history-order": (lambda p: rechain(p, previous_event_digest=OTHER), "attempt_event", "event chain"),
+    "history-authorization": (lambda p: rechain(p, authorization_digest=OTHER), "attempt_event", "event chain"),
+}
+
+
+@pytest.mark.parametrize("name", BROKEN)
+def test_each_owner_binding_is_checked_alone(name):
+    change, kind, message = BROKEN[name]
+    packet = build(chain())
+    change(packet)
+    problems = packets.inspect(reseal(packet))["integrity"]["problems"]
+    assert any(problem.startswith(f"{kind}:") and message in problem for problem in problems), problems
+
+
+def test_a_note_that_quotes_another_decision_kind_is_not_a_decision_record():
+    packet = build(chain())
+    content(packet, "event").update(event_type="finding", payload={"decision_id": 5, "kind": "reject"})
+    assert packets.inspect(reseal(packet))["integrity"]["problems"] == []
+
+
+# -- what inspect concludes and prints ------------------------------------------------
+
+def test_the_terminal_decision_alone_decides_what_is_accepted():
+    packet = store_packet()
+    decision = content(packet, "decision")
+    digest = "sha256:" + decision["evidence_digests"][0]
+    beside = deepcopy(next(row for row in packet["records"] if row["type"] == "decision"))
+    beside["content"].update(id=4, evidence_digests=[OTHER])
+    packet["records"].insert([row["type"] for row in packet["records"]].index("decision"), {**beside, "key": "decision:4"})
+    report = packets.inspect(reseal(packet), artifact_sha256="sha256:" + OTHER)
+    assert report["artifact"]["named_by_accept_decisions"] == []
+    assert packets.inspect(packet, artifact_sha256=digest)["artifact"]["named_by_accept_decisions"] == ["decision:5"]
+    rejected = store_packet()
+    content(rejected, "decision").update(kind="reject")
+    content(rejected, "event")["payload"].update(kind="reject")
+    content(rejected, "item").update(resolution="rejected")
+    report = packets.inspect(reseal(rejected), artifact_sha256=digest)
+    assert report["integrity"]["self_consistent"] and report["artifact"]["named_by_accept_decisions"] == []
+
+
+def test_the_accepted_request_is_the_one_the_terminal_decision_binds():
+    rows = chain()
+    item, first = rows[0][1], rows[1][1]
+    empty = hashlib.sha256(b"").hexdigest()
+    revision = f"item:{UUID}@description:v1@sha256:{empty}@revise:1"
+    later = {**first, "id": 2, "item_revision": revision,
+             "release_digest": releases.release_digest(UUID, revision, first["acceptance_contract"], [])}
+    item["description"] = None
+    assert packets.inspect(build([*rows, ("release", later)]))["accepted_request"] == "changed-since-acceptance"
+    for kind, row in rows:
+        if kind in ("decision", "event") and "release_digest" in (row if kind == "decision" else str(row["payload"])):
+            if kind == "decision":
+                row["release_digest"] = later["release_digest"]
+            else:
+                row["payload"] = {"kind": "accept", "decision_id": 5, "release_digest": later["release_digest"]}
+    assert packets.inspect(build([*rows, ("release", later)]))["accepted_request"] == "unchanged"
+
+
+def test_a_changed_envelope_or_subject_is_detected():
+    packet = store_packet()
+    packet["packaged_at"] = "2026-10-19T12:00:00Z"
+    report = packets.inspect(packet)
+    assert report["integrity"]["problems"] == [] and not report["integrity"]["self_consistent"]
+    for field, value in (("item_id", 8), ("aggregate_uuid", "other")):
+        packet = store_packet()
+        packet["subject"][field] = value
+        assert packets.inspect(reseal(packet))["integrity"]["problems"] == ["the packet subject is not its work item"]
+    with pytest.raises(PacketError, match="expected SHA256"):
+        packets.inspect(store_packet(), expected_sha256="abc")
+
+
+@pytest.mark.parametrize("payload,message", [
+    ([], "exactly packet_sha256"), (["packet_sha256", "packet"], "exactly packet_sha256"), ({"packet_sha256": 1, "packet": 1, "note": 1}, "exactly packet_sha256"),
+    ("[]", "exactly packet_sha256"), ("{", "invalid UTF-8 JSON"),
+])
+def test_a_retained_payload_of_another_shape_is_refused(payload, message):
+    with pytest.raises(PacketError, match=message):
+        packets.retained(payload)
+
+
+def test_a_retained_packet_names_what_does_not_match():
+    packet = store_packet()
+    good = {"packet_sha256": packet["packet_sha256"], "packet": packet}
+    assert packets.retained(good) == packets.retained(json.dumps(good)) == packet
+    with pytest.raises(PacketError, match="verify: the recorded packet digest does not match$"):
+        packets.retained({**good, "packet_sha256": "sha256:" + OTHER})
+    changed = {**packet, "packaged_at": "2026-10-19T12:00:00Z"}
+    computed = packets.inspect(changed)["integrity"]["computed_sha256"]
+    with pytest.raises(PacketError, match="verify: the packet digest does not match$"):
+        packets.retained({"packet_sha256": computed, "packet": changed})
+    changed = store_packet()
+    content(changed, "item")["title"] = "other"
+    with pytest.raises(PacketError, match="verify: item:7: content does not have the recorded digest"):
+        packets.retained({"packet_sha256": changed["packet_sha256"], "packet": changed})
+
+
+def test_the_text_report_says_what_is_absent_and_escapes_what_it_quotes():
+    rows = [row for row in chain() if row[0] in ("item", "release", "dependency", "decision")]
+    rows[0][1].update(title="Tärkeä\x1b[2J", description="Do it", assignee=None)
+    source = {**STORE, "blockers_elsewhere": 2}
+    packet = packets.create("demo", rows, packets._STORE_CARRIED, source, packaged_at=AT)
+    digest = "sha256:" + content(packet, "decision")["evidence_digests"][0]
+    lines = packets.render(packets.inspect(packet, artifact_sha256=digest)).splitlines()
+    release = content(packet, "release")["release_digest"]
+    head = lines.index("Records:")
+    assert lines[:head] == [
+        "RESULT PACKET: demo#7", "Self-consistent: True", "Expected digest (caller-supplied): unavailable",
+        f"Computed packet digest: {packet['packet_sha256']}", "Source: store, one-snapshot; authenticity unverified",
+        f"Record set: {packet['source']['records_sha256']}", "Accepted request text: unchanged",
+        f"Supplied artifact {digest}: named by decision:5", "Joins: unknown (5 present, 0 missing, 3 unknown)",
+        f"  UNKNOWN decision-evidence: decision:5 -> {digest} (class-not-carried)",
+        "  UNKNOWN decision-review-receipt: decision:5 -> review_receipt:5 (class-not-carried)",
+        "  UNKNOWN release-effect-intent: decision:5 -> nothing declared (required-effect-record-not-supplied)",
+        "Declared blockers: #2 done/accepted", "Blockers in other repositories: 2, not listed here", "Coverage:",
+        "  request: present, 3 record(s)",
+        "  attempt: missing, 0 record(s); not carried by this source: effect_attempt".replace("missing", "unknown"),
+        "  artifact: unknown, 0 record(s); not carried by this source: report, effect_intent",
+        "  receipt: unknown, 0 record(s); not carried by this source: review_receipt, protected_receipt",
+        "  observation: unknown, 0 record(s); not carried by this source: evidence, attempt_event",
+        "  decision: present, 1 record(s)", "  reference: missing, 0 record(s)",
+    ]
+    text = "\n".join(lines[head:])
+    assert [line.split()[0] for line in lines[head + 1:head + 5]] == [
+        "decision:5", "dependency:6", "item:7", f"release:{release}"]
+    assert "excerpt" not in text and "\\u001b[2J" in text and "\x1b" not in text and "[owner-decision]" in text
+    assert lines[-1] == "authorizes_action: false" and lines[-1 - len(packets.LIMITATIONS):-1] == packets.LIMITATIONS
+    content(packet, "item")["title"] = "x" * 700
+    packet["source"]["blockers_elsewhere"] = None
+    text = packets.render(packets.inspect(reseal(packet)))
+    assert "x" * 300 in text and "x" * 700 not in text and "... [excerpt; complete value in JSON]" in text
+    assert "Blockers in other repositories: unknown" in text
+    packet["subject"]["repo_id"] = "demo\n\x1b[2JSelf-consistent: True"
+    text = packets.render(packets.inspect(reseal(packet)))
+    assert text.startswith("RESULT PACKET: demo\\n\\u001b[2JSelf-consistent: True#7\n")
+    open_blocker = edit("dependency", blocker_status="active", blocker_resolution=None)
+    assert "Declared blockers: #2 active\n" in packets.render(packets.inspect(build(open_blocker)))
+    none = packets.render(packets.inspect(store_packet([row for row in chain() if row[0] in ("item", "release", "decision")])))
+    assert "Declared blockers: none recorded\n" in none and "other repositories" not in none
+
+
+# -- sources: archive and effect files --------------------------------------------------
+
+def archive():
+    """The synthetic chain as a customer work archive, beside another item's rows."""
+    rows = {}
+    for kind, row in chain():
+        rows.setdefault(kind, []).append(row)
+    item = {**rows["item"][0], "sprint_id": 1, "track_id": 1}
+    other = {**item, "id": 2, "title": "First", "aggregate_uuid": "2" + UUID[1:], "status": "pending", "resolution": None,
+             "terminal_decision_id": None}
+    contract = {}
+    revision = f"item:{other['aggregate_uuid']}@description:v0@sha256:{'0' * 64}@revise:0"
+    foreign = {**rows["release"][0], "id": 2, "work_item_id": 2, "item_revision": revision, "acceptance_contract": contract,
+               "release_digest": releases.release_digest(other["aggregate_uuid"], revision, contract, [])}
+    return {
+        "schema_version": work_archive.SCHEMA_VERSION, "workspace_id": "ws", "repo_id": "demo", "observed_at": AT,
+        "sprints": [{"id": 1}], "tracks": [{"id": 1, "sprint_id": 1}], "items": [other, item, {**other, "id": 3, "aggregate_uuid": "3" + UUID[1:]}],
+        "dependencies": [{"id": 6, "item_id": 2, "blocked_item_id": 7, "created_at": AT}],
+        "references": [*rows["reference"], {**rows["reference"][0], "id": 9, "work_item_id": 2}],
+        "releases": [*rows["release"], foreign],
+        "release_commits": [*rows["release_commit"],
+                            {**rows["release_commit"][0], "id": 2, "release_digest": foreign["release_digest"]}],
+        "decisions": [{**rows["decision"][0], "sprint_id": None}], "reports": rows["report"],
+        "acceptance_receipts": rows["review_receipt"],
+    }
+
+
+@pytest.mark.parametrize("wrap", [lambda value: value, lambda value: {"history": {"source_archive": value}}])
+def test_an_archive_gives_one_items_records_from_file(wrap, runner, conn, tmp_path):
+    source, output = tmp_path / "archive.json", tmp_path / "out.json"
+    source.write_text(json.dumps(wrap(archive())))
+    run(runner, "result", "packet", "export", "--item-id", "demo#7", "--archive", source, "--output", output)
+    packet = json.loads(output.read_text())
+    assert [row["key"].split(":")[0] for row in packet["records"]] == [
+        "decision", "dependency", "item", "reference", "release", "release_commit", "report", "review_receipt"]
+    assert content(packet, "dependency") == {
+        "id": 6, "item_id": 2, "blocked_item_id": 7, "blocker_title": "First", "blocker_status": "pending",
+        "blocker_resolution": None, "created_at": AT}
+    assert packet["subject"] == {"repo_id": "demo", "item_id": 7, "aggregate_uuid": UUID}
+    assert packet["source"]["blockers_elsewhere"] == 0 and packet["closure"]["missing"] == 0
+    assert packets.inspect(packet)["integrity"]["problems"] == []
+    run(runner, "result", "packet", "export", "--item-id", "7", "--archive", source, "--output", tmp_path / "again.json")
+    run(runner, "result", "packet", "export", "--item-id", "3", "--archive", source, "--output", tmp_path / "bare.json")
+    assert [row["key"] for row in json.loads((tmp_path / "bare.json").read_text())["records"]] == ["item:3"]
+    source.write_text(json.dumps(wrap({**archive(), work_archive.OMITTED: 1})))
+    run(runner, "result", "packet", "export", "--item-id", "7", "--archive", source, "--output", tmp_path / "more.json")
+    assert json.loads((tmp_path / "more.json").read_text())["source"]["blockers_elsewhere"] is None
+
+
+@pytest.mark.parametrize("change,item,message", [
+    (lambda a: a, "other#7", "different repository"), (lambda a: a, "8", "is not in the archive"),
+    (lambda a: a.pop("repo_id"), "7", "is required"), (lambda a: a["reports"][0].update(summary="x"), "7", "digest"),
+    (lambda a: a["decisions"][0].update(evidence_digests=7), "7", "Error"), (lambda a: a.update(items=[[]]), "7", "Error"),
+    (lambda a: a["release_commits"][0].update(commit_sha=[]), "7", "Error"),
+    (lambda a: a["releases"][0].pop("release_digest"), "7", "Error"),
+    (lambda a: a["dependencies"][0].update(blocked_item_id=[]), "7", "Error"),
+    (lambda a: a["acceptance_receipts"][0].pop("payload_digest"), "7", "Error"),
+    (lambda a: a["items"][0].pop("title"), "7", "Error"),
+])
+def test_an_archive_that_does_not_fit_is_refused(change, item, message, runner, conn, tmp_path):
+    source, output, value = tmp_path / "archive.json", tmp_path / "out.json", archive()
+    change(value)
+    source.write_text(json.dumps(value))
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", item, "--archive", str(source), "--output", str(output)])
+    assert result.exit_code == 1 and result.output.startswith("Error: ") and message in result.output
+    assert isinstance(result.exception, SystemExit) and not output.exists()
+
+
+def effect_reads():
+    rows = {}
+    for kind, row in chain():
+        rows.setdefault(kind, []).append(row)
+    return {
+        "intent": {"repo_id": "demo", "intent": rows["effect_intent"][0]},
+        "attempt": {"repo_id": "demo", **rows["effect_attempt"][0], "events": rows["attempt_event"]},
+        "evidence": {"repo_id": "demo", "run_id": RUN, "item": {k: v for k, v in rows["evidence"][1].items() if k != "run_id"}},
+    }
+
+
+def test_effect_reads_add_their_records_and_become_supplied_only(monkeypatch):
+    # The owner response schemas are checked with real reads in tests/pg/test_accepted_result.py.
+    monkeypatch.setattr("jsonschema.Draft202012Validator.validate", lambda *_: None)
+    rows = [row for row in chain() if row[0] in ("item", "release", "decision")]
+    packet = packets.create("demo", rows, packets._STORE_CARRIED, STORE, effects=effect_reads().values())
+    kinds = [row["type"] for row in packet["records"]]
+    assert {kind: kinds.count(kind) for kind in packets._EFFECT_TYPES} == {
+        "effect_attempt": 1, "effect_intent": 1, "protected_receipt": 1, "evidence": 1, "attempt_event": 3}
+    assert {packet["source"]["carried"][kind] for kind in packets._EFFECT_TYPES} == {"supplied-only"}
+    assert packet["source"]["carried"]["report"] == "not-carried"
+    assert packets.inspect(packet)["integrity"]["problems"] == []
+    for read in ({**effect_reads()["intent"], "repo_id": "other"}, [], 7, {}, {"repo_id": "demo"}):
+        with pytest.raises(PacketError):
+            packets.create("demo", rows, packets._STORE_CARRIED, STORE, effects=[read])
+    unbound = effect_reads()["intent"]
+    unbound["intent"]["acceptance"] = None
+    assert [kind for kind, _ in packets.read_effect(unbound, "demo")] == ["effect_intent"]
+    assert packets.read_effect({"repo_id": "demo", "run_id": RUN, "item": None}, "demo") == []
+
+
+@pytest.mark.parametrize("raw", ["[]", "7", "{}", '{"repo_id": "demo", "intent": {}}', '{"repo_id": "demo", "item": 7}'])
+def test_an_effect_file_of_another_shape_is_a_clean_refusal(raw, runner, accepted_item, tmp_path):
+    source, output = tmp_path / "effect.json", tmp_path / "out.json"
+    source.write_text(raw)
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", str(accepted_item), "--effect", str(source),
+                                 "--output", str(output)])
+    assert result.exit_code == 1 and result.output.startswith("Error: ") and isinstance(result.exception, SystemExit)
+    expected = "does not match the work." if "repo_id" in raw else "supported owner reads are"
+    assert expected in result.output and not output.exists()
+
+
+# -- the command line -------------------------------------------------------------------
+
+def test_export_reads_one_snapshot_and_leaves_nothing_behind(runner, accepted_item, conn, tmp_path, monkeypatch):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    read, seen, left = packets.read_store, [], []
+
+    def spy(backend, store, item):
+        assert store.in_transaction
+        result = read(backend, store, item)
+        seen.append(store)
+        return result
+
+    create = packets.create
+    monkeypatch.setattr(packets, "create", lambda *args, **values: (
+        left.append(seen[-1].in_transaction), create(*args, **values))[1])
+    monkeypatch.setattr(packets, "read_store", spy)
+    args = ("result", "packet", "export", "--item-id", accepted_item, "--output", folder / "packet.json")
+    run(runner, *args)
+    assert left == [False]
+    before = (folder / "packet.json").read_bytes()
+    refused = run(runner, *args, code=1)
+    assert "could not be written" in refused and str(folder) not in refused
+    assert [path.name for path in folder.iterdir()] == ["packet.json"] and (folder / "packet.json").read_bytes() == before
+
+
+def test_a_release_commit_travels_with_its_release(runner, accepted_item, conn, tmp_path):
+    release = db.list_releases(conn, accepted_item)[0]["release_digest"]
+    conn.execute("INSERT INTO release_commit (release_digest, commit_sha) VALUES (?, ?)", (release, "b" * 40))
+    conn.commit()
+    path = tmp_path / "packet.json"
+    run(runner, "result", "packet", "export", "--item-id", accepted_item, "--output", path)
+    packet = json.loads(path.read_text())
+    assert content(packet, "release_commit")["commit_sha"] == "b" * 40
+    assert packet["source"]["blockers_elsewhere"] == 0
+
+
+@pytest.mark.parametrize("args,message", [
+    (["--item-id", "1"], "--output"), (["--output", "x"], "--item-id"),
+    (["--item-id", "1", "--output", "x", "--imported", "--archive", "FILE"], "takes no other source"),
+    (["--item-id", "1", "--output", "x", "--imported", "--effect", "FILE"], "takes no other source"),
+])
+def test_export_usage_errors(args, message, runner, accepted_item, tmp_path):
+    (tmp_path / "file.json").write_text("{}")
+    args = [str(tmp_path / {"x": "out.json", "FILE": "file.json"}[arg]) if arg in ("x", "FILE") else arg for arg in args]
+    result = runner.invoke(cli, ["result", "packet", "export", *args])
+    assert result.exit_code == 2 and message in result.output and not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize("option", ["--archive", "--effect"])
+def test_a_file_that_cannot_be_opened_is_not_named(option, runner, accepted_item, tmp_path):
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", str(accepted_item), option, "/hunter2/x",
+                                 "--output", str(tmp_path / "x.json")])
+    assert result.exit_code == 2 and "could not be opened" in result.output and "hunter2" not in result.output
+    assert "hunter2" not in run(runner, "result", "packet", "inspect", "/hunter2/x", code=2)
+
+
+def test_an_item_reference_selects_the_repository(runner, accepted_item, tmp_path):
+    result = runner.invoke(cli, ["--repo-id", "hunter2", "result", "packet", "export", "--item-id", f"demo#{accepted_item}",
+                                 "--output", str(tmp_path / "x.json")])
+    assert result.exit_code == 1 and "name different repositories" in result.output and "hunter2" not in result.output
+
+
+@pytest.mark.parametrize("scope,item,repo", [((), "{}", "demo"), (("--repo-id", "demo"), "{}", "demo"),
+                                             (("--repo-id", "demo"), "demo#{}", "demo"), ((), "demo#{}", "demo")])
+def test_an_export_names_the_selected_repository(scope, item, repo, runner, accepted_item, tmp_path, monkeypatch):
+    (tmp_path / "demo").mkdir()
+    monkeypatch.chdir(tmp_path / "demo")
+    path = tmp_path / "x.json"
+    run(runner, *scope, "result", "packet", "export", "--item-id", item.format(accepted_item), "--output", path)
+    assert json.loads(path.read_text())["subject"]["repo_id"] == repo
+
+
+def test_an_export_outside_any_repository_is_called_local(runner, accepted_item, tmp_path, monkeypatch):
+    monkeypatch.chdir("/")
+    run(runner, "result", "packet", "export", "--item-id", accepted_item, "--output", tmp_path / "x.json")
+    assert json.loads((tmp_path / "x.json").read_text())["subject"]["repo_id"] == "local"
+
+
+@pytest.mark.parametrize("item", ["postgresql://user:hunter2@host/db", "999"])
+def test_an_item_that_is_not_there_is_refused_without_repeating_the_value(item, runner, accepted_item, tmp_path):
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", item, "--output", str(tmp_path / "x.json")])
+    assert result.exit_code == 1 and result.output.startswith("Error: ") and isinstance(result.exception, SystemExit)
+    assert "hunter2" not in result.output
+
+
+def test_inspect_options_and_formats(runner, accepted_item, tmp_path):
+    path, other = tmp_path / "packet.json", tmp_path / "other.json"
+    run(runner, "result", "packet", "export", "--item-id", accepted_item, "--output", path)
+    report = json.loads(run(runner, "result", "packet", "inspect", path, "--format", "json"))
+    assert report["schema"] == "sprintctl-accepted-result-inspection/v1" and "artifact" not in report
+    assert run(runner, "result", "packet", "inspect", path).startswith("RESULT PACKET")
+    text = run(runner, "result", "packet", "inspect", path, "--artifact", path, code=1)
+    assert f"Supplied artifact sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}: NOT named" in text
+    closed = packets.create("demo", [("item", {**chain()[0][1], "status": "active", "resolution": None,
+                                              "terminal_decision_id": None})], packets._STORE_CARRIED, STORE)
+    other.write_bytes(canonical(closed))
+    run(runner, "result", "packet", "inspect", other, "--require-closed")
+    changed = {**closed, "packaged_at": AT}
+    other.write_bytes(canonical(changed))
+    assert "Self-consistent: False" in run(runner, "result", "packet", "inspect", other, code=1)
+    for raw in ("[]", "{}", '{"schema": "other"}'):
+        other.write_text(raw)
+        for extra in ((), ("--artifact", path), ("--require-closed",)):
+            refused = run(runner, "result", "packet", "inspect", other, *extra, code=1)
+            assert refused.startswith("Error: ") and ("need a packet made by" in refused) is bool(extra)
+
+
+# -- one all-or-nothing write -------------------------------------------------------------
+
+def test_one_transaction_commits_or_rolls_back_as_a_whole(tmp_path):
+    path = tmp_path / "one.db"
+    conn, second = db.get_connection(path), db.get_connection(path)
+    db.init_db(conn)
+    second.execute("PRAGMA busy_timeout = 0")
+    with pytest.raises(RuntimeError):
+        with db.one_transaction(conn) as writer:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                second.execute("BEGIN IMMEDIATE")
+            db.create_sprint(writer, "S")
+            assert conn.in_transaction
+            raise RuntimeError
+    assert not conn.in_transaction and db.list_sprints(second) == []
+    with db.one_transaction(conn) as writer:
+        db.create_sprint(writer, "S")
+        assert db.list_sprints(second) == []
+    assert len(db.list_sprints(second)) == 1
+    conn.execute("UPDATE sprint SET name = 'caller'")
+    with pytest.raises(ValueError, match="idle"):
+        with db.one_transaction(conn):
+            pass
+    assert conn.in_transaction
+
+
+@pytest.mark.parametrize("raw", [b"\xff", b"{", b"", b"[" * 100_000, None])
+def test_an_unreadable_import_file_is_refused_without_repeating_its_name(raw, runner, conn, tmp_path):
+    path = tmp_path / "secret-name.json"
+    if raw is not None:
+        path.write_bytes(raw)
+    result = runner.invoke(cli, ["import", "--file", str(path)])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Failed to read the import file: " + ("No such file" if raw is None else "it is not UTF-8 JSON") in result.stderr and "secret-name" not in result.output
+
+
+@pytest.mark.parametrize("raw", ["[]", "7", '{"sprint": 7}', "{}"])
+def test_a_file_that_is_not_a_sprint_export_is_refused(raw, runner, conn, tmp_path):
+    path = tmp_path / "x.json"
+    path.write_text(raw)
+    assert "not a sprint export" in run(runner, "import", "--file", path, code=1)
+
+
+@pytest.mark.parametrize("change,message", [
+    (lambda e: e["tracks"].clear(), "Ship it"), (lambda e: e.update(items=[7]), "list of records"),
+    (lambda e: e.update(events=7), "list of records"), (lambda e: e["events"][0].update(id="1"), "integer id"),
+    (lambda e: e["sprint"].pop("name"), "a record has no 'name' field"),
+    (lambda e: e["events"][0].update(event_type="item-edited-imported"), "invalid event history"),
+    (lambda e: e["result_packets"].update({"9": {}}), "not in the file"),
+    (lambda e: e["result_packet_omissions"].update({"9": "x"}), "not in the file"),
+    (lambda e: e["result_packets"].clear(), "result packet is missing"),
+])
+def test_an_import_refusal_says_why(change, message, runner, envelope, tmp_path):
+    change(envelope)
+    output = refused(runner, tmp_path, envelope)
+    assert message in output and output.count("no 'name' field") == output.count(" field")
+
+
+def test_an_import_reports_what_it_kept(runner, envelope, tmp_path):
+    path = tmp_path / "ok.json"
+    path.write_text(json.dumps(envelope))
+    text = run(runner, "import", "--file", path)
+    assert f"({len(envelope['items'])} items, {len(envelope['events'])} events)" in text
+    assert "Retained 1 reserved typed event(s)" in text and "without its result packet" not in text
+
+
+def test_a_plain_import_reports_no_retained_history(runner, conn, sprint, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    track = db.get_or_create_track(conn, sprint, "main")
+    item = db.create_work_item(conn, sprint, track, "Plain")
+    first = db.reserve(conn, item, session_id="s1", actor="worker", role="execution")
+    db.release_reservation(conn, first["id"], actor="worker")
+    assert run(runner, "export", "--sprint-id", sprint) == f"Exported sprint #{sprint} to sprint-{sprint}.json\n"
+    written = json.loads((tmp_path / f"sprint-{sprint}.json").read_text())
+    assert len(written["reservations"]) == 1 and written["refs"] == {}
+    written["events"], written["result_packets"] = [], {}
+    # Rows of an item that is not in the file have no copy to belong to.
+    written["refs"] = {"99": [{"ref_type": "pr", "url": "https://example.invalid/1"}]}
+    written["reservations"].append({**written["reservations"][0], "work_item_id": 99})
+    written["claim_history"] = [{"id": 1, "work_item_id": 99}]
+    (tmp_path / "plain.json").write_text(json.dumps(written))
+    assert "Retained" not in run(runner, "import", "--file", tmp_path / "plain.json")
+    assert run(runner, "export", "--sprint-id", 999, code=1) == "Sprint #999 not found.\n"
+
+
+def test_the_sprint_export_names_its_repository(runner, conn, sprint, accepted_item, tmp_path, monkeypatch):
+    monkeypatch.chdir("/")
+    run(runner, "export", "--sprint-id", sprint, "--output", tmp_path / "x.json")
+    packet = json.loads((tmp_path / "x.json").read_text())["result_packets"][str(accepted_item)]
+    assert packet["subject"]["repo_id"] == "local"
+
+
+def test_an_event_type_the_generic_writer_refuses_is_refused_before_the_write(runner, envelope, tmp_path):
+    envelope["events"][0]["event_type"] = "work.parked"
+    envelope["events"][0]["payload"] = "[]"
+    assert "invalid event history: work.parked is reserved" in refused(runner, tmp_path, envelope)
+
+
+def test_an_import_keeps_status_and_time(runner, conn, sprint, tmp_path):
+    track = db.get_or_create_track(conn, sprint, "main")
+    names = {db.create_work_item(conn, sprint, track, name): name for name in ("pending", "active", "done")}
+    path = tmp_path / "x.json"
+    run(runner, "export", "--sprint-id", sprint, "--output", path)
+    written = json.loads(path.read_text())
+    for row in written["items"]:
+        row.update(status=names[row["id"]], updated_at="2025-01-02T03:04:05Z")
+    path.write_text(json.dumps(written))
+    run(runner, "import", "--file", path)
+    copies = {row["title"]: row for row in db.list_work_items(conn, sprint_id=sprint + 1)}
+    assert {name: row["status"] for name, row in copies.items()} == {name: name for name in names.values()}
+    assert {name: (row["legacy"], row["updated_at"] == "2025-01-02T03:04:05Z") for name, row in copies.items()} == {
+        "pending": (0, False), "active": (0, True), "done": (1, True)}
+
+
+def test_a_claim_of_an_older_export_may_lack_a_column(runner, conn, sprint, tmp_path):
+    track = db.get_or_create_track(conn, sprint, "main")
+    seed_legacy_claim(conn, db.create_work_item(conn, sprint, track, "Plain"))
+    path = tmp_path / "x.json"
+    run(runner, "export", "--sprint-id", sprint, "--output", path)
+    written = json.loads(path.read_text())
+    del written["claim_history"][0]["claim_type"]
+    path.write_text(json.dumps(written))
+    run(runner, "import", "--file", path)
+    assert [row["claim_type"] for row in conn.execute("SELECT claim_type FROM claim_history ORDER BY rowid")] == ["execute", None]

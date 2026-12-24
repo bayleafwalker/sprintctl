@@ -141,8 +141,11 @@ def _handles(values: Iterable[Any]) -> list[str]:
     return sorted(found, key=len, reverse=True)
 
 
-def _scrub(value: Any, handles: list[str], path: str, removed: set[str], *, fields: bool = True) -> Any:
-    """Copy ``value`` without private fields or known handles, naming each place in ``removed``."""
+def _scrub(value: Any, handles: list[str], path: str, removed: set[str], *, fields: bool) -> Any:
+    """Copy ``value`` without session fields or known handles, naming each place in ``removed``.
+
+    ``fields`` also drops the other private fields, and empty session fields.
+    """
     if isinstance(value, str):
         for handle in handles:
             if handle in value:
@@ -155,7 +158,7 @@ def _scrub(value: Any, handles: list[str], path: str, removed: set[str], *, fiel
         return value
     kept = {}
     for name, child in value.items():
-        name = _scrub(name, handles, path, removed)
+        name = _scrub(name, handles, path, removed, fields=fields)
         here = f"{path}.{name}" if path else name
         if _session_field(name) and child is not None or fields and (_session_field(name) or name in _PRIVATE):
             removed.add(here)
@@ -183,13 +186,12 @@ def _record(kind: str, row: Mapping[str, Any], handles: list[str]) -> dict:
                               f"covers: {', '.join(sorted(removed))}")
     else:
         content = scrubbed
-    reason = content.get("interruption_reason") if kind == "reservation" else None
-    taken_over = re.fullmatch(r"(interrupted by .*?) \(.*\)", reason or "", re.DOTALL)
+    taken_over = re.fullmatch(r"(interrupted by .*?) \(.*\)", content.get("interruption_reason") or "", re.DOTALL)
     if taken_over:  # the takeover writes "interrupted by ACTOR (SESSION)", however short the session name
         content["interruption_reason"] = f"{taken_over[1]} {REMOVED}"
         removed.add("interruption_reason")
     removed |= {name for name, value in row.items()
-                if value is not None and name not in content and (_session_field(name) or name in _PRIVATE)}
+                if value is not None and (_session_field(name) or name in _PRIVATE)}
     return {"key": _key(kind, content), "type": kind, "role": role, "evidence_class": evidence_class,
             "removed": sorted(removed), "content": content, "content_sha256": _digest(content)}
 
@@ -217,6 +219,7 @@ def read_store(backend: Any, store: Any, item_id: int) -> tuple[list[tuple[str, 
     rows += [("dependency", row) for row in backend.list_deps_blocking(store, item_id)]
     return rows, dict(_STORE_CARRIED), {
         "kind": "store", "reads": "one-snapshot", "observed_at": None,
+        "blockers_elsewhere": len(getattr(backend, "remote_deps", lambda *_: {})(store, item_id).get("remote_blocked_by", [])),
         "item_revision": edit_revision, "status_revision": backend.item_status_revision(item)}
 
 
@@ -241,11 +244,14 @@ def read_served(read_item: Callable[[], dict], read_decisions: Callable[[], dict
     rows += [("dependency", row) for row in shown["deps"]["blocked_by"]]
     return rows, dict(SOURCES["served-reads"]), {
         "kind": "served-reads", "reads": "separate-calls", "observed_at": None,
+        # A server from before cross-repository dependencies does not say.
+        "blockers_elsewhere": len(shown["deps"]["remote_blocked_by"]) if "remote_blocked_by" in shown["deps"] else None,
         "item_revision": item.get("edit_revision"), "status_revision": item.get("status_revision")}
 
 
 def read_archive(value: dict, item_id: int) -> tuple[str, list[tuple[str, dict]], dict, dict]:
     """Select one item from a customer work archive or a restored source read."""
+    from .work_archive import OMITTED
     from .work_archive_validation import validate_archive
 
     if isinstance(value, dict) and set(value) == {"history"}:
@@ -254,25 +260,28 @@ def read_archive(value: dict, item_id: int) -> tuple[str, list[tuple[str, dict]]
         raise PacketError("a work archive or a restored-source response is required")
     try:
         validate_archive(value, expected_repo_id=value["repo_id"])
+        digests = {row["release_digest"] for row in value["releases"] if row["work_item_id"] == item_id}
+        items = {row["id"]: row for row in value["items"]}
+        rows = []
+        for section, kind in _ARCHIVE.items():
+            for row in value[section]:
+                owner = {"item": "id", "review_receipt": "item_id", "dependency": "blocked_item_id"}.get(kind, "work_item_id")
+                if row["release_digest"] in digests if kind == "release_commit" else row[owner] == item_id:
+                    if kind == "dependency":
+                        blocker = items[row["item_id"]]
+                        row = {**row, "blocker_title": blocker["title"], "blocker_status": blocker["status"],
+                               "blocker_resolution": blocker["resolution"]}
+                    rows.append((kind, row))
     except ValueError as exc:
         raise PacketError(str(exc)) from exc
     except (AttributeError, KeyError, TypeError) as exc:
         raise PacketError("the work archive is incomplete or malformed") from exc
-    digests = {row["release_digest"] for row in value["releases"] if row["work_item_id"] == item_id}
-    rows = []
-    for section, kind in _ARCHIVE.items():
-        for row in value[section]:
-            owner = {"item": "id", "review_receipt": "item_id", "dependency": "blocked_item_id"}.get(kind, "work_item_id")
-            if row["release_digest"] in digests if kind == "release_commit" else row[owner] == item_id:
-                if kind == "dependency":
-                    blocker = next(entry for entry in value["items"] if entry["id"] == row["item_id"])
-                    row = {**row, "blocker_title": blocker["title"], "blocker_status": blocker["status"],
-                           "blocker_resolution": blocker["resolution"]}
-                rows.append((kind, row))
     if not any(kind == "item" for kind, _ in rows):
         raise PacketError(f"item #{item_id} is not in the archive")
     return value["repo_id"], rows, dict(SOURCES["work-archive"]), {
         "kind": "work-archive", "reads": "one-snapshot", "observed_at": _instant(value["observed_at"]),
+        # The archive only counts these for the whole repository.
+        "blockers_elsewhere": None if OMITTED in value else 0,
         "item_revision": None, "status_revision": None}
 
 
@@ -320,7 +329,7 @@ def _derive(records: list[dict], carried: Mapping[str, str]) -> dict:
 
         ``together``: one owner response carries both ends, so an absent target was lost.
         """
-        if target is not None and target in held:
+        if target in held:
             state, reason = "present", None
         elif target is None:
             state, reason = absent or ("missing", "not-declared")
@@ -439,7 +448,7 @@ def _derive(records: list[dict], carried: Mapping[str, str]) -> dict:
             link("effect-event-previous", record, f"attempt_event:{body['attempt_id']}/{body['event_seq'] - 1}",
                  together=True)
 
-    links.sort(key=lambda row: (row["type"], row["from"], row["to"] or ""))
+    links.sort(key=lambda row: (row["type"], row["from"], str(row["to"])))
     coverage = {}
     for role in ROLES:
         kinds = [kind for kind, (owner, _, _) in _TYPES.items() if owner == role]
@@ -564,14 +573,12 @@ def create(repo_id: str, rows: Iterable[tuple[str, Mapping[str, Any]]], carried:
     for value in effects:
         supplied = read_effect(value, repo_id)
         rows += supplied
-        for kind, _ in supplied:
-            if carried[kind] == "not-carried":
-                carried[kind] = "supplied-only"
+        carried.update((kind, "supplied-only") for kind, _ in supplied)
     # The packet of another store is read with ``--imported``, not nested here.
     rows = [(kind, row) for kind, row in rows if kind != "event" or row["event_type"] != IMPORTED_EVENT_TYPE]
     sessions = []
     for kind, row in rows:
-        payload = row.get("payload") if kind == "event" else None
+        payload = row.get("payload")
         sessions += _session_values({**row, "payload": json.loads(payload) if isinstance(payload, str) else payload})
     handles = _handles(sessions)
     records: dict[str, dict] = {}
@@ -607,16 +614,18 @@ def validate(packet: Any) -> None:
     _sha(packet["packet_sha256"])
     _fields(packet["subject"], {"repo_id", "item_id", "aggregate_uuid"})
     _fields(packet["source"], {"kind", "reads", "observed_at", "item_revision", "status_revision", "carried",
-                               "records_sha256"})
+                               "blockers_elsewhere", "records_sha256"})
     _fields(packet["source"]["carried"], set(_TYPES))
     source, carried = packet["source"], packet["source"]["carried"]
     if not isinstance(source["kind"], str) or source["kind"] not in SOURCES or source["reads"] != (
             "separate-calls" if source["kind"] == "served-reads" else "one-snapshot"):
         raise PacketError("unsupported packet source")
+    if source["blockers_elsewhere"] is not None and (
+            type(source["blockers_elsewhere"]) is not int or source["blockers_elsewhere"] < 0):
+        raise PacketError("unsupported count of blockers in other repositories")
     for kind, usual in SOURCES[source["kind"]].items():
-        supplied = kind in _EFFECT_TYPES and usual == "not-carried" and carried[kind] == "supplied-only"
-        if carried[kind] != usual and not supplied:
-            raise PacketError(f"{kind} records are {usual}, not {carried[kind]!r}, in a {source['kind']} source")
+        if carried[kind] != usual and not (kind in _EFFECT_TYPES and carried[kind] == "supplied-only"):
+            raise PacketError(f"{kind} records are {usual} in a {source['kind']} source, and the packet says otherwise")
     if not isinstance(packet["records"], list):
         raise PacketError("packet records must be an array")
     keys = []
@@ -679,8 +688,7 @@ def inspect(packet: dict, *, expected_sha256: str | None = None, artifact_sha256
         problems += _owner_digest_problems(records)
         # Only the Decision that closed the item accepts anything; an accept beside it does not.
         accept = next((row for row in records if row["type"] == "decision" and row["content"]["kind"] == "accept"
-                       and row["content"]["id"] == item["terminal_decision_id"]
-                       and (item["status"], item["resolution"]) == ("done", "accepted")), None)
+                       and row["content"]["id"] == item["terminal_decision_id"]), None)
         release = next((row["content"] for row in records if accept and row["type"] == "release"
                         and row["content"]["release_digest"] == accept["content"].get("release_digest")), None)
         described = hashlib.sha256((item.get("description") or "").encode()).hexdigest()
@@ -731,7 +739,7 @@ def failed(report: Mapping[str, Any]) -> bool:
 def render(report: dict) -> str:
     """Text for one reader: integrity first, then what is absent, then the records."""
     def quoted(value, limit=200):
-        text = json.dumps(value, ensure_ascii=True)
+        text = json.dumps(value)
         return text if len(text) <= limit else text[:limit] + "... [excerpt; complete value in JSON]"
 
     integrity, packet = report["integrity"], report["packet"]
@@ -757,7 +765,10 @@ def render(report: dict) -> str:
     waiting = [row["content"] for row in packet["records"] if row["type"] == "dependency"]
     lines.append("Declared blockers: " + (", ".join(
         f"#{row['item_id']} {row['blocker_status']}" + (f"/{row['blocker_resolution']}" if row.get("blocker_resolution") else "")
-        for row in waiting) or ("none recorded" if source["carried"]["dependency"] == "complete" else "not carried by this source")))
+        for row in waiting) or "none recorded"))
+    elsewhere = source["blockers_elsewhere"]
+    if elsewhere != 0:
+        lines.append(f"Blockers in other repositories: {'unknown' if elsewhere is None else elsewhere}, not listed here")
     lines.append("Coverage:")
     for role, row in report["coverage"].items():
         absent = f"; not carried by this source: {', '.join(row['classes_not_carried'])}" if row["classes_not_carried"] else ""
@@ -767,4 +778,6 @@ def render(report: dict) -> str:
     lines.append("Records:")
     for row in packet["records"]:
         lines.append(f"  {row['key']} [{row['evidence_class']}] {quoted(row['content'], 600)}")
-    return "\n".join([*lines, *packet["limitations"], "authorizes_action: false"])
+    lines += [*packet["limitations"], "authorizes_action: false"]
+    # A foreign packet chooses its own names, so no line may carry a control character.
+    return "\n".join(re.sub(r"[^ -~]", lambda match: json.dumps(match[0])[1:-1], line) for line in lines)

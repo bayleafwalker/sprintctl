@@ -23,6 +23,18 @@ class NotFound(Exception):
     code = "release-not-found"
 
 
+class Denied(Exception):
+    code = "access-denied"
+
+
+class Odd(Exception):
+    code = "refused for user:hunter2"
+
+
+class Numbered(Exception):
+    code = 7
+
+
 class ServedExportContract:
     @pytest.fixture
     def export(self, env, runner, tmp_path, monkeypatch):
@@ -95,10 +107,28 @@ class ServedExportContract:
 
     @pytest.mark.parametrize("operation", [
         "work.read.item", "work.read.item-decisions", "work.read.reservations", "work.read.release"])
-    def test_any_other_failure_writes_no_packet(self, export, accepted, operation):
-        result, packet, _ = export(accepted[0], fail={operation: RuntimeError("connection lost")})
+    @pytest.mark.parametrize("error,shown", [
+        (RuntimeError("connection to https://user:hunter2@host failed"), "RuntimeError"), (Denied("hunter2"), "access-denied"),
+        (Odd("x"), "Odd"), (Numbered("x"), "Numbered")])
+    def test_any_other_failure_writes_no_packet_and_repeats_no_text(self, export, accepted, operation, error, shown):
+        result, packet, _ = export(accepted[0], fail={operation: error})
         assert result.exit_code == 1 and isinstance(result.exception, SystemExit) and packet is None
-        assert "connection lost" in result.output
+        assert f"({shown})" in result.output and "hunter2" not in result.output
+
+    def test_only_a_release_may_be_absent(self, export, accepted):
+        result, packet, _ = export(accepted[0], fail={"work.read.item": NotFound()})
+        assert result.exit_code == 1 and packet is None
+
+    def test_an_older_server_does_not_say_what_blocks_from_other_repositories(self, env):
+        item = {"item": {"id": 1}, "events": [], "refs": [], "deps": {"blocked_by": []}}
+        read = lambda **deps: accepted_result.read_served(  # noqa: E731
+            lambda: {**item, "deps": {**item["deps"], **deps}}, lambda: {"decisions": []}, lambda: {"reservations": []}, None)
+        assert read()[2]["blockers_elsewhere"] is None
+        release = {"release": {"release_digest": "a" * 64}, "commits": [{"id": 1}]}
+        rows, *_ = accepted_result.read_served(
+            lambda: item, lambda: {"decisions": [{"release_digest": "a" * 64}]}, lambda: {"reservations": []}, lambda _: release)
+        assert [kind for kind, _ in rows] == ["item", "release", "release_commit", "decision"]
+        assert read(remote_blocked_by=[{}, {}])[2]["blockers_elsewhere"] == 2
 
 
 class TestSqlite(ServedExportContract):

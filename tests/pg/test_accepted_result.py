@@ -11,6 +11,7 @@ from sprintctl import accepted_result, db, effect_attempt as contract, pg
 from tests.pg._shared import PG_MARKS
 from tests.pg.test_effect_attempt import APPLIER, _app, attempts_store, current, opened  # noqa: F401
 from tests.pg.test_effect_intent import _get
+from tests.pg.test_project_deps import migrated, project  # noqa: F401
 from tests.pg.test_served_decisions import env  # noqa: F401
 from tests.test_accepted_result_served import ServedExportContract
 
@@ -117,3 +118,17 @@ def test_a_takeover_leaves_no_session_handle_in_a_postgresql_packet(store):
     assert removed == {("reservation", "interruption_reason"), ("reservation", "session_id"),
                        ("event", "payload.session_id"), ("event", "payload.previous_session_id"),
                        ("event", "payload.correlation_ref")}
+
+
+def test_blockers_in_other_repositories_are_counted_and_not_named(project):  # noqa: F811
+    project.add()
+    repo, item = project.blocked
+    packet = _packet(repo, pg, project.stores[repo], item)
+    assert packet["source"]["blockers_elsewhere"] == 1
+    assert project.blocker[0] not in json.dumps(packet) and "Release the harness" not in json.dumps(packet)
+    shown = accepted_result.render(accepted_result.inspect(packet))
+    assert "Blockers in other repositories: 1, not listed here" in shown
+    served = project.read("work.read.item", repo, {"item_id": item})
+    assert len(served["deps"]["remote_blocked_by"]) == 1
+    repo, item = project.blocker
+    assert _packet(repo, pg, project.stores[repo], item)["source"]["blockers_elsewhere"] == 0

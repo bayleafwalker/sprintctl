@@ -115,6 +115,8 @@ def _verified_packets(envelope: dict[str, Any]) -> tuple[dict, dict]:
     if any(not isinstance(reason, str) for reason in omissions.values()):
         raise PacketError("a result packet omission needs a reason")
     sources = {str(item["id"]): item for item in envelope["items"]}
+    if not set(packets) | set(omissions) <= set(sources):
+        raise PacketError("a result packet or omission is filed under an item that is not in the file")
     for source_id, packet in packets.items():
         try:
             _accepted_result.retained({
@@ -122,7 +124,7 @@ def _verified_packets(envelope: dict[str, Any]) -> tuple[dict, dict]:
         except PacketError as exc:
             raise PacketError(f"invalid result packet for item {source_id}: {exc}") from exc
         subject = packet["subject"]
-        if source_id not in sources or (str(subject["item_id"]), subject["aggregate_uuid"]) != (
+        if (str(subject["item_id"]), subject["aggregate_uuid"]) != (
             source_id, sources[source_id].get("aggregate_uuid")
         ):
             raise PacketError(f"invalid result packet for item {source_id}: it does not describe that item")
@@ -151,7 +153,7 @@ def _checked_envelope(envelope: Any) -> dict[str, Any]:
             raise ValueError(f"{section} must be a list of records")
     if any(type(item.get("track_id")) is not int for item in envelope["items"]):
         raise ValueError("every item needs an integer track_id")
-    for section in ("tracks", "items"):
+    for section in ("tracks", "items", "events"):
         ids = [row.get("id") for row in envelope[section]]
         if any(type(ident) is not int for ident in ids) or len(set(ids)) != len(ids):
             raise ValueError(f"every record in {section} needs its own integer id")
@@ -167,8 +169,9 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
     try:
         with open(input_path) as file:
             envelope = json.load(file)
-    except (OSError, json.JSONDecodeError) as exc:
-        click.echo(f"Failed to read {input_path}: {exc}", err=True)
+    except (OSError, ValueError, RecursionError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) else "it is not UTF-8 JSON"
+        click.echo(f"Failed to read the import file: {reason}", err=True)
         sys.exit(1)
 
     try:
@@ -250,8 +253,8 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
             f"Retained {imported_history_count} reserved typed event(s) as "
             "non-authoritative imported history."
         )
-    for source_id, reason in omissions.items():
-        click.echo(f"Source item {source_id} arrived without its result packet: {reason}", err=True)
+    for source_id in omissions:
+        click.echo(f"Source item {source_id} arrived without its result packet; the file gives the reason.", err=True)
 
 
 def _write_import(
