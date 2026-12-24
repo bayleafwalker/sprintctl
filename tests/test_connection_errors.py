@@ -196,7 +196,16 @@ MISPLACED = [
 ]
 
 
-@pytest.mark.parametrize("value", [URL, "postgresql://user:Qx7L k2Wv@db.invalid/work", "host=db.invalid password=Qx7Lk2Wv"])
+#: Forms in which no password can be recognised for certain are refused as well.
+UNCLEAR = [
+    "postgresql://u:Qx7Lk2Wv", "postgresql://u:Qx7Lk2Wv/Rt9Jm4Hs", "postgresql://u/x:Qx7Lk2Wv@h/w",
+    "postgresql://h/w?pass%77ord=Qx7Lk2Wv", "PGPASSWORD=Qx7Lk2Wv", "https://user:Qx7Lk2Wv@db.invalid/work",
+]
+
+
+@pytest.mark.parametrize(
+    "value", [URL, "postgresql://user:Qx7L k2Wv@db.invalid/work", "host=db.invalid password=Qx7Lk2Wv", *UNCLEAR]
+)
 @pytest.mark.parametrize(("args", "setting"), MISPLACED)
 def test_a_connection_string_in_another_setting_is_refused_by_name(args, setting, value, workspace, monkeypatch, runner):
     monkeypatch.setenv(setting, value)
@@ -227,6 +236,13 @@ def test_a_connection_string_in_another_setting_is_refused_by_name(args, setting
         ["remote-schema", "check", "--json", URL],
         ["item", "ref", "add", "--id", "1", "--type", "command", "--url", URL],
         ["remote-backfill", f"--repo-id={URL}"],
+        *([value] for value in UNCLEAR),
+        *(["import", "--file", value] for value in UNCLEAR),
+        *(["export", "--sprint-id", "1", "--output", value] for value in UNCLEAR),
+        *(["item", "ref", "add", "--id", "1", "--type", "command", "--url", value] for value in UNCLEAR),
+        ["item", "ref", "add", "--id", "1", "--type", "command", "--label", "migrate-to-remote", "--url", URL],
+        ["--repo-id", "remote-schema", "session", "resume", "--url", URL],
+        ["item", "status", "--id", "1", "--status", "active", "--reason", URL],
     ],
 )
 def test_a_connection_string_in_another_argument_is_refused(args, workspace, runner):
@@ -250,6 +266,8 @@ def test_a_bare_secret_in_a_mode_name_or_number_is_not_repeated(setting, workspa
     (marker / "backend.json").write_text('{"backend": "local", "repo_id": "here"}', encoding="utf-8")
     runner.invoke(cli, ["sprint", "create", "--name", "S", "--status", "active"])
     if setting == "SPRINTCTL_VUORO_PROFILE":
+        if sys.version_info < (3, 12):
+            pytest.skip("served mode needs Python 3.12")
         monkeypatch.setenv("SPRINTCTL_BACKEND", "served")
     monkeypatch.setenv(setting, "Qx7Lk2WvRt9Jm4Hs")
     named = False
@@ -301,6 +319,10 @@ def test_ordinary_values_and_prose_are_left_alone():
     for text in (f"Reject {URL} here", URL, "password = must rotate", "postgres://localhost: ask ops@team"):
         assert check(["item", "note", "--id", "1", "--summary", text], {}) is None
         assert check(["item", "add", f"--title={text}"], {}) is None
+    assert check(["--repo-id", "here", "remote-schema", "check", "--url", URL], {}) is None
+    assert check(["takeup", "take", "--context", "the password = b field is unlabeled"], {}) is None
+    for link in ("https://h:443/a@b", "http://localhost:3000/@fs/x", "https://o.invalid/x?password=reset"):
+        assert check(["item", "ref", "add", "--id", "1", "--type", "doc", "--url", link], {"SPRINTCTL_NOTE": link}) is None
     for value in ("/tmp/a@b:c.db", "https://example.invalid/a?b=c@d", "ssh://git@example.invalid/x", "a-b", "--password-file"):
         assert check(["--db", value], {"SPRINTCTL_DB": value, "SPRINTCTL_REPO_ID": "a-b"}) is None
 
@@ -321,6 +343,7 @@ def test_the_installed_command_prints_no_fragment(workspace):
 
 
 SECRET = "Qx7Lk2WvRt9Jm4Hs"  # synthetic; gitleaks:allow
+needs_served_mode = pytest.mark.skipif(sys.version_info < (3, 12), reason="served mode needs Python 3.12")
 SERVED_COMMANDS = [
     ["authority", "reconcile", "--json"],
     ["authority", "sync"],
@@ -333,6 +356,7 @@ SERVED_COMMANDS = [
 ]
 
 
+@needs_served_mode
 @pytest.mark.parametrize("args", SERVED_COMMANDS, ids=lambda args: " ".join(args[:2]))
 def test_a_served_command_does_not_print_what_the_client_raised(args, tmp_path, monkeypatch, runner):
     from sprintctl import served, vuoro_credentials
@@ -389,7 +413,8 @@ def _raw_served_output(source: str) -> list[int]:
         ):
             continue
         for handler in node.handlers:
-            if not (isinstance(handler.type, ast.Name) and handler.type.id == "Exception" and handler.name):
+            caught = {name.id for name in ast.walk(handler.type or ast.Name("Exception")) if isinstance(name, ast.Name)}
+            if not (caught & {"BaseException", "Exception", "RuntimeError"} and handler.name):
                 continue
             for inner in ast.walk(ast.Module(handler.body, [])):
                 shown = []
@@ -417,6 +442,8 @@ def test_no_handler_around_a_served_call_prints_the_exception():
     sample = "try:\n    _served.x()\nexcept Exception as exc:\n    {}"
     for body in ('click.echo(f"failed: {exc}")', "click.echo(str(exc))", 'result["error"] = str(exc)'):
         assert _raw_served_output(sample.replace("{}", body, 1)), body
+        both = sample.replace("except Exception", "except (ValueError, RuntimeError)")
+        assert _raw_served_output(both.replace("{}", body, 1)), body
 
 
 def test_a_refused_marker_or_profile_value_is_not_repeated(tmp_path):

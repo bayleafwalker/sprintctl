@@ -88,21 +88,44 @@ def driver_missing() -> RuntimeError:
     return RuntimeError(_Described("psycopg is not installed. Install sprintctl[remote]."))
 
 
-_PASSWORD_URI = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/]*:.*@", re.IGNORECASE | re.DOTALL)
-_PASSWORD_FIELD = re.compile(r"(?:^|[\s?&;'\"])(?:ssl)?password\s*=", re.IGNORECASE)
+#: A PostgreSQL URI anywhere in the value, with or without a password that can be recognised.
+_POSTGRES_URI = re.compile(r"postgres(?:ql)?://", re.IGNORECASE)
+#: Another URI with a user name and password before its path.
+_PASSWORD_URI = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/?#]*:[^\s/?#]*@", re.IGNORECASE)
+_PASSWORD_FIELD = re.compile(r"(?:^|[\s?&;'\"])(?:ssl|pg)?password\s*=", re.IGNORECASE)
+_WEB_LINK = re.compile(r"https?://\S*", re.IGNORECASE)
 #: Commands whose --url or --source-url is a connection string.
 _CONNECTING_COMMANDS = frozenset({"remote-schema", "migrate-to-remote", "remote-backfill"})
 _CONNECTION_OPTIONS = frozenset({"--url", "--source-url"})
 #: Options that hold prose or JSON, where text about a connection string is ordinary.
 _TEXT_OPTIONS = frozenset({
-    "--acceptance", "--assumption", "--description", "--detail", "--goal", "--label", "--name", "--note",
-    "--payload", "--query", "--rationale", "--reason", "--summary", "--tags", "--title",
+    "--acceptance", "--assumption", "--context", "--description", "--detail", "--goal", "--label", "--name",
+    "--note", "--payload", "--query", "--rationale", "--reason", "--summary", "--tags", "--title",
 })
+#: Here --reason is one of a fixed list, and a refused value is repeated.
+_REASON_IS_A_CHOICE = ("item", "status")
 
 
-def holds_password(value: str) -> bool:
-    """Whether ``value`` is or contains a connection string with a password."""
-    return bool(_PASSWORD_URI.search(value) or _PASSWORD_FIELD.search(value))
+def is_connection_string(value: str) -> bool:
+    """Whether ``value`` is or contains a connection string. A web link is one only with a user and password."""
+    return bool(
+        _POSTGRES_URI.search(value) or _PASSWORD_URI.search(value)
+        or _PASSWORD_FIELD.search(_WEB_LINK.sub("", value))
+    )
+
+
+def _command(args: Sequence[str]) -> tuple[str, ...]:
+    """The first two command names in ``args``, after the options of the root command."""
+    names: list[str] = []
+    skip = False
+    for argument in args:
+        if skip:
+            skip = False
+        elif argument.startswith("-"):
+            skip = argument == "--repo-id"
+        else:
+            names.append(argument)
+    return tuple(names[:2])
 
 
 def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str]) -> str | None:
@@ -113,9 +136,11 @@ def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str])
     is refused before anything can print it, and is not repeated here either.
     """
     for name, value in environ.items():
-        if name.startswith("SPRINTCTL_") and not name.endswith("_URL") and holds_password(value):
+        if name.startswith("SPRINTCTL_") and not name.endswith("_URL") and is_connection_string(value):
             return f"{name} holds a connection string, but expects another kind of value; only SPRINTCTL_URL takes one"
-    connecting = any(argument in _CONNECTING_COMMANDS for argument in args)
+    command = _command(args)
+    connecting = command[:1] and command[0] in _CONNECTING_COMMANDS
+    prose = _TEXT_OPTIONS - {"--reason"} if command == _REASON_IS_A_CHOICE else _TEXT_OPTIONS
     previous = ""
     for argument in args:
         head, separator, tail = argument.partition("=")
@@ -124,9 +149,9 @@ def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str])
         else:
             option, value = previous, argument
         previous = argument if re.fullmatch(r"--[a-z][a-z0-9-]*", argument) else ""
-        if option in _TEXT_OPTIONS or (connecting and option in _CONNECTION_OPTIONS):
+        if option in prose or (connecting and option in _CONNECTION_OPTIONS):
             continue
-        if holds_password(value):
+        if is_connection_string(value):
             where = f"the value after {option}" if option else "an argument"
             return f"{where} is a connection string; pass one only as --url of a PostgreSQL command or in SPRINTCTL_URL"
     return None
