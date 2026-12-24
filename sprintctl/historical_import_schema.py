@@ -139,8 +139,11 @@ def _orphaned_rows(cur) -> bool:
     """Rows that claim to be imported although no storage backs them.
 
     A restore may have dropped both store and marker, or an older release,
-    which does not reserve the kind, may have written them.
+    which does not reserve the kind, may have written them. A role that may read
+    only the catalog cannot tell, and must still get a handshake.
     """
+    if _rows(cur, "SELECT has_table_privilege(to_regclass('evidence_item'),'SELECT')") != [[True]]:
+        return False
     return _rows(
         cur,
         "SELECT EXISTS(SELECT 1 FROM evidence_item "
