@@ -2,47 +2,104 @@
   "schema_version": "test-context/v1",
   "id": "sprintctl.authority.claim-partition-expiry",
   "owner_repo": "sprintctl",
-  "subject": "exclusive-claim-expiry-reassignment-and-stale-owner-return",
+  "subject": "advisory-reservation-takeover-and-hosted-lease-expiry-when-a-partitioned-session-returns",
   "contract_ref": {
-    "doc_id": "adr-outbox-sync-model",
-    "revision": "git:75d3c0c889a477ea56790371acae18f1dd7541b6"
+    "doc_id": "sprintctl.reservation-model",
+    "revision": "git:2ee1ca2"
   },
-  "source_of_truth": "sqlite-or-repository-scoped-postgres-claim-rows-and-backend-time",
+  "source_of_truth": "reservation-rows-on-both-backends-and-postgresql-work-lease-rows-with-the-authority-clock",
   "depth": 2,
-  "backends": ["sqlite", "postgres"],
-  "actors": ["partitioned-owner", "replacement-owner", "remote-authority"],
-  "initial_state": ["item=pending", "active-exclusive-claims=0"],
+  "backends": [
+    "sqlite",
+    "postgres"
+  ],
+  "actors": [
+    "partitioned-session",
+    "replacement-session",
+    "remote-authority"
+  ],
+  "initial_state": [
+    "item=pending",
+    "active-reservations=0",
+    "active-leases=0"
+  ],
   "operations": [
-    {"name": "acquire-exclusive-claim", "actors": ["partitioned-owner"]},
-    {"name": "expire-during-partition", "actors": ["remote-authority"], "synchronization": "deterministic backend-time fault hook after first claim commit"},
-    {"name": "reassign-exclusive-claim", "actors": ["replacement-owner"], "synchronization": "independent connection after expiry is visible"},
-    {"name": "heartbeat-stale-proof", "actors": ["partitioned-owner"], "synchronization": "independent connection after replacement claim commit"}
+    {
+      "name": "reserve-item",
+      "actors": [
+        "partitioned-session"
+      ]
+    },
+    {
+      "name": "take-over-with-interrupt-existing",
+      "actors": [
+        "replacement-session"
+      ],
+      "synchronization": "independent connection after the first reservation commit"
+    },
+    {
+      "name": "touch-displaced-reservation",
+      "actors": [
+        "partitioned-session"
+      ],
+      "synchronization": "after the takeover commit"
+    },
+    {
+      "name": "heartbeat-or-report-on-a-stale-lease",
+      "actors": [
+        "partitioned-session",
+        "remote-authority"
+      ],
+      "synchronization": "after the authority clock passes the lease TTL"
+    }
   ],
   "consistency": {
     "target": "application-invariant",
-    "object": "time-bounded-exclusive-claim-validity"
+    "object": "reservation-visibility-and-hosted-lease-validity"
   },
   "assumptions": {
     "isolation": "SQLite reserved writer transactions or PostgreSQL READ COMMITTED transactions",
-    "clock": "backend clock determines expiry",
+    "clock": "the authority clock decides lease staleness; reservations never expire",
     "fairness": "none"
   },
-  "bounds": {"actors": 2, "claims_per_item": 2, "independent_connections": 2, "partitions": 1},
+  "bounds": {
+    "actors": 2,
+    "reservations_per_item": 2,
+    "independent_connections": 2,
+    "partitions": 1
+  },
   "invariants": [
-    "expired-grant-is-not-presented-as-valid",
-    "replacement-grant-prevents-stale-proof-from-reviving-exclusive-authority",
-    "at-most-one-live-exclusive-owner-outside-authorized-delegation",
-    "expiry-is-not-reported-as-a-fencing-token"
+    "an-interrupted-reservation-cannot-be-touched-back-to-active",
+    "a-reservation-never-grants-or-blocks-an-item-mutation",
+    "an-expired-lease-cannot-heartbeat",
+    "a-superseded-lease-keeps-its-report-but-cannot-settle",
+    "neither-mechanism-is-reported-as-a-fencing-token"
   ],
-  "faults": ["claim-expires-while-owner-is-partitioned", "old-owner-returns-after-reassignment"],
-  "oracles": ["active-claim-query", "accepted-rejected-operation-history", "backend-parity-diff"],
+  "faults": [
+    "session-partitioned-while-reserved",
+    "lease-expires-while-holder-is-partitioned",
+    "old-holder-returns-after-takeover"
+  ],
+  "oracles": [
+    "active-reservation-query",
+    "work-lease-state-query",
+    "accepted-rejected-operation-history"
+  ],
   "implementation_anchors": [
-    "sprintctl/db.py:create_claim",
-    "sprintctl/db.py:heartbeat_claim",
-    "sprintctl/pg.py:create_claim",
-    "sprintctl/pg.py:heartbeat_claim",
-    "tests/test_authority_fault_protocol.py:test_sqlite_partition_expiry_reassignment_rejects_stale_heartbeat",
-    "tests/test_pg_integration.py:TestAuthorityFaultHistories"
+    "sprintctl/db.py:reserve",
+    "sprintctl/db.py:touch_reservation",
+    "sprintctl/pg.py:reserve",
+    "sprintctl/pg.py:touch_reservation",
+    "sprintctl/pg.py:heartbeat_lease",
+    "sprintctl/pg.py:complete_lease",
+    "tests/test_authority_fault_protocol.py:test_sqlite_partition_reassignment_rejects_stale_reservation_touch",
+    "tests/pg/test_authority.py:TestAuthorityFaultHistories",
+    "tests/pg/test_work_lease.py:TestHeartbeat.test_an_expired_lease_cannot_heartbeat_even_when_nobody_took_it",
+    "tests/pg/test_work_lease.py:TestOperatorLeaseContract"
   ],
-  "expansions": ["semantic-doc", "concurrent-history", "fault-scenario"]
+  "expansions": [
+    "semantic-doc",
+    "concurrent-history",
+    "fault-scenario"
+  ]
 }

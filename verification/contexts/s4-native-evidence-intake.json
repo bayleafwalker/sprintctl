@@ -100,7 +100,7 @@
   "implementation_anchors": [
     "sprintctl/evidence_intake.py::capture",
     "sprintctl/evidence_intake.py::synchronize",
-    "sprintctl/work_application.py::_evidence_append",
+    "sprintctl/work_application.py:WorkApplication._evidence_append",
     "tests/pg/test_native_evidence_intake.py::test_two_durable_producers_race_through_native_ledger"
   ],
   "expansions": [

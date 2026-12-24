@@ -47,7 +47,7 @@
     "sprintctl/pg.py:close_sprint_with_boundary_event",
     "tests/test_core.py:TestStatusTransitions",
     "tests/test_maintain.py:TestSprintStatusCmd",
-    "tests/test_pg_integration.py:TestWorkItem",
-    "tests/test_pg_integration.py:TestSprint"
+    "tests/pg/test_work_item.py:TestWorkItem",
+    "tests/pg/test_sprint_track.py:TestSprint"
   ]
 }

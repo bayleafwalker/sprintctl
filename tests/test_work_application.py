@@ -558,6 +558,8 @@ def test_catalog_covers_served_work_surfaces_and_legacy_inventory():
         "work.evidence.ingest",
         "work.batch.apply",
         "work.project.batch",
+        "work.project.dep.add-v1",
+        "work.project.dep.remove-v1",
         "work.maintenance.prepare",
         "work.maintenance.transition",
         "work.maintenance.recovery-record",
@@ -2401,7 +2403,7 @@ _ADDITIONAL_READ_HANDLERS = {
 def test_repository_read_retry_classification_matches_the_owner_catalog():
     project_reads = {
         "work.project.context", "work.project.sprints", "work.project.items",
-        "work.project.next-work", "work.project.next-work-explain",
+        "work.project.next-work", "work.project.next-work-explain", "work.project.dep.list-v1",
     }
     assert {c.name for c in WORK_OPERATION_CONTRACTS
             if c.name.startswith("work.project.") and c.execution_semantics == "read"} == project_reads

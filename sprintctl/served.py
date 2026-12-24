@@ -602,6 +602,37 @@ def project_next_work(
     )
 
 
+def project_dep_add(served_profile: ServedProfile, *, blocker: str, blocked: str) -> dict[str, Any]:
+    """Record that ``blocker`` must finish before ``blocked`` (both ``repo#id``)."""
+    return _project_dep_write(
+        served_profile, "work.project.dep.add-v1", {"blocker": blocker, "blocked": blocked}
+    )
+
+
+def project_dep_remove(
+    served_profile: ServedProfile, *, item: str, project_dep_id: int
+) -> dict[str, Any]:
+    return _project_dep_write(
+        served_profile, "work.project.dep.remove-v1", {"item": item, "project_dep_id": project_dep_id}
+    )
+
+
+def _project_dep_write(
+    served_profile: ServedProfile, operation: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    key = uuid.uuid4().hex
+    return asyncio.run(_invoke_operation(
+        served_profile, operation, {**arguments, "idempotency_key": key}, idempotency_key=key
+    ))
+
+
+def project_deps(served_profile: ServedProfile, *, item: str | None = None) -> dict[str, Any]:
+    """List the project's dependencies between repositories, or one item's."""
+    return asyncio.run(
+        _invoke_operation(served_profile, "work.project.dep.list-v1", {"item": item})
+    )
+
+
 def project_items(
     served_profile: ServedProfile,
     *,
@@ -883,6 +914,9 @@ __all__ = [
     "item_ref_remove",
     "lifecycle_arbitrate",
     "maintain_check",
+    "project_dep_add",
+    "project_dep_remove",
+    "project_deps",
     "project_next_work",
     "project_items",
     "project_context",

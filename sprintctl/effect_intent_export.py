@@ -69,10 +69,11 @@ def export_proposal(backend, store, intent_id: str, revision: int,
         with backend.repeatable_read_snapshot(store) as snapshot:
             if version == 3:
                 from .effect_verification_export_index import inspect_catalog
+                from .pg_migrations import MAXIMUM_SCHEMA_VERSION
                 with snapshot.conn.cursor() as cur:
                     cur.execute("SELECT version FROM schema_version")
                     versions = cur.fetchall()
-                    _require(len(versions) == 1 and versions[0]["version"] in (24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35),
+                    _require(len(versions) == 1 and 24 <= versions[0]["version"] <= MAXIMUM_SCHEMA_VERSION,
                              "proposal-verification-index-unavailable")
                     index = inspect_catalog(cur)
                 _require(index["available"] and index["complete"], "proposal-verification-index-unavailable")

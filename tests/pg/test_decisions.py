@@ -356,6 +356,8 @@ class TestSchema14Fold:
                 patch.setattr(pg_migrations, "compatibility_handshake", lambda store: {"compatible": True})
                 pg_migrations.migrate_schema(store)
             with conn.cursor() as cur:
+                cur.execute("DROP TABLE project_dep")
+                store.remote_schema_version = 13
                 cur.execute("UPDATE schema_version SET version = 13")
                 cur.execute("SELECT to_regclass('work_decision') AS relation")
                 assert cur.fetchone()["relation"] is None
