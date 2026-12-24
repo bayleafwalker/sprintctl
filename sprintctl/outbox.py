@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -154,6 +155,36 @@ def _record_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_FINGERPRINTED = (
+    "schema_version", "record_class", "event_type", "actor", "runtime_session_id",
+    "occurred_at", "basis_revision", "correlation_id", "causation_id", "payload_sha256",
+)
+
+
+def row_intact(row: Mapping[str, Any]) -> bool:
+    """True if a stored row still matches both digests written when it was appended.
+
+    An outbox from before ``record_sha256`` existed has only the payload's.
+    """
+    try:
+        if _canonical_payload(json.loads(row["payload"]))[2] != row["payload_sha256"]:
+            return False
+        return "record_sha256" not in row or row["record_sha256"] == _record_fingerprint(
+            **{name: row[name] for name in _FINGERPRINTED}
+        )
+    except (LookupError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def damaged_rows(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return the event id and sequence of every row that no longer matches its digests."""
+    return {
+        row["event_id"]: row["origin_seq"]
+        for row in map(dict, conn.execute("SELECT * FROM outbox_record ORDER BY origin_seq"))
+        if not row_intact(row)
+    }
+
+
 def _required_text(value: str, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"outbox {field} must be a non-empty string")
@@ -196,9 +227,24 @@ def _initialize_schema_after_wal(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def make_private_directory(path: Path) -> None:
+    """Create ``path`` as a 0700 directory, with any missing parents.
+
+    ``mkdir(mode=0o700)`` is filtered by the umask and inherits S_ISGID from a
+    setgid parent, so the resulting mode is set explicitly. A directory that
+    already exists is left untouched: creation never silently repairs it.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        return
+    os.chmod(path, 0o700)
+
+
 def open_outbox(path: Path) -> sqlite3.Connection:
     """Open and initialize a local producer outbox at ``path``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_private_directory(path.parent)
     for attempt in range(len(_WAL_BUSY_RETRY_DELAYS_SECONDS) + 1):
         conn = sqlite3.connect(str(path), timeout=30)
         try:
@@ -585,6 +631,7 @@ __all__ = [
     "get_origin_stream_id",
     "init_outbox",
     "list_records",
+    "make_private_directory",
     "open_outbox",
     "start_fresh_stream",
 ]
