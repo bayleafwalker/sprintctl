@@ -69,7 +69,7 @@ def main(state_dir: str, *missing_operations: str) -> None:
     db.init_db(store)
 
     class Revoked(IdentityResolutionError):
-        # The code the hosted gateway answers with.
+        # A gateway in front of the service may answer with this code.
         code = "identity-revoked"
 
     def resolve(request) -> Identity:

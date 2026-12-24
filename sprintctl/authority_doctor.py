@@ -17,7 +17,7 @@ import sqlite3
 import stat
 from uuid import UUID
 
-from . import authority_config, authority_recovery, contracts, outbox, pg, served
+from . import authority_config, authority_recovery, connection_errors, contracts, outbox, pg, served
 
 MAX_RECEIPTS = 10_000
 MAX_RECEIPT_BYTES = 1_048_576
@@ -28,12 +28,6 @@ MAX_LISTED_RETIRED = 100
 MAX_ARCHIVES = 100
 # The served operations that carry this checkout's authority commands.
 COMMAND_OPERATIONS = ("work.lifecycle.arbitrate", "work.batch.apply")
-# Refusal codes that are repeated in a report.  Any other code is not shown:
-# text a server or driver chose could carry a credential.
-SERVER_CODES = frozenset({
-    "authority-denied", "authority-required", "credential-invalid", "identity-invalid",
-    "identity-required", "identity-revoked", "principal-epoch-stale", "repo-unauthorized",
-})
 _TEXT_COLUMNS = (
     "origin_stream_id", "event_id", "record_class", "event_type", "actor",
     "runtime_session_id", "occurred_at", "basis_revision", "correlation_id",
@@ -97,7 +91,7 @@ def served_failure(exc: Exception, otherwise: str) -> dict:
     evidence = {}
     if type(status) is int:
         evidence["http_status"] = status
-        if isinstance(code, str) and code in SERVER_CODES:
+        if isinstance(code, str) and code in connection_errors.SERVER_CODES:
             evidence["server_code"] = code
     if isinstance(exc, CredentialResolutionError):
         return _check("fail", "credential-file-unusable", next_step=(

@@ -14,6 +14,12 @@ from collections.abc import Mapping, Sequence
 
 INVALID = "invalid connection string; percent-encode reserved characters in the user name and password"
 UNKNOWN = "connection failed; check the host, port, database, user and TLS settings"
+#: Refusal codes of a served call that may be shown. Any other is only counted
+#: as a refusal: a proxy or a wrong server can put any text there.
+SERVER_CODES = frozenset({
+    "authority-denied", "authority-required", "credential-invalid", "identity-invalid",
+    "identity-required", "identity-revoked", "principal-epoch-stale", "repo-unauthorized",
+})
 #: First match wins. The patterns only choose a reason; what they match is not shown.
 _REASONS = tuple((re.compile(pattern, re.IGNORECASE), reason) for pattern, reason in (
     (r"password authentication failed|no password supplied", "the server refused the user name or password"),

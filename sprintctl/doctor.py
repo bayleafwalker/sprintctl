@@ -56,13 +56,6 @@ SERVED_CONDITIONS: dict[str, tuple[int, str]] = {
            "Resolve the reported error, then run sprintctl doctor again."),
 }
 
-# Refusal codes that are repeated.  Any other is only counted as a refusal: a
-# proxy or a wrong server can put any text there.
-_SERVER_CODES = frozenset({
-    "authority-denied", "authority-required", "credential-invalid", "identity-invalid",
-    "identity-required", "identity-revoked", "principal-epoch-stale", "repo-unauthorized",
-})
-
 REINSTALL_GUIDANCE = {
     "pipx": "pipx upgrade sprintctl",
     "uv": "uv tool upgrade sprintctl",
@@ -316,7 +309,7 @@ def _served_rejection(exc: Exception) -> tuple[str | None, int | None, str]:
             pass
         if isinstance(status, int):
             detail = f"the server answered HTTP {status}"
-            if isinstance(code, str) and code in _SERVER_CODES:
+            if isinstance(code, str) and code in _connection_errors.SERVER_CODES:
                 detail += f" {code}"
     return (code if isinstance(code, str) else None,
             status if isinstance(status, int) else None, detail)
