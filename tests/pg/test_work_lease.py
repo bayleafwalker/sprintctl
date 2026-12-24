@@ -1616,7 +1616,7 @@ class TestVerificationProfilesAsRequirementSets:
         pg.release_reservation(store, reservation["id"])
         return reservation
 
-    @pytest.mark.parametrize("profile", ["role-separated", "identity-separated", "human-authorized"])
+    @pytest.mark.parametrize("profile", ["role-separated", "human-authorized"])
     def test_an_unenforced_profile_is_refused_when_the_contract_is_written(self, store, profile):
         (item,) = _items(store)
         with pytest.raises(ValueError, match="not enforced yet"):
@@ -1679,7 +1679,7 @@ class TestVerificationProfilesAsRequirementSets:
             "profile": "checked", "requirements": ["checks"], "required_checks": ["lint", "tests"],
         }
 
-    @pytest.mark.parametrize("profile", ["role-separated", "identity-separated", "human-authorized", "Checked", 7])
+    @pytest.mark.parametrize("profile", ["role-separated", "human-authorized", "Checked", 7])
     def test_a_stored_unenforced_or_malformed_profile_refuses_claims(self, store, profile):
         """Fail closed: a contract stored before the refusal existed cannot
         be leased, rather than being leased under a bar nothing checks."""
@@ -1852,7 +1852,7 @@ class TestAwaitingReportStamping:
         )
 
     @pytest.mark.parametrize("route", _ACCEPT_ROUTES)
-    @pytest.mark.parametrize("profile", ["role-separated", "identity-separated", "human-authorized"])
+    @pytest.mark.parametrize("profile", ["role-separated", "human-authorized"])
     def test_every_accept_path_stamps_an_unverified_pin_without_attesting_it(
         self, store, tmp_path, route, profile,
     ):
@@ -1897,6 +1897,9 @@ class TestAwaitingReportStamping:
         # Nothing waits: a later claim meets the stored bar's own refusal,
         # not work-awaiting-verification.
         _backdate(store, lease, 3601)
+        if profile == "identity-separated":  # enforced now, so the work can be claimed
+            assert _claim(store, B, item, _run(store, B), f"zero-{profile}-b")["took_over"] == lease
+            return
         assert _refused(lambda: _claim(store, B, item, _run(store, B), f"zero-{profile}-b")).code == (
             "verification-unsupported"
         )

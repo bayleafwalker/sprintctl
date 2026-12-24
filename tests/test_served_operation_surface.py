@@ -97,6 +97,7 @@ PUBLISHED_OPERATIONS = (
         "work.outcome.accept-v1",
         "work.outcome.review-queue-v1",
         "work.outcome.review-v1",
+        "work.outcome.verify-v1",
         "work.project.batch",
         "work.project.context",
         "work.project.dep.add-v1",

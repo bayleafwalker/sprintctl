@@ -43,6 +43,7 @@ no migration or DDL.
 | Bounded parking history (agentops#2826) | `work.lease.parking-context-v1` | read, `work:read`, no key; item-scoped public work facts, never a private evidence-chain read |
 | Effect intents (0.11.0, schema 19) | `work.effect.propose-v1`, `work.effect.get-v1`, `work.effect.list-proposed-v1`, `work.effect.accept-v1`, `work.effect.reject-v1`, `work.effect.mark-applied-v1` | propose requires an `idempotency_key` argument (write-tool ledger); every other operation forbids one, and a transition is a compare-and-set on `revision` and `canonical_intent_digest` |
 | Work leases (0.9.0, schema 18; report-outcome from 0.10.0) | `work.lease.acquire-v1`, `work.lease.heartbeat-v1`, `work.lease.report-outcome-v1` (and its deprecated alias `work.lease.complete-v1`), `work.lease.read-v1` | acquire and report-outcome require an `idempotency_key` argument (write-tool ledger); heartbeat and read forbid one |
+| [Independent checks](independent-checks.md) (0.37.0, schema 29) | `work.outcome.verify-v1` | write, `work.outcome.verify`, requires an `idempotency_key` argument and the same key on the invocation |
 
 Every operation declares JSON Schema 2020-12 input and result contracts,
 authority, execution semantics, idempotency behavior and required client
@@ -438,8 +439,7 @@ default). A claim naming `ttl_seconds` is `invalid-arguments` (422).
     verification profile <profile>" and the report's `payload_digest` as
     evidence; the item becomes done and its dependents can become ready.
   - `awaiting-verification`: the bar needs a verifier role, a separate
-    verifier identity or a human (only a contract stored before 0.10.0, or
-    a lease pinned under 0.9.0, can still ask for one), and every
+    verifier identity or a human, and every
     requirement the authority can evaluate is met (a report with no checks
     under a bar that includes `checks` is rejected, not deferred); the
     report waits for a decision, the lease stays, and nobody can claim the
@@ -448,11 +448,11 @@ default). A claim naming `ttl_seconds` is `invalid-arguments` (422).
     command, whoever records it -- is stamped on every waiting report of
     the item: a report whose lease was since superseded becomes `rejected`
     with `claim-superseded` (a superseded lease never settles work); on an
-    `accept`, a report pinned to a verifier role, verifier identity or
-    human (today every waiting report is) becomes `rejected` with
-    `decided-accept-unverified`,
-    because no decision path checks that requirement yet and the report
-    must not read as a verification that happened; any other kind makes it
+    `accept`, a report pinned to a verifier role or a human becomes
+    `rejected` with `decided-accept-unverified`, because a plain accept
+    checks neither and the report must not read as a verification that
+    happened; under a separate verifier identity a plain `accept` is refused,
+    and only [`work.outcome.verify-v1`](independent-checks.md) settles; any other kind makes it
     `rejected` with `decided-<kind>` (schema 18 ties a `decision_id` to a
     settled report only, so the item's decision event is the link). The
     report and its payload stay either way.
@@ -477,11 +477,12 @@ default). A claim naming `ttl_seconds` is `invalid-arguments` (422).
   `+` (for example `checked+human-authorized`), with its `requirements`
   listed. The lease pins the bar it was acquired under, and settlement uses
   the union of the pinned and the current bar. Only `checks` can be met by
-  the holder's own report, so a contract may name only `self-reported` or
-  `checked` when it is written; `role-separated`, `identity-separated` and
-  `human-authorized` are refused until verifier enforcement exists, and so
-  is `self-reported` together with `evidence_obligations`. A stored contract
-  naming one of the three (written by 0.9.0), or a stored value that is not
+  the holder's own report. A contract may name `self-reported`, `checked` or
+  `identity-separated` ([independent checks](independent-checks.md)) when it is
+  written; `role-separated` and a plain `human-authorized` are refused because
+  nothing enforces them, and so is `self-reported` together with
+  `evidence_obligations`. A stored contract naming one of those two (written by
+  0.9.0), or a stored value that is not
   a profile name at all (which counts as `human-authorized`), fails closed:
   the item cannot be leased (`verification-unsupported`), and a lease
   already pinned under it never settles from the holder's report: its

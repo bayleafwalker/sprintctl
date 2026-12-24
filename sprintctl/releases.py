@@ -56,12 +56,15 @@ VERIFICATION_REQUIREMENTS: dict[str, frozenset[str]] = {
     "identity-separated": frozenset({"checks", "verifier-identity"}),
     "human-authorized": frozenset({"human-authorization"}),
 }
-#: The requirements the owner can evaluate itself today.  A profile needing
-#: anything else is refused when a contract is written (agentops#2539): no
-#: verifier-role, verifier-identity or human-authorization check exists in
-#: the decision path yet, and accepting the name would promise a bar nothing
-#: enforces.
-ENFORCED_REQUIREMENTS = frozenset({"checks"})
+#: What the lease holder's own report can satisfy.
+HOLDER_REQUIREMENTS = frozenset({"checks"})
+#: The requirements the PostgreSQL owner can evaluate.  A profile needing
+#: anything else is refused when a contract is written (agentops#2539):
+#: accepting the name would promise a bar nothing enforces.  Verifier identity
+#: is evaluated by :mod:`sprintctl.independent_checks`.
+ENFORCED_REQUIREMENTS = HOLDER_REQUIREMENTS | {"verifier-identity"}
+#: Settled only by a verdict from a principal that never held the lease.
+INDEPENDENT_PROFILE = "identity-separated"
 BROWSER_REVIEW_PROTOCOL = "browser-outcome-v1"
 SUPPORTED_VERIFICATION_PROFILES = tuple(
     profile for profile in VERIFICATION_PROFILES

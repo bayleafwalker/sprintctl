@@ -43,6 +43,7 @@ from . import reservation as _reservation
 from . import reservation_policy as _policy
 from . import connection_errors as _connection_errors
 from . import contracts as _contracts
+from . import independent_checks as _independent
 from . import backlogcore as _backlogcore
 from . import maintaincore as _maintaincore
 from . import decisions as _decisions
@@ -3845,6 +3846,13 @@ def _carryover_transaction(store: PgStore):
                 # Copied edges lock the items at their other end, so carries
                 # serialize per repository, in the claim paths' lock order.
                 _lock_repo_for_claims(cur, store)
+
+                def decide(item, decision):
+                    _independent.carry(
+                        cur, store, int(item["id"]), decision["superseded_by_item_id"], actor=decision["actor"],
+                    )
+                    return _decide_locked(cur, store.repo_id, item, decision)
+
                 yield _maintaincore.CarryoverParticipant(
                     get_sprint=lambda sid: get_sprint(store, sid),
                     lock_item=lambda iid: wi.lock_for_update("work_item", iid),
@@ -3852,7 +3860,7 @@ def _carryover_transaction(store: PgStore):
                     create_track=lambda sid, name: _trackcore.get_or_create_track(track, sid, name),
                     create_item=lambda *args, **kwargs: _workitemcore.create_work_item(wi, *args, **kwargs),
                     insert_event=lambda *args, **kwargs: _insert_event(store, *args, **kwargs),
-                    decide=lambda item, decision: _decide_locked(cur, store.repo_id, item, decision),
+                    decide=decide,
                     get_item=lambda iid: get_work_item(store, iid),
                     list_blocking=lambda iid: _depcore.list_deps_blocking(dep, iid),
                     list_blocked_by=lambda iid: _depcore.list_deps_blocked_by(dep, iid),
@@ -4104,6 +4112,14 @@ def _decide_locked(
         and _requires_browser_review(cur, repo_id, int(item["id"]))
     ):
         raise InvalidTransition("This release requires acceptance of an exact report by a browser reviewer")
+    if (
+        decision["kind"] == "accept" and reviewed_report_id is None
+        and _independent.required(cur, repo_id, int(item["id"]))
+    ):
+        raise InvalidTransition(
+            "This work requires independent checks: another principal must verify its exact report "
+            f"with {_independent.OPERATION}"
+        )
 
     def successor_exists(superseded_by):
         cur.execute(
@@ -4198,7 +4214,7 @@ def _stamp_awaiting_reports(
       0.9.0 let such a lease be taken over while its report waited);
     - a report-bound review settles only the explicitly reviewed report;
     - a generic ``accept`` settles a report whose bar the owner can evaluate
-      (``releases.ENFORCED_REQUIREMENTS``) and names the decision; a
+      (``releases.HOLDER_REQUIREMENTS``) and names the decision; a
       report pinned to a verifier or human requirement nothing checked
       (a 0.9.0 ``role-separated``, ``identity-separated`` or
       ``human-authorized`` pin) is ``rejected`` with
@@ -4227,15 +4243,13 @@ def _stamp_awaiting_reports(
         elif reviewed_report_id is not None:
             reason = None if row["report_id"] == reviewed_report_id else "different-report-accepted"
         elif set(_verification(row["verification_profile"], [])["requirements"]) - (
-            _releases.ENFORCED_REQUIREMENTS
+            _releases.HOLDER_REQUIREMENTS
         ):
             reason = "decided-accept-unverified"
         else:
             # Unreachable today: a report waits only when its bar has a
-            # requirement outside ENFORCED_REQUIREMENTS.  Revisit before a
-            # verifier requirement joins that set -- an accept must then
-            # prove the verifier (role, identity, human) before it settles
-            # an old waiting report, not merely be an accept.
+            # requirement outside HOLDER_REQUIREMENTS, and those are settled
+            # by a verdict or review that names the report.
             reason = None
         if reason is None:
             cur.execute(
@@ -7441,7 +7455,7 @@ HEARTBEAT_INTERVAL_DIVISOR = 5
 #: The verification profiles the owner knows by name (vuoro-cloud
 #: 19-PRODUCT-POSITIONING-AND-PROOF.md "Verification profiles"), each a set
 #: of requirements (releases.VERIFICATION_REQUIREMENTS).  Only requirements
-#: in releases.ENFORCED_REQUIREMENTS can be met by the holder's own report.
+#: in releases.HOLDER_REQUIREMENTS can be met by the holder's own report.
 VERIFICATION_PROFILES = _releases.VERIFICATION_PROFILES
 DEFAULT_VERIFICATION_PROFILE = "checked"
 #: Who records a settlement decision: the owner, never the reporting holder.
@@ -7733,6 +7747,9 @@ def _verification_refusal(
     verifier the owner cannot check yet.  Leasing the item would promise a
     settlement bar nothing enforces: refuse, fail closed."""
     unenforced = set(pinned["requirements"]) - _releases.ENFORCED_REQUIREMENTS
+    if unenforced and "verifier-identity" in pinned["requirements"]:
+        # No operation satisfies both, so neither counts as enforced here.
+        unenforced.add("verifier-identity")
     if unenforced == {"human-authorization"} and _requires_browser_review(
         cur, store.repo_id, work_item_id,
     ):
@@ -8318,6 +8335,9 @@ def verification_config(cur: Any, store: PgStore, work_item_id: int) -> dict:
         (store.repo_id, work_item_id),
     )
     configs = [_contract_verification(row["acceptance_contract"]) for row in cur.fetchall()]
+    if _independent.required(cur, store.repo_id, work_item_id):
+        # Unlike the rest of the bar, this outlives a revise decision.
+        configs.append(_contract_verification({"verification_profile": _releases.INDEPENDENT_PROFILE}))
     if not configs:
         return _contract_verification({})
     return _combined(*configs)
@@ -8345,7 +8365,7 @@ def _verification_verdict(config: Mapping[str, Any], checks: list) -> tuple[str,
         return "rejected", f"required checks not reported as passed: {missing}"
     if "checks" in requirements and not checks:
         return "rejected", f"profile {config['profile']} needs at least one reported check"
-    if requirements - _releases.ENFORCED_REQUIREMENTS:
+    if requirements - _releases.HOLDER_REQUIREMENTS:
         return "awaiting-verification", None
     return "settled", None
 
@@ -8665,6 +8685,13 @@ def complete_lease(
         else:
             disposition, detail = _verification_verdict(config, checks)
             reason_code = "verification-unsatisfied" if disposition == "rejected" else None
+            if disposition == "awaiting-verification" and "verifier-identity" in config["requirements"]:
+                failing = _independent.denied(
+                    cur, store.repo_id, run_id, lease["acquired_at"], [c["name"] for c in checks],
+                )
+                if failing:
+                    disposition = "rejected"
+                    reason_code, detail = _independent.contradiction(failing)
         if disposition == "settled":
             rationale = (
                 f"accepted under verification profile {config['profile']}: "
