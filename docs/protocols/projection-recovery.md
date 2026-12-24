@@ -37,8 +37,9 @@ than a fabricated current projection.
 
 `tests/_adr_protocol_map.py` names the contexts and tests for all 14 failure
 cases and 9 invariants of the [outbox ADR](../plans/adr-outbox-sync-model.md),
-and `tests/test_adr_protocol_coverage.py` breaks each invariant in turn to show
-that its test notices.
+and each invariant is broken on purpose to show that its test notices:
+invariants 2 and 8 in `tests/pg/test_seeded_protocol_violations.py`, which needs
+PostgreSQL, and the others in `tests/test_adr_protocol_coverage.py`.
 
 The PostgreSQL expansion is guarded by disposable credentials and repository
 scope. The committed packet
