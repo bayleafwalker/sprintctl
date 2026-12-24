@@ -50,7 +50,8 @@ def test_schema_compatibility_reference_states_the_shipped_range():
     )
     low, high = pg_migrations.MINIMUM_SCHEMA_VERSION, pg_migrations.MAXIMUM_SCHEMA_VERSION
     assert f"accepts remote schema versions {low} through {high}," in reference
-    assert f"`MAXIMUM_SCHEMA_VERSION` is {high}" in reference
+    assert f"`MINIMUM_SCHEMA_VERSION` is {low}," in reference
+    assert f"`MAXIMUM_SCHEMA_VERSION` and `remote-schema-version` are {high}." in reference
 
 
 def test_remote_ingest_context_covers_retry_gap_and_cursor_protocol():
