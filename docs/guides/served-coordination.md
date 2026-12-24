@@ -62,9 +62,9 @@ IDs.
 | Read/remove refs | `item ref list --id appservice#42 --json`; `item ref remove --id appservice#42 --ref-id 3` | `work.read.item`; `work.item.ref.remove` |
 | Read/add repository dependencies | `item dep list --id appservice#42 --json`; `item dep add --id appservice#42 --blocks-item-id appservice#43` | `work.read.item`; `work.item.dep.add` |
 | Remove repository dependency | `item dep remove --id appservice#42 --dep-id 3` | `work.item.dep.remove` |
-| Add a dependency between repositories | `item dep add --project --id agentops#7 --blocks-item-id appservice#42` | `work.project.dep.add-v1` |
-| List dependencies between repositories | `item dep list --project --json`; `item dep list --project --id appservice#42 --json` | `work.project.dep.list-v1` |
-| Remove a dependency between repositories | `item dep remove --project --id appservice#42 --dep-id 9` | `work.project.dep.remove-v1` |
+| Add a dependency between repositories | `item dep add --project --id agentops#7 --blocks-item-id outctl#42` | `work.project.dep.add-v1` |
+| List dependencies between repositories | `item dep list --project --json`; `item dep list --project --id outctl#42 --json` | `work.project.dep.list-v1` |
+| Remove a dependency between repositories | `item dep remove --project --id outctl#42 --dep-id 9` | `work.project.dep.remove-v1` |
 | Read/change ordinary status | `item status --id appservice#42 --status active --json` | `work.lifecycle.arbitrate` after owner basis/identity reads |
 | Record terminal outcome | `item decide --id appservice#42 --kind accept --rationale 'Verified result' --evidence <sha256> --json` | `work.decision.record` |
 | Coordinate work visibly | `reservation reserve --item-id appservice#42 --role execution --session-id <session> --json` | `work.reservation.reserve` |

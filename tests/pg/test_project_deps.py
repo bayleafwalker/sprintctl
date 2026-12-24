@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 import threading
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -176,6 +177,12 @@ def _activate(p, item, path, *readable):
     )
 
 
+def _reading(context, *repos):
+    """The same caller, who may read ``repos``."""
+    identity = SimpleNamespace(**{**vars(context.identity), "authorizes_repo": lambda repo: repo in repos})
+    return SimpleNamespace(**{**vars(context), "identity": identity})
+
+
 # -- readiness -------------------------------------------------------------
 
 
@@ -267,11 +274,18 @@ def test_claims_and_completion_follow_the_same_rule(project):
     dep_id = p.add()["project_dep_id"]
     code, message, _ = _refused(lambda: _claim(store, A, p.blocked[1], run, "remote-blocked"))
     assert code == "work-blocked" and p.agentops not in message
+    assert "waits on unsettled blockers 1 in other repositories" in message
+    reader = _reading(A, p.outctl, p.agentops)
+    message = _refused(lambda: _claim(store, reader, p.blocked[1], run, "remote-blocked"))[1]
+    assert f"waits on unsettled blockers {_ref(p.blocker)}" in message
     p.remove(dep_id)
     lease = _claim(store, A, p.blocked[1], run, "remote-released")["lease"]
     p.add()
-    code, message, _ = _refused(lambda: _complete(store, A, lease["lease_id"], run, "remote-late"))
-    assert code == "work-blocked" and p.agentops not in message
+    code, message, _ = _refused(lambda: _complete(store, reader, lease["lease_id"], run, "remote-late"))
+    assert code == "work-blocked" and _ref(p.blocker) in message
+    # The report is stored and replayed; only this answer names the blocker.
+    message = _refused(lambda: _complete(store, A, lease["lease_id"], run, "remote-late"))[1]
+    assert "1 in other repositories" in message and p.agentops not in message
     release = pg.get_release(store, digest)
     assessed = p.read("work.completion.assess-v1", p.outctl, {
         "item_id": p.blocked[1], "expected_revision": release["item_revision"],
@@ -307,12 +321,16 @@ def test_reviewed_result_is_not_acceptable_while_blocked_elsewhere(project):
     assert reviewable() == report["report_id"]
     p.add(blocked=item)
     assert reviewable() is None
-    code, message, _ = _refused(lambda: _invoke(store, "work.outcome.accept-v1", {
-        "item_id": item[1], "report_id": report["report_id"], "payload_digest": report["payload_digest"],
-        "release_digest": pg.current_release(store, item[1])["release_digest"],
-        "rationale": "Reviewed.", "idempotency_key": f"accept-{key}",
-    }, reviewer))
+    def accept(context):
+        return _refused(lambda: _invoke(store, "work.outcome.accept-v1", {
+            "item_id": item[1], "report_id": report["report_id"], "payload_digest": report["payload_digest"],
+            "release_digest": pg.current_release(store, item[1])["release_digest"],
+            "rationale": "Reviewed.", "idempotency_key": f"accept-{key}",
+        }, context))
+
+    code, message, _ = accept(reviewer)
     assert code == "work-blocked" and p.agentops not in message
+    assert _ref(p.blocker) in accept(_reading(reviewer, p.outctl, p.agentops))[1]
     assert pg.list_decisions(store, item[1]) == []
 
 
@@ -405,8 +423,11 @@ def test_missing_and_forbidden_references_are_refused_alike(project):
     foreign = p.item(p.outside)
     everything = p.context(*p.repos, p.outside)
     same(lambda: p.add(absent), lambda: p.add(foreign, context=everything), (_ref(absent), _ref(foreign)))
-    # An edge that does not exist, and one whose other end is forbidden.
-    same(lambda: p.remove(missing), lambda: p.remove(dep_id, context=forbidden_repo), (str(missing), str(dep_id)))
+    # An edge that does not exist, and one whose waiting item is in a forbidden repository.
+    blocker_only = p.context(p.agentops)
+    same(lambda: p.remove(missing, p.blocker), lambda: p.remove(dep_id, p.blocker, context=blocker_only),
+         (str(missing), str(dep_id)))
+    same(lambda: p.remove(missing), lambda: p.remove(dep_id, context=blocker_only), (str(missing), str(dep_id)))
     assert _refused(lambda: p.remove(dep_id, p.item(p.outctl)))[0] == "project-dependency-not-found"
     assert _refused(lambda: p.add(p.item(p.outctl)))[0] == "same-repository-dependency"
     assert _refused(lambda: p.add((p.agentops, 2**70)))[0] == "invalid-arguments"
@@ -471,6 +492,48 @@ def test_edge_whose_blocker_left_the_project_still_holds_and_can_be_removed(proj
     assert _refused(lambda: p.add(p.item(p.agentops), context=reader))[0] == "project-reference-unavailable"
     p.remove(dep_id, context=reader)
     assert p.ready(p.outctl) == [p.blocked[1]]
+
+
+def test_late_retry_after_a_membership_change_does_not_recreate_a_removed_edge(project):
+    p = project
+    key, removal = uuid.uuid4().hex, uuid.uuid4().hex
+    context, blocker = p.context(), p.item(p.vuoro)
+    first = p.add(blocker, key=key)
+    removed = p.remove(first["project_dep_id"], key=removal)
+    # The first member in name order leaves; later another one joins.
+    for repos in ([p.outctl, p.vuoro], [p.outctl, p.vuoro, p.outside]):
+        p.repos = repos
+        assert p.add(blocker, key=key, context=context) == first
+        assert _refused(lambda: p.add(p.item(p.vuoro), key=key, context=context))[2] == 409
+        assert p.remove(first["project_dep_id"], key=removal, context=context) == removed
+    assert [row["removed_by"] for row in p.edges()] == ["planner"]
+    assert p.ready(p.outctl) == [p.blocked[1]]
+    # Another project has its own keys.
+    p.id = f"project-{uuid.uuid4().hex}"
+    assert p.add(blocker, key=key)["created"] is True
+
+
+@pytest.mark.parametrize("change", ["left", "other-project"])
+def test_waiting_repository_can_always_remove_its_own_edge(project, change):
+    p = project
+    dep_id, outsider = p.add()["project_dep_id"], p.context(p.agentops, p.vuoro)
+    if change == "left":
+        p.repos = [p.agentops, p.vuoro]
+    else:
+        p.id = f"project-{uuid.uuid4().hex}"
+    assert p.ready(p.outctl) == []
+    for item in (p.blocked, p.blocker):
+        assert _refused(lambda: p.remove(dep_id, item, context=outsider))[0] == "project-dependency-not-found"
+    assert p.ready(p.outctl) == []
+    key, owner = uuid.uuid4().hex, p.context(p.outctl)
+    removed = p.remove(dep_id, key=key, context=owner)
+    # The owner of the hold may not read the blocker, so the answer does not name it.
+    assert (removed["blocker"], removed["blocked"]) == (None, _ref(p.blocked))
+    assert p.ready(p.outctl) == [p.blocked[1]]
+    # A replay shows what the caller may read now, and needs the waiting repository.
+    assert p.remove(dep_id, key=key, context=owner) == removed
+    assert p.remove(dep_id, key=key, context=p.context(p.outctl, p.agentops))["blocker"] == _ref(p.blocker)
+    assert _refused(lambda: p.remove(dep_id, key=key, context=outsider))[0] == "project-dependency-not-found"
 
 
 def test_cycles_through_two_or_three_repositories_are_refused(project):
@@ -612,6 +675,160 @@ def test_carrying_either_end_keeps_the_edge(project):
     p.close(p.blocker)
     assert [row["id"] for row in p.read(
         "work.read.next-work", p.outctl, {"sprint_id": p.sprints[p.outctl]})["ready_items"]] == [p.blocked[1]]
+
+
+@pytest.mark.parametrize("side", ["blocked", "blocker"])
+def test_carryover_and_an_open_dependency_write_wait_for_each_other(project, side):
+    """Without the shared lock a carry misses the edge being added and frees the copy."""
+    p = project
+    repo = getattr(p, side)[0]
+    target = pg.create_sprint(p.stores[repo], "Next", "", "2026-01-01", "2026-12-31", "planned")
+    writer, carrier, errors = _connect(), _connect(), []
+    store = replace(p.stores[repo], conn=carrier)
+
+    def carry():
+        try:
+            maintain.carryover(store, p.sprints[repo], target, _m=pg)
+        except Exception as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    try:
+        with writer.cursor() as cur:
+            project_deps.lock_graph(cur)
+            project_deps.add_edge(cur, p.id, p.blocker, p.blocked, actor="planner")
+            thread = threading.Thread(target=carry)
+            thread.start()
+            deadline = time.monotonic() + 10
+            waiting = None
+            while time.monotonic() < deadline and thread.is_alive():
+                waiting = p.conn.execute(
+                    "SELECT locktype FROM pg_locks WHERE pid = %s AND NOT granted", (carrier.info.backend_pid,)
+                ).fetchone()
+                p.conn.rollback()
+                if waiting:
+                    break
+                time.sleep(0.01)
+            # On the graph lock, before it holds any item another writer needs.
+            assert waiting and waiting["locktype"] == "advisory"
+        writer.commit()
+        thread.join(10)
+        assert errors == [] and not thread.is_alive()
+    finally:
+        writer.close()
+        carrier.close()
+    copy = max(row["id"] for row in pg.list_work_items(p.stores[repo]))
+    held = (p.outctl, copy) if side == "blocked" else p.blocked
+    assert any(not view["resolved"] for view in p.deps(held)["remote_blocked_by"])
+
+
+# -- copies that leave the edges out ----------------------------------------
+
+
+@pytest.mark.parametrize("side", ["blocked", "blocker"])
+def test_replacing_a_repository_never_drops_an_active_edge(project, side):
+    p = project
+    store = p.stores[getattr(p, side)[0]]
+    dep_id = p.add()["project_dep_id"]
+    records = pg.export_from_postgres(p.conn, store.repo_id)
+    p.conn.rollback()
+    with pytest.raises(project_deps.ProjectDependencyError, match="1 active dependency") as refused:
+        pg.import_ndjson(store, records, replace=True)
+    assert refused.value.code == "project-dependencies-active"
+    other = p.agentops if side == "blocked" else p.outctl
+    assert other not in str(refused.value) and p.ready(p.outctl) == []
+    p.remove(dep_id)
+    # The removed edge no longer matters on either side.
+    pg.import_ndjson(store, records, replace=True)
+    assert p.ready(p.outctl) == [p.blocked[1]]
+
+
+def test_replace_waits_for_an_edge_being_added(project):
+    p = project
+    store = replace(p.stores[p.outctl], conn=_connect())
+    records = pg.export_from_postgres(store.conn, p.outctl)
+    store.conn.rollback()
+    writer, errors = _connect(), []
+
+    def replace_all():
+        try:
+            pg.import_ndjson(store, records, replace=True)
+        except Exception as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    try:
+        with writer.cursor() as cur:
+            project_deps.lock_graph(cur)
+            thread = threading.Thread(target=replace_all)
+            thread.start()
+            thread.join(0.5)
+            assert thread.is_alive()
+            project_deps.add_edge(cur, p.id, p.blocker, p.blocked, actor="planner")
+        writer.commit()
+        thread.join(10)
+    finally:
+        writer.close()
+        store.conn.close()
+    assert [getattr(error, "code", error) for error in errors] == ["project-dependencies-active"]
+    assert p.ready(p.outctl) == []
+
+
+@pytest.mark.parametrize("side", ["blocked", "blocker"])
+def test_archive_counts_the_edges_it_leaves_out(project, pg_test_scope, side):
+    from sprintctl import work_archive, work_archive_restore, work_archive_validation
+
+    p = project
+    repo = getattr(p, side)[0]
+    store = p.stores[repo]
+    plain = work_archive.export_repository(store, workspace_id="ws-1")
+    assert "omitted_project_dependencies" not in plain
+    dep_id = p.add()["project_dep_id"]
+    archive = work_archive.export_repository(store, workspace_id="ws-1")
+    assert archive["omitted_project_dependencies"] == 1
+    jsonschema.validate(archive, SCHEMAS["work.archive.export-v1"])
+    work_archive_validation.validate_archive(archive, expected_repo_id=repo)
+    for wrong in (0, -1, True, "1"):
+        with pytest.raises(ValueError, match="omitted"):
+            work_archive_validation.validate_archive(
+                {**archive, "omitted_project_dependencies": wrong}, expected_repo_id=repo)
+    destination = replace(store, repo_id=pg_test_scope("restored"))
+    result = work_archive_restore.restore_repository(
+        destination, {**archive, "repo_id": destination.repo_id}, workspace_id="ws-1", actor="admin")
+    assert result["omitted_project_dependencies"] == 1
+    jsonschema.validate(result, SCHEMAS["work.archive.restore-v1"])
+    p.remove(dep_id)
+    assert "omitted_project_dependencies" not in work_archive.export_repository(store, workspace_id="ws-1")
+
+
+def test_commands_report_the_edges_they_leave_out(project, tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from sprintctl.cli import cli
+
+    p = project
+    p.add()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SPRINTCTL_BACKEND", "remote")
+    monkeypatch.setenv("SPRINTCTL_URL", _PG_URL)
+
+    def run(repo, *args):
+        checkout = tmp_path / repo
+        (checkout / ".git").mkdir(parents=True, exist_ok=True)
+        (checkout / ".sprintctl").mkdir(exist_ok=True)
+        (checkout / ".sprintctl" / "backend.json").write_text(json.dumps({"backend": "remote", "repo_id": repo}))
+        monkeypatch.chdir(checkout)
+        result = CliRunner().invoke(cli, list(args))
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    note = "project_dep: 1 active dependency with other repositories not copied"
+    for repo in (p.outctl, p.agentops):
+        recovered = run(repo, "db", "recover-from-remote", "--output", str(tmp_path / f"{repo}.db"), "--verify")
+        assert note in recovered and "project_dep: source=1 recovered=0 [not copied]" in recovered
+        backfill = ("remote-backfill", "--source-url", _PG_URL, "--url", _PG_URL, "--repo-id", repo, "--dry-run")
+        assert note in run(repo, *backfill)
+        assert json.loads(run(repo, *backfill, "--json"))["omitted_project_dependencies"] == 1
+    clean = run(p.vuoro, "db", "recover-from-remote", "--output", str(tmp_path / "clean.db"), "--verify")
+    assert "not copied]" in clean and "project_dep: source=0" in clean and "with other repositories" not in clean
 
 
 @pytest.fixture

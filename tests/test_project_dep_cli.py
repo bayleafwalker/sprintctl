@@ -79,10 +79,13 @@ def test_add_list_and_remove_name_both_repositories(served_cli):
     out = served_cli({"project_dep_remove": edge}, "item", "dep", "remove", "--project",
                      "--id", "41", "--dep-id", "9")
     assert "served-guard-test#41 no longer waits on agentops#2152" in out
+    out = served_cli({"project_dep_remove": {**edge, "blocker": None}}, "item", "dep", "remove", "--project",
+                     "--id", "41", "--dep-id", "9")
+    assert "served-guard-test#41 no longer waits on an item in a repository you cannot read" in out
     assert served_cli.calls == [
         ("project_dep_add", {"blocker": "agentops#2152", "blocked": "served-guard-test#41"}),
         ("project_deps", {"item": None}),
-        ("project_dep_remove", {"item": "served-guard-test#41", "project_dep_id": 9}),
+        *[("project_dep_remove", {"item": "served-guard-test#41", "project_dep_id": 9})] * 2,
     ]
 
 

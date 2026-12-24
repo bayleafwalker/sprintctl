@@ -1896,6 +1896,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
                 "workspace_id": {"type": "string", "minLength": 1},
                 "repo_id": {"type": "string", "minLength": 1},
                 "observed_at": {"type": "string"},
+                "omitted_project_dependencies": {"type": "integer", "minimum": 1},
                 **{
                     name: {"type": "array", "items": {"type": "object"}}
                     for name in (
@@ -1919,6 +1920,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
             {
                 "archive_digest": _SHA256_HEX,
                 "item_ids": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+                "omitted_project_dependencies": {"type": "integer", "minimum": 1},
             },
         ),
         "work:review.accept", "write", "required", required_remote_schema_version=35,
@@ -2983,7 +2985,10 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         ),
         _result_schema(
             ("contract_version", "project_id", "project_dep_id", "blocker", "blocked", "removed"),
-            {**_PROJECT_DEP_RESULT, "removed": {"const": True}},
+            {
+                **_PROJECT_DEP_RESULT, "removed": {"const": True},
+                "blocker": {"anyOf": [_ITEM_REFERENCE, {"type": "null"}]},  # null: not the caller's to read
+            },
         ),
         "work:lifecycle", "write", "required",
         required_remote_schema_version=_project_dep_schema.SCHEMA_VERSION,

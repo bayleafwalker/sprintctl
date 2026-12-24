@@ -4459,7 +4459,8 @@ def accept_reviewed_outcome(
     if unresolved:
         raise LeaseRefused(
             "work-blocked",
-            f"The work still has unsettled blockers{_blockers.abandoned_note(unresolved)}",
+            "The work still has unsettled blockers "
+            f"{_blockers.blocker_ids(unresolved, name_visible=True)}{_blockers.abandoned_note(unresolved)}",
         )
     normalized = _decisions.normalize_decision(
         "accept", actor=actor, rationale=rationale,
@@ -5638,6 +5639,7 @@ def list_blockers(store: PgStore, item_id: int) -> list[dict]:
 
 remote_deps = _project_deps.item_view
 visible_blocker_refs = _project_deps.visible_blocker_refs
+item_id_of = _project_deps.item_id_of
 
 
 def list_deps_blocked_by(store: PgStore, item_id: int) -> list[dict]:
@@ -5963,6 +5965,7 @@ def import_ndjson(
             cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", IDENTITY_SEQUENCE_LOCK_KEYS)
 
             if replace:
+                _project_deps.prepare_replace(cur, store.repo_id)
                 # Decisions and legacy evidence are append-only, and evidence
                 # pins the events it names; deleting them is never a
                 # replace.  Refuse before anything is written.
@@ -7624,7 +7627,7 @@ def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None
     if blockers:
         raise LeaseRefused(
             "work-blocked",
-            f"item #{work_item_id} waits on unsettled blockers {_blockers.blocker_ids(blockers)}"
+            f"item #{work_item_id} waits on unsettled blockers {_blockers.blocker_ids(blockers, name_visible=True)}"
             f"{_blockers.abandoned_note(blockers)}",
         )
     _refuse_parked(cur, store, work_item_id)

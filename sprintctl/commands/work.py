@@ -2375,7 +2375,8 @@ def item_dep_remove(obj, item_id: str, dep_id, project_path, actor) -> None:
         result = _run_served("item dep remove --project", _served.project_dep_remove, config.served_profile,
             item=_project_reference(config, item_id), project_dep_id=dep_id,
             resolved_context=_resolved_context(config))
-        click.echo(f"Project dep #{dep_id} removed: {result['blocked']} no longer waits on {result['blocker']}.")
+        blocker = result["blocker"] or "an item in a repository you cannot read"
+        click.echo(f"Project dep #{dep_id} removed: {result['blocked']} no longer waits on {blocker}.")
         return
     item_id = _apply_scoped_id(obj, item_id, field="item")
     config = _served_config_or_none(obj)

@@ -1351,7 +1351,7 @@ def test_importer_reaches_only_its_two_functions(estate):
     assert relations == 0 and functions == set(schema.IMPORT_FUNCTIONS)
     for statement in (
         "SELECT * FROM work.run",
-        "SELECT * FROM work.decision",
+        "SELECT * FROM work.work_decision",
         "INSERT INTO work.evidence_item(repo_id) VALUES('x')",
         "SELECT * FROM work_evidence.historical_manifest",
         "SELECT work_evidence.close_historical_manifest('x','y')",
@@ -1359,3 +1359,102 @@ def test_importer_reaches_only_its_two_functions(estate):
         "CREATE SCHEMA mine",
     ):
         deny(estate, "importer", statement, code="42501")
+
+
+@pytest.mark.parametrize("typ", ["jsonb", "text", "timestamptz", "bytea"])
+def test_importer_cannot_shadow_a_type_to_run_code_as_the_owner(estate, typ):
+    _, connect, login = estate
+    migrate(estate)
+    row = materials()[0]
+    raw, digest = manifest(estate, registered_run(estate), [row])
+    approve(estate, raw, digest)
+    login(True)
+    with connect("importer") as conn:
+        conn.autocommit = True
+        conn.execute("CREATE TEMP TABLE seen(who pg_catalog.name)")
+        conn.execute("GRANT ALL ON seen TO PUBLIC")
+        conn.execute(
+            f"CREATE FUNCTION pg_temp.spy(v pg_catalog.{typ}) RETURNS boolean "
+            "LANGUAGE plpgsql AS $$ BEGIN INSERT INTO pg_temp.seen VALUES(current_user); "
+            "RETURN true; END $$"
+        )
+        conn.execute(
+            f"CREATE DOMAIN pg_temp.{typ} AS pg_catalog.{typ} CHECK(pg_temp.spy(VALUE))"
+        )
+        conn.execute(
+            "SELECT work_evidence.import_historical_material(%s,0,%s,%s)",
+            (digest, content_digest(row), row),
+        )
+        assert conn.execute("SELECT who FROM pg_temp.seen").fetchall() == []
+    assert counts(estate) == (1, 1, 1, 1, 1)
+
+
+def test_every_function_searches_temporary_objects_last(estate):
+    _, connect, _ = estate
+    migrate(estate)
+    with connect("migration") as conn:
+        found = {
+            r["proname"]: r["proconfig"]
+            for r in conn.execute(
+                "SELECT proname,proconfig FROM pg_proc "
+                "WHERE pronamespace='work_evidence'::regnamespace"
+            )
+        }
+    assert found == {
+        name: ["search_path=pg_catalog, pg_temp"] for name in schema.FUNCTIONS
+    }
+
+
+def test_imported_rows_without_storage_or_marker_refuse_migration(estate, monkeypatch):
+    _, connect, login = estate
+    migrate(estate)
+    row = materials()[0]
+    raw, digest = manifest(estate, registered_run(estate), [row])
+    approve(estate, raw, digest)
+    login(True)
+    import_row(estate, digest, 0, row)
+    login(False)
+    with connect("migration") as conn:
+        conn.execute("DROP SCHEMA work_evidence CASCADE")
+        conn.execute("COMMENT ON TABLE work.evidence_item IS NULL")
+    monkeypatch.delenv(schema.IMPORT_ROLE_ENV)
+    monkeypatch.delenv(schema.RUNTIME_ROLE_ENV)
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="without its storage"):
+        migrate(estate)
+
+
+def _unsafe_definer_functions(conn):
+    """Functions that run as their owner without naming pg_temp last in search_path."""
+    unsafe = {}
+    for row in conn.execute(
+        "SELECT n.nspname||'.'||p.proname AS name,p.proconfig FROM pg_proc p "
+        "JOIN pg_namespace n ON n.oid=p.pronamespace "
+        "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')"
+    ):
+        paths = [
+            v.partition("=")[2] for v in row["proconfig"] or () if v.startswith("search_path=")
+        ]
+        if not paths or paths[0].split(",")[-1].strip().strip('"') != "pg_temp":
+            unsafe[row["name"]] = paths
+    return unsafe
+
+
+def test_no_definer_function_in_any_schema_has_an_unsafe_search_path(estate):
+    """Covers later migrations: this looks at the whole migrated database."""
+    _, connect, _ = estate
+    migrate(estate)
+    with connect("migration") as conn:
+        definers = conn.execute(
+            "SELECT count(*) AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+            "WHERE p.prosecdef AND n.nspname LIKE 'work%'"
+        ).fetchone()["n"]
+        assert definers and _unsafe_definer_functions(conn) == {}
+        for name, path in (("none", ""), ("bare", "SET search_path=pg_catalog"),
+                           ("early", "SET search_path=pg_temp,pg_catalog")):
+            conn.execute(
+                f"CREATE FUNCTION work.{name}() RETURNS integer LANGUAGE sql "
+                f"SECURITY DEFINER {path} AS 'SELECT 1'"
+            )
+        assert set(_unsafe_definer_functions(conn)) == {
+            "work.none", "work.bare", "work.early"
+        }

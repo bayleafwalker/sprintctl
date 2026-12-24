@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 
-from . import pg, releases
+from . import pg, releases, work_archive
 from .work_archive_validation import validate_archive
 
 # Fixed destination fields. Unknown source columns never become SQL identifiers.
@@ -28,6 +28,7 @@ def restore_repository(store: pg.PgStore, archive: dict, *, workspace_id: str, a
     validate_archive(archive, expected_repo_id=store.repo_id)
     if not workspace_id or not actor.strip():
         raise ValueError("restore requires a destination workspace and administrator")
+    omitted = {key: archive[key] for key in (work_archive.OMITTED,) if key in archive}
     canonical = releases.canonical_json(archive)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -43,7 +44,7 @@ def restore_repository(store: pg.PgStore, archive: dict, *, workspace_id: str, a
         prior = cur.fetchone()
         if prior is not None:
             if prior["workspace_id"] == workspace_id and prior["archive_digest"] == digest:
-                return {"archive_digest": digest, "item_ids": prior["item_ids"]}
+                return {"archive_digest": digest, "item_ids": prior["item_ids"], **omitted}
             raise RestoreConflict("repository already has a different work archive")
         cur.execute("SELECT 1 FROM sprint WHERE repo_id=%s LIMIT 1", (store.repo_id,))
         if cur.fetchone():
@@ -58,7 +59,7 @@ def restore_repository(store: pg.PgStore, archive: dict, *, workspace_id: str, a
             "VALUES (%s,%s,%s,%s,%s::jsonb,%s::jsonb)",
             (store.repo_id, workspace_id, digest, actor, canonical, releases.canonical_json(item_ids)),
         )
-    return {"archive_digest": digest, "item_ids": item_ids}
+    return {"archive_digest": digest, "item_ids": item_ids, **omitted}
 
 
 def _restore_rows(cur, repo_id, archive):
