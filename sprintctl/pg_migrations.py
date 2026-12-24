@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import os
+import re
 from typing import Any, Mapping
 
 
@@ -545,6 +546,10 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
     target = CURRENT_SCHEMA_VERSION if target_version is None else target_version
     if type(target) is not int or not MINIMUM_MIGRATION_TARGET <= target <= CURRENT_SCHEMA_VERSION:
         raise RemoteSchemaMigrationError("unsupported explicit migration target")
+    # Checked here because the server would quote an invalid value in its error.
+    lock_timeout = os.environ.get(MIGRATION_LOCK_TIMEOUT_ENV, "5s")
+    if not re.fullmatch(r"\s*\d{1,9}(\.\d{1,6})?\s*(us|ms|s|min|h|d)?\s*", lock_timeout):
+        raise RemoteSchemaMigrationError(f"invalid {MIGRATION_LOCK_TIMEOUT_ENV}; expected a duration such as 5s")
     # Import lazily so importing the runtime compatibility probe never imports
     # or executes the DDL-bearing PostgreSQL backend module.
     from . import pg as _pg
@@ -564,7 +569,7 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
             # deployment Job retries.
             cur.execute(
                 "SELECT set_config('lock_timeout', %s, true)",
-                (os.environ.get(MIGRATION_LOCK_TIMEOUT_ENV, "5s"),),
+                (lock_timeout,),
             )
             state = _read_schema_state(cur)
             starting_version = state.version
@@ -823,7 +828,7 @@ def startup_schema_handshake(
         migrate_schema(store)
     elif mode != READ_ONLY_STARTUP_MODE:
         raise RemoteSchemaCompatibilityError(
-            f"invalid {STARTUP_MODE_ENV}={mode!r}; expected "
+            f"invalid {STARTUP_MODE_ENV}; expected "
             f"{READ_ONLY_STARTUP_MODE!r} or {OPERATOR_MIGRATE_STARTUP_MODE!r}"
         )
     handshake = require_compatible_schema(store)

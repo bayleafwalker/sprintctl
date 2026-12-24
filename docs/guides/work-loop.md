@@ -81,7 +81,7 @@ To record which paths the work expects to change, reserve with
 [`--write-scope`](../reference/write-scope.md).
 
 A commit may carry several `Vuoro-Release:` trailers when it delivers several
-releases. `sprintctl sync` and `sprintctl authority sync` harvest the trailers
+releases. `sprintctl authority sync` harvests the trailers
 (see [normal synchronization](normal-sync.md#vuoro-release-trailer-harvest)).
 Malformed values are reported and skipped, never uploaded.
 

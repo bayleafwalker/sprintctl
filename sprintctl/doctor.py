@@ -17,13 +17,13 @@ from typing import Any, Mapping
 
 from . import CLI_CAPABILITIES, __version__
 from . import backend as _backend
+from . import connection_errors as _connection_errors
 from . import served as _served
 from .db import CURRENT_SCHEMA_VERSION as SQLITE_SCHEMA_VERSION
-from .pg_migrations import CURRENT_SCHEMA_VERSION as REMOTE_SCHEMA_VERSION
+from .pg_migrations import CURRENT_SCHEMA_VERSION as REMOTE_SCHEMA_VERSION  # noqa: F401
 
 _SERVED_EXPECTED_OPERATIONS = _served.EXPECTED_OPERATIONS
 _VERSION_RE = re.compile(r"\bversion\s+([^\s]+)")
-_POSTGRES_CREDENTIAL_RE = re.compile(r"(postgres(?:ql)?://)[^\s@]+@", re.IGNORECASE)
 
 REINSTALL_GUIDANCE = {
     "pipx": "pipx upgrade sprintctl",
@@ -115,6 +115,8 @@ def _probe_path_executable() -> dict[str, Any]:
 
 def _backend_facts(cwd: Path, environ: Mapping[str, str]) -> dict[str, Any]:
     mode = environ.get("SPRINTCTL_BACKEND") or "local"
+    if mode not in {"local", "remote", "served"}:
+        mode = "unrecognized"
     facts: dict[str, Any] = {
         "environment_mode": mode,
         "url_configured": bool(environ.get("SPRINTCTL_URL")),
@@ -136,11 +138,9 @@ def _backend_facts(cwd: Path, environ: Mapping[str, str]) -> dict[str, Any]:
         except _backend.BackendConfigError:
             return facts
         facts["repo_root"] = str(repo_root) if repo_root else None
-        env_repo_id = environ.get("SPRINTCTL_REPO_ID")
-        facts["repo_id"] = env_repo_id or repo_id
-        facts["repo_source"] = (
-            "env" if env_repo_id else "marker" if marker and marker.repo_id else "cwd" if repo_id else None
-        )
+        # The configuration was refused, so an unverified SPRINTCTL_REPO_ID is not repeated.
+        facts["repo_id"] = repo_id
+        facts["repo_source"] = "marker" if marker and marker.repo_id else "cwd" if repo_id else None
         if marker:
             facts["marker"] = {
                 "path": str(marker.path),
@@ -227,65 +227,6 @@ def _probe_local_schema(environ: Mapping[str, str]) -> dict[str, Any]:
     return result
 
 
-def _probe_remote_schema(environ: Mapping[str, str]) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "backend": "remote",
-        "expected_version": REMOTE_SCHEMA_VERSION,
-        "actual_version": None,
-        "compatible": None,
-        "status": "unavailable",
-        "error": None,
-        "has_active_sprint": None,
-        "superseded_marker": None,
-    }
-    if importlib.util.find_spec("psycopg") is None:
-        result["error"] = "psycopg is not installed"
-        return result
-    url = environ.get("SPRINTCTL_URL")
-    if not url:
-        result["error"] = "SPRINTCTL_URL is not configured"
-        return result
-    conn = None
-    try:
-        import psycopg
-
-        conn = psycopg.connect(
-            url,
-            connect_timeout=3,
-            options="-c default_transaction_read_only=on",
-        )
-        with conn.cursor() as cur:
-            cur.execute("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1")
-            row = cur.fetchone()
-            version = int(row[0]) if row is not None else 0
-            if version == REMOTE_SCHEMA_VERSION:
-                cur.execute("SELECT EXISTS (SELECT 1 FROM sprint WHERE status = 'active')")
-                active_row = cur.fetchone()
-                result["has_active_sprint"] = bool(active_row[0]) if active_row is not None else False
-                cur.execute("SELECT to_regclass('superseded_marker')")
-                marker_row = cur.fetchone()
-                if marker_row is not None and marker_row[0] is not None:
-                    cur.execute("SELECT message FROM superseded_marker LIMIT 1")
-                    message_row = cur.fetchone()
-                    if message_row is not None and message_row[0] is not None:
-                        result["superseded_marker"] = str(message_row[0])
-    except Exception as exc:  # driver exceptions vary by psycopg implementation
-        message = str(exc).replace(url, "<redacted SPRINTCTL_URL>")
-        result["error"] = _POSTGRES_CREDENTIAL_RE.sub(r"\1<redacted>@", message)
-        return result
-    finally:
-        if conn is not None:
-            conn.close()
-    result.update(
-        {
-            "actual_version": version,
-            "compatible": version == REMOTE_SCHEMA_VERSION,
-            "status": "current" if version == REMOTE_SCHEMA_VERSION else "mismatch",
-        }
-    )
-    return result
-
-
 def _probe_served_backend(
     environ: Mapping[str, str], served_profile: Any | None, *, repo_id: str | None = None
 ) -> dict[str, Any]:
@@ -338,7 +279,7 @@ def _probe_served_backend(
     try:
         operations = _served.catalog_operation_names(served_profile)
     except Exception as exc:  # transport, handshake, and schema failures vary by client
-        result["error"] = str(exc)
+        result["error"] = _connection_errors.describe_served(exc)
         return result
 
     actual = sorted(operations)
@@ -356,7 +297,7 @@ def _probe_served_backend(
         identity = _served.identity_current(served_profile, repo_id=repo_id)
         result["authenticated_actor"] = identity["actor"]
     except Exception as exc:  # rejection, transport, and shape failures vary by client
-        result["identity_error"] = str(exc) or type(exc).__name__
+        result["identity_error"] = _connection_errors.describe_served(exc)
     return result
 
 
