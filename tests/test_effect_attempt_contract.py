@@ -106,6 +106,7 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
             "work.effect.acceptance-snapshot-v1",
             "work.effect.export-proposal-v2",
             "work.effect.export-proposal-v3", "work.effect.basis-v1",
+            "work.effect.export-proposal-v4", "work.effect.basis-v2",
             "work.run.continuation-delta-v1", "work.lease.report-outcome-v2", "work.lease.currentness-v1",
             "work.run.register-correlated-v1",
             "work.run.invocation-receipt-get-v1",
@@ -124,6 +125,7 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
         "work.read.next-work",  # optional waiting_on_other_repositories (#2215)
+        "work.project.next-work-explain",  # optional summary (#2075)
     }
     preserved = set(baseline["operation_sha256"]) - budgeted
     assert {k: actual[k] for k in preserved} == {

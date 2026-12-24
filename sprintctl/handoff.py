@@ -9,6 +9,7 @@ worktree state.
 from __future__ import annotations
 
 import json as _json
+from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -121,11 +122,11 @@ def _delta_since_last_handoff(*, previous_handoff: dict | None, items: list[dict
     }
 
 
-def build_handoff_bundle(store: Any, sprint: dict, events_limit: int, *, backend: Any, version: str, git_context: dict | None = None, now: datetime | None = None) -> dict:
+def build_handoff_bundle(store: Any, sprint: dict, events_limit: int, *, backend: Any, version: str, git_context: dict | None = None, now: datetime | None = None, authorities: Collection[str] | None = None) -> dict:
     """Build the canonical bundle without Click, transport, or filesystem I/O."""
     now = now or datetime.now(timezone.utc)
     generated_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    context = context_contract.build_context_contract(store, sprint, now, backend=backend)
+    context = context_contract.build_context_contract(store, sprint, now, backend=backend, authorities=authorities)
     items = backend.list_work_items(store, sprint_id=sprint["id"])
     items_with_refs = []
     for item in items:

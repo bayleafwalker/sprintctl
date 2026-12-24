@@ -121,6 +121,11 @@ SERVED_COMMAND_ROUTES: tuple[ServedRoute, ...] = (
         precondition="project_path is None and explain",
     ),
     ServedRoute(
+        "next-work.explain",
+        "work.project.next-work-explain",
+        precondition="project_path is not None and explain",
+    ),
+    ServedRoute(
         "next-work",
         "work.project.next-work",
         precondition="project_path is not None",

@@ -2,8 +2,8 @@
 
 This inventory covers the current CLI and existing served owner operations.
 It delivers the note-output and invocation subset of sprintctl#2097 under
-child sprintctl#2761. The remaining project workflow interfaces stay open
-under #2075; this inventory does not qualify those interfaces.
+child sprintctl#2761. This inventory does not qualify the project workflow as
+a whole.
 The original appservice#2080 pre-cutover condition is historical, not a new
 deployment gate.
 
@@ -53,6 +53,7 @@ IDs.
 | Read current context | `usage --context --sprint-id 17 --json` | `work.read.context` |
 | Read graph suggestions | `next-work --sprint-id 17 --json` | `work.read.next-work` |
 | Explain repository suggestions | `next-work --sprint-id 17 --explain --json` | `work.read.next-work-explain` |
+| Explain project suggestions | `next-work --project --explain --json` | `work.project.next-work-explain` |
 | Create work | `item add --sprint-id appservice#17 --track maintenance --title 'Exact task' --description 'Bounded scope' --json` | `work.item.create` |
 | Record a note | `item note --id appservice#42 --type update --summary 'Observed result' --json` | `work.item.note` |
 | Read item events | `event list --sprint-id appservice#17 --item-id appservice#42 --json` | `work.read.events` |
@@ -117,11 +118,10 @@ canonical project binding and authorize its members. They cannot be redirected
 by a caller-provided project file. Repository marker mismatch checks still
 apply to the invoking CLI.
 
-- `next-work --project --explain` is explicitly unavailable in the served CLI,
-  even though `work.project.next-work-explain` exists in the catalog. The
-  current supported explain invocation is per repository, as above. The
-  project aggregate CLI delivery remains #2075, including its #2095 readiness
-  prerequisite.
+- `next-work --project --explain` returns `work.project.next-work-explain`: the
+  explanation of each member repository under `next_work`, in project order, and
+  project counts under `summary`. Against an older server that sends no
+  explanation per repository it fails with `served-operation-unavailable`.
 - `item dep` without `--project` stays repository-scoped. With it, the command
   records an edge between two member repositories; see
   [dependencies between repositories](project-scope.md#dependencies-between-repositories).

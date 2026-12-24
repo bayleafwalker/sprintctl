@@ -31,19 +31,23 @@ class ProjectMemberApplication:
     application: WorkApplication
 
 
-def _tag_project_context(payload: Mapping[str, Any], origin_repo: str) -> dict[str, Any]:
+_CONTEXT_RECORDS = (
+    "active_reservations", "active_unreserved_items", "conflicts", "ready_items",
+    "blocked_items", "stale_items", "recent_decisions",
+)
+_EXPLAIN_RECORDS = (
+    "ready_items", "dependency_waiting_items", "active_reservations",
+    "active_unreserved_items", "checkpointed_unacked", "conflicts",
+)
+
+
+def _tag_project_records(
+    payload: Mapping[str, Any], origin_repo: str, records: tuple[str, ...] = _CONTEXT_RECORDS
+) -> dict[str, Any]:
     """Add the local project's origin tag to every project-visible record."""
     tagged = dict(payload)
     tagged["sprint"] = {**payload["sprint"], "origin_repo": origin_repo}
-    for key in (
-        "active_reservations",
-        "active_unreserved_items",
-        "conflicts",
-        "ready_items",
-        "blocked_items",
-        "stale_items",
-        "recent_decisions",
-    ):
+    for key in records:
         tagged[key] = [{**value, "origin_repo": origin_repo} for value in payload[key]]
     tagged["next_action"] = {**payload["next_action"], "origin_repo": origin_repo}
     return tagged
@@ -151,14 +155,18 @@ class ProjectWorkApplication:
             self._require_member_authorization(context)
             repositories = []
             ready_items = []
+
+            def read(application: WorkApplication) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                found = application.next_work(
+                    arguments.get("sprint_id"), prefer_backlog=True, identity=context.identity
+                )
+                if not explain:
+                    return found, None
+                return found, application.explain_next_work(found["sprint"], identity=context.identity)
+
             for member in self.members:
                 try:
-                    payload = self._in_member_snapshot(
-                        member,
-                        lambda application: application.next_work(
-                            arguments.get("sprint_id"), prefer_backlog=True
-                        ),
-                    )
+                    payload, explained = self._in_member_snapshot(member, read)
                 except Exception as error:
                     repositories.append(
                         {**self._unavailable(member, error), "status": "unavailable"}
@@ -185,6 +193,9 @@ class ProjectWorkApplication:
                             key: payload[key]
                             for key in ("waiting_on_other_repositories",) if key in payload
                         },
+                        **({} if explained is None else {"next_work": _tag_project_records(
+                            explained, member.origin_repo, _EXPLAIN_RECORDS
+                        )}),
                     }
                 )
             result = {
@@ -208,6 +219,18 @@ class ProjectWorkApplication:
                 result["dispatch_admissible"] = "inadmissible"
                 result["dispatch_reason"] = "no-ready-items"
             if explain:
+                counts = [row["next_work"]["summary"] for row in repositories if "next_work" in row]
+                result["summary"] = {
+                    "repositories": len(repositories),
+                    "repositories_with_sprints": len(counts),
+                    **{
+                        key: sum(count[key] for count in counts)
+                        for key in ("pending_total", "ready", "waiting_on_dependencies")
+                    },
+                    "ready_not_admissible": sum(
+                        row["dispatch_admissible"] is False for row in ready_items
+                    ),
+                }
                 result["explanation"] = {
                     "canonical_member_order": [member.origin_repo for member in self.members],
                     "authorization_checked_before_member_reads": True,
@@ -479,14 +502,15 @@ class ProjectWorkApplication:
                         arguments.get("sprint_id"), prefer_backlog=True
                     )
                     return context_contract.build_context_contract(
-                        application.store, sprint, now, backend=application.backend
+                        application.store, sprint, now, backend=application.backend,
+                        authorities=getattr(context.identity, "authorities", None),
                     )
 
                 snapshot = self._in_member_snapshot(member, read)
             except Exception as error:  # one member must not erase usable peers
                 repositories.append({**self._unavailable(member, error), "status": "unavailable"})
                 continue
-            tagged = _tag_project_context(snapshot, member.origin_repo)
+            tagged = _tag_project_records(snapshot, member.origin_repo)
             snapshots.append(tagged)
             repositories.append(
                 {"origin_repo": member.origin_repo, "status": "ok", "context": tagged}

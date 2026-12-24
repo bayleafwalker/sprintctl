@@ -15,7 +15,7 @@ import sqlite3
 from typing import Any, Callable
 import uuid
 
-from . import evidence_intake as evidence, outbox, releases, reservation
+from . import evidence_intake as evidence, outbox, releases, reservation, write_scope
 from .contracts import reject_credential_shaped_values
 
 OPERATION = "work.reservation.reserve-v1"
@@ -31,7 +31,8 @@ def _digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _normalize(raw: bytes, binding_raw: bytes, repo_id: str) -> tuple[dict, dict]:
+def _normalize(raw: bytes, binding_raw: bytes, repo_id: str, *, stored: bool = False) -> tuple[dict, dict]:
+    """Check a request; ``stored`` leaves an already captured write scope as it is."""
     request, binding = evidence._parse(raw), evidence._parse(binding_raw)
     if set(request) != {"schema_version", "operation", "idempotency_key", "arguments"}:
         raise ValueError("reserve request must have exactly four envelope fields")
@@ -73,8 +74,40 @@ def _normalize(raw: bytes, binding_raw: bytes, repo_id: str) -> tuple[dict, dict
     normalized = {**args, "role": role, "interrupt_existing": interrupt, "correlation_ref": correlation}
     # A non-execution request does not pass an explicit default contract to the owner.
     if role == "execution":
-        normalized["acceptance_contract"] = releases.normalize_acceptance_contract(args.get("acceptance_contract"))
+        contract = args.get("acceptance_contract")
+        normalized["acceptance_contract"] = (
+            releases.read_acceptance_contract(contract) if stored and contract is not None
+            else releases.normalize_acceptance_contract(contract))
     return {**request, "arguments": normalized}, binding
+
+
+def _stored(row, repo_id: str) -> tuple[dict, dict]:
+    """Read one captured request, refusing it if its bytes were damaged.
+
+    A request captured before write scopes were checked keeps its scope as
+    sent; a later one was stored in canonical form.  Either is intact.
+    """
+    raw, binding_raw = bytes(row["source"]), bytes(row["binding_source"])
+    request, binding = _normalize(raw, binding_raw, repo_id, stored=True)
+    if evidence._json(request) != row["request_json"] and _scope_warning(request) is None:
+        request, binding = _normalize(raw, binding_raw, repo_id)
+    if (_digest(raw) != row["source_sha256"] or _digest(binding_raw) != row["binding_sha256"] or
+        evidence._json(request) != row["request_json"] or evidence._json(binding) != row["binding_json"] or
+        request["idempotency_key"] != row["owner_key"]):
+        raise ValueError("reserve intent integrity mismatch")
+    return request, binding
+
+
+def _scope_warning(request: dict) -> str | None:
+    return write_scope.declared(request["arguments"].get("acceptance_contract") or {})[1]
+
+
+def _warnings(conn) -> dict:
+    """``reserve_warnings`` for stored requests whose scope is invalid, else nothing."""
+    found = [{"request_id": row["request_id"], "warning": warning}
+             for row in conn.execute("SELECT request_id,request_json FROM native_reserve_request ORDER BY rowid")
+             if (warning := _scope_warning(json.loads(row["request_json"]))) is not None]
+    return {"reserve_warnings": found} if found else {}
 
 
 def _tables(conn) -> set[str]:
@@ -128,17 +161,29 @@ def _pending(conn):
 
 
 def capture(path: Path, source: bytes, binding_source: bytes, *, repo_id: str) -> dict:
-    request, binding = _normalize(source, binding_source, repo_id)
+    invalid = None
+    try:
+        request, binding = _normalize(source, binding_source, repo_id)
+    except ValueError as exc:
+        # An exact repeat of a request captured before scopes were checked is
+        # still a duplicate. Nothing new is captured from it.
+        if not path.exists():
+            raise
+        invalid = exc
+        request, binding = _normalize(source, binding_source, repo_id, stored=True)
     with _producer(path) as conn:
         for row in conn.execute("SELECT * FROM native_reserve_request WHERE owner_key=? ORDER BY rowid", (request["idempotency_key"],)):
             prior_binding = json.loads(row["binding_json"])
             if any(prior_binding[k] != binding[k] for k in ("repo_id", "principal_id", "workspace_id")):
                 continue
-            if row["request_json"] != evidence._json(request) or row["binding_json"] != evidence._json(binding):
+            same_request = _digest(source) == row["source_sha256"] or row["request_json"] == evidence._json(request)
+            if not same_request or row["binding_json"] != evidence._json(binding):
                 raise ValueError("reserve owner key already captured with different content or binding")
             return {"request_id": row["request_id"], "duplicate": True,
                     "source_sha256": row["source_sha256"], "binding_sha256": row["binding_sha256"],
                     "submitted_source_sha256": _digest(source), "submitted_binding_sha256": _digest(binding_source)}
+        if invalid is not None:
+            raise invalid
         identity = str(uuid.uuid4())
         conn.execute("INSERT INTO native_reserve_request VALUES (?,?,?,?,?,?,?,?)",
                      (identity, source, _digest(source), binding_source, _digest(binding_source),
@@ -170,7 +215,8 @@ def status(path: Path) -> dict:
             states.append({"request_id": row["request_id"], "source_sha256": row["source_sha256"],
                            "binding_sha256": row["binding_sha256"], "latest_attempt": None if last is None else
                            {k: last[k] for k in ("phase", "operation", "code", "http_status", "result_sha256")}})
-        return {"pending_reserve_request_ids": [r["request_id"] for r in _pending(conn)], "reserve_request_states": states}
+        return {"pending_reserve_request_ids": [r["request_id"] for r in _pending(conn)], "reserve_request_states": states,
+                **_warnings(conn)}
     finally:
         conn.close()
 
@@ -230,9 +276,13 @@ def _release_receipt(result: Any, digest: str, args: dict, binding: dict):
     if not isinstance(release, dict):
         raise ValueError("missing Release response")
     expected = {"repo_id": binding["repo_id"], "work_item_id": args["item_id"],
-                "release_digest": digest, "item_revision": args["expected_revision"],
-                "acceptance_contract": args["acceptance_contract"]}
-    if any(not evidence._same_json(release.get(k), v) for k, v in expected.items()):
+                "release_digest": digest, "item_revision": args["expected_revision"]}
+    # The owner stores a scope in canonical form; an older request may not be.
+    contracts = [args["acceptance_contract"]]
+    if write_scope.declared(contracts[0])[0] is not None:
+        contracts.append(releases.normalize_acceptance_contract(contracts[0]))
+    if (any(not evidence._same_json(release.get(k), v) for k, v in expected.items()) or
+        not any(evidence._same_json(release.get("acceptance_contract"), c) for c in contracts)):
         raise ValueError("Release does not match captured basis and contract")
     # The public Release row omits aggregate_uuid; the full observed revision
     # already names it. Do not invent another owner field.
@@ -247,13 +297,7 @@ def _release_receipt(result: Any, digest: str, args: dict, binding: dict):
 def _validate_history(conn):
     """Do not let a damaged confirmation hide a pending owner outcome."""
     for row in conn.execute("SELECT * FROM native_reserve_request ORDER BY rowid"):
-        binding_raw = bytes(row["binding_source"])
-        repo_id = evidence._parse(binding_raw).get("repo_id")
-        request, binding = _normalize(bytes(row["source"]), binding_raw, repo_id)
-        if (_digest(bytes(row["source"])) != row["source_sha256"] or
-            _digest(binding_raw) != row["binding_sha256"] or evidence._json(request) != row["request_json"] or
-            evidence._json(binding) != row["binding_json"] or request["idempotency_key"] != row["owner_key"]):
-            raise ValueError("reserve intent integrity mismatch")
+        request, binding = _stored(row, evidence._parse(bytes(row["binding_source"])).get("repo_id"))
         for result in conn.execute("SELECT result_json,result_sha256 FROM native_reserve_attempt WHERE request_id=? AND phase='confirmed'", (row["request_id"],)):
             content = result["result_json"]
             if not isinstance(content, str) or _digest(content.encode()) != result["result_sha256"]:
@@ -275,12 +319,7 @@ def synchronize(path: Path, *, repo_id: str, invoke: Callable, rejection_type: t
     confirmed, attempts = [], []
     with _producer(path) as conn:
         for row in _pending(conn):
-            request, binding = _normalize(bytes(row["source"]), bytes(row["binding_source"]), repo_id)
-            if (_digest(bytes(row["source"])) != row["source_sha256"] or
-                _digest(bytes(row["binding_source"])) != row["binding_sha256"] or
-                evidence._json(request) != row["request_json"] or evidence._json(binding) != row["binding_json"] or
-                request["idempotency_key"] != row["owner_key"]):
-                raise ValueError("reserve intent integrity mismatch")
+            request, binding = _stored(row, repo_id)
             attempt, operation = str(uuid.uuid4()), RESOLVE
             phase, code, http_status, receipt = "unknown", None, None, None
             try:
@@ -312,8 +351,10 @@ def synchronize(path: Path, *, repo_id: str, invoke: Callable, rejection_type: t
                 receipt, code = None, "outcome-unconfirmed"
             _attempt(conn, row["request_id"], attempt, operation, phase, result=receipt, code=code, http_status=http_status)
             attempts.append({"request_id": row["request_id"], "phase": phase, "operation": operation, "code": code})
+            if phase == "rejected" and _scope_warning(request) is not None:
+                continue  # Can never be admitted; it must not hold back the others.
             if phase != "confirmed":
                 break
             confirmed.append(row["request_id"])
         return {"confirmed_reserve_request_ids": confirmed, "reserve_attempts": attempts,
-                "pending_reserve_request_ids": [r["request_id"] for r in _pending(conn)]}
+                "pending_reserve_request_ids": [r["request_id"] for r in _pending(conn)], **_warnings(conn)}

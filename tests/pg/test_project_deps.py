@@ -342,6 +342,7 @@ def test_items_without_edges_keep_their_output(project):
     assert set(explained["dependency_waiting_items"][0]) == {
         "id", "title", "track", "assignee", "unresolved_blockers", "unresolved_blocker_ids",
         "unresolved_blocker_titles", "stopped_by", "stop_reason", "reason_code", "reason",
+        "graph_ready", "dispatch_admissible", "reasons",
     }
     assert explained["next_action"]["blocker_item_id"] == first[1]
     assert "waiting_on_other_repositories" not in p.read("work.read.next-work", p.vuoro)

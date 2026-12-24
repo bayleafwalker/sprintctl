@@ -117,3 +117,8 @@ Unicode hash-domain cases, deterministic overflow, concurrent append snapshots,
 explicit upgrade/index collisions and absence of runtime DDL. Existing v2 and
 catalog descriptor regressions remain separate gates. Broker v3 profile and
 protected consumer activation are separate successors.
+
+A Release that declares a write scope is refused by v2 and v3.
+`work.effect.export-proposal-v4` returns it; see
+[declared write scope](write-scope.md#effects). The v3 request and response are
+unchanged.

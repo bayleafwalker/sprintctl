@@ -54,7 +54,9 @@ def test_status_sections_ages_and_next_commands(world):
     assert "◐ in flight (2)" in out
     assert "(2 free, 2 already in flight)" in out
     assert f"next: sprintctl reservation show --id {world['stale']}" in out
-    assert f"next: sprintctl reservation reserve --item-id {world['items'][2]}" in out
+    # The stale reservation comes first. Ready items are listed, but none is named to
+    # reserve, because status does not know what speaks against starting each one.
+    assert f"○ #{world['items'][2]} " in out and "reservation reserve" not in out
     assert len(out.splitlines()) <= 24
 
 
@@ -211,7 +213,14 @@ def test_served_status_titles_in_flight_items_and_omits_actor(tmp_path, monkeypa
     assert json.loads(run("status", "--json").output)["in_flight"][0]["title"] == "Active reserved work"
 
 
-def test_local_reserve_command_is_pasteable(world):
+def test_local_reserve_command_is_pasteable(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "one.db"))
+    monkeypatch.delenv("SPRINTCTL_BACKEND", raising=False)
+    for args in (("sprint", "create", "--name", "S", "--status", "active"),
+                 ("item", "add", "--sprint-id", "1", "--track", "t", "--title", "Clean"),
+                 ("item", "ref", "add", "--id", "1", "--type", "doc", "--url", "docs/plan.md")):
+        result = run(*args)
+        assert result.exit_code == 0, result.output
     out = run("status").output
     line = next(ln for ln in out.splitlines() if "reservation reserve" in ln)
     assert '--actor "$USER"' in line and "<you>" not in line

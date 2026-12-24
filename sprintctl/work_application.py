@@ -882,7 +882,9 @@ class WorkApplication:
             _effect.OPERATION_GET: target._effect_get,
             _effect.OPERATION_EXPORT_PROPOSAL: target._export_effect_proposal,
             _effect.OPERATION_EXPORT_PROPOSAL_V3: target._export_effect_proposal_v3,
+            _effect.OPERATION_EXPORT_PROPOSAL_V4: target._export_effect_proposal_v4,
             _effect.OPERATION_BASIS: target._read_effect_basis,
+            _effect.OPERATION_BASIS_V2: target._read_effect_basis_v2,
             _effect.OPERATION_ACCEPTANCE_SNAPSHOT: target._read_effect_acceptance_snapshot,
             _effect.OPERATION_PREVIEW: target._effect_preview,
             _effect.OPERATION_LIST_PROPOSED: target._effect_list_proposed,
@@ -1014,8 +1016,8 @@ class WorkApplication:
                 for event in self.backend.list_events(self.store, item["sprint_id"])
                 if event.get("work_item_id") == item_id
             ],
-            "active_reservations": self.backend.list_reservations(
-                self.store, item_id, active_only=True
+            "active_reservations": self._with_release_warnings(
+                self.backend.list_reservations(self.store, item_id, active_only=True)
             ),
             "refs": self.backend.list_refs(self.store, item_id),
             "deps": {
@@ -1172,7 +1174,7 @@ class WorkApplication:
             self.store, sprint_id=sprint_id, track_name=track_name, status=status
         )}
 
-    def _read_context(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _read_context(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         """Return ContextContract v1 from one repeatable-read server snapshot.
 
         This intentionally returns the contract itself, with no transport
@@ -1182,6 +1184,7 @@ class WorkApplication:
         point in time instead of exposing a client-composed partial result.
         """
         now = datetime.now(timezone.utc)
+        authorities = getattr(context.identity, "authorities", None)
         snapshot = getattr(self.backend, "repeatable_read_snapshot", None)
         if callable(snapshot):
             # Never alter the service's shared connection: a prior invocation
@@ -1192,11 +1195,11 @@ class WorkApplication:
                     snapshot_store,
                     snapshot_app._resolve_sprint(arguments.get("sprint_id")),
                     now,
-                    backend=self.backend,
+                    backend=self.backend, authorities=authorities,
                 )
         return context_contract.build_context_contract(
             self.store, self._resolve_sprint(arguments.get("sprint_id")), now,
-            backend=self.backend,
+            backend=self.backend, authorities=authorities,
         )
 
     def _read_context_candidates(
@@ -1495,7 +1498,7 @@ class WorkApplication:
         )
         return {"repo_id": self.repo_id, **result}
 
-    def _read_handoff(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _read_handoff(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         events_limit = _positive_int(arguments.get("events_limit"), "events_limit")
         if events_limit > 500:
             raise ApplicationRejection("invalid-arguments", "events_limit must be at most 500", 422)
@@ -1508,6 +1511,7 @@ class WorkApplication:
             return handoff.build_handoff_bundle(
                 store, sprint, events_limit, backend=self.backend,
                 version=__import__("sprintctl").__version__, git_context=git_context,
+                authorities=getattr(context.identity, "authorities", None),
             )
 
         snapshot = getattr(self.backend, "repeatable_read_snapshot", None)
@@ -1887,9 +1891,9 @@ class WorkApplication:
         return active
 
     def _read_next_work(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        return self.next_work(arguments.get("sprint_id"))
+        return self.next_work(arguments.get("sprint_id"), identity=context.identity)
 
     def _note_implicit_activity(
         self, operation: str, arguments: Mapping[str, Any], result: Mapping[str, Any]
@@ -1930,7 +1934,11 @@ class WorkApplication:
         value = self.backend.get_reservation(self.store, reservation_id)
         if value is None:
             raise ApplicationRejection("reservation-not-found", "reservation not found", 404)
-        return {"repo_id": self.repo_id, "reservation": value}
+        return {"repo_id": self.repo_id, "reservation": self._with_release_warnings([value])[0]}
+
+    def _with_release_warnings(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return _releases.annotate_reservations(
+            rows, lambda digest: self.backend.get_release(self.store, digest))
 
     def _reservation_reserve(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         actor = _required_text(arguments.get("actor"), "actor")
@@ -2002,8 +2010,12 @@ class WorkApplication:
             if basis is None or role != "execution":
                 raise ApplicationRejection("invalid-arguments",
                     "an explicit acceptance contract requires an execution reservation and expected_revision", 422)
+        # The ledger digest covers the scope as sent, so a request accepted
+        # before scopes were checked still replays; only a new one is checked.
+        given = arguments.get("acceptance_contract")
         try:
-            contract = _releases.normalize_acceptance_contract(arguments.get("acceptance_contract"))
+            contract = (_releases.read_acceptance_contract(given) if given is not None
+                        else _releases.normalize_acceptance_contract(None))
         except ValueError as exc:
             raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
         normalized = {"item_id": _positive_int(arguments.get("item_id"), "item_id"),
@@ -2014,8 +2026,13 @@ class WorkApplication:
         from . import pg as _pg
 
         def effect(cur: Any) -> dict[str, Any]:
+            try:
+                checked = _releases.normalize_acceptance_contract(contract)
+            except ValueError as exc:
+                raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
             row = participant(cur, self.store, normalized["item_id"],
-                **{name: value for name, value in normalized.items() if name != "item_id"})
+                **{**{name: value for name, value in normalized.items() if name != "item_id"},
+                   "acceptance_contract": checked})
             # Native ledger snapshots are JSON; direct compatibility callers
             # retain their existing backend timestamp representations.
             return {**_pg._norm(row), "conflicting_reservations": [
@@ -3637,7 +3654,10 @@ class WorkApplication:
             )
         return self._effect_intent_result(intent)
 
-    def _read_effect_basis(self, arguments, context):
+    def _read_effect_basis_v2(self, arguments, context):
+        return self._read_effect_basis(arguments, context, version=2)
+
+    def _read_effect_basis(self, arguments, context, *, version=1):
         from . import effect_basis
         from .effect_intent_export import ExportRefused
 
@@ -3654,12 +3674,16 @@ class WorkApplication:
         ):
             raise ApplicationRejection("unsupported-backend", "effect basis requires the PostgreSQL owner", 501)
         try:
-            return effect_basis.read_basis(self.backend, self.store, intent_id, revision, workspace_id)
+            return effect_basis.read_basis(self.backend, self.store, intent_id, revision, workspace_id,
+                                           version=version)
         except ExportRefused as exc:
             raise ApplicationRejection(exc.code, "the bounded effect basis is unavailable", 409) from None
 
     def _export_effect_proposal_v3(self, arguments, context):
         return self._export_effect_proposal(arguments, context, version=3)
+
+    def _export_effect_proposal_v4(self, arguments, context):
+        return self._export_effect_proposal(arguments, context, version=4)
 
     def _export_effect_proposal(
         self, arguments: dict[str, Any], context: InvocationContext, *, version: int = 2
@@ -3755,7 +3779,7 @@ class WorkApplication:
             expected_revisions = None
             obligations: list[str] = []
             if release is not None:
-                contract = _releases.normalize_acceptance_contract(release["acceptance_contract"])
+                contract = _releases.read_acceptance_contract(release["acceptance_contract"])
                 expected_revisions = contract.get("effect_check_revisions")
                 obligations = list(contract.get("evidence_obligations") or [])
             receipt_status = "not-supplied"
@@ -4158,7 +4182,7 @@ class WorkApplication:
 
 
     def _read_next_work_explain(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
         """Return the complete, server-assembled next-work explain contract.
 
@@ -4167,21 +4191,36 @@ class WorkApplication:
         sequence of independently-versioned read calls.
         """
         sprint = self._resolve_sprint(arguments.get("sprint_id"))
+        return self.explain_next_work(sprint, identity=context.identity)
+
+    def explain_next_work(self, sprint: dict[str, Any], *, identity: Any) -> dict[str, Any]:
         return _next_work_explain_contract(
             self.backend, self.store, sprint, repo_id=self.repo_id,
             now=datetime.now(timezone.utc),
+            authorities=getattr(identity, "authorities", None),
         )
 
     def next_work(
-        self, sprint_id: Any = None, *, prefer_backlog: bool = False
+        self, sprint_id: Any = None, *, prefer_backlog: bool = False, identity: Any = None
     ) -> dict[str, Any]:
         sprint = self._resolve_sprint(sprint_id, prefer_backlog=prefer_backlog)
-        ready = self.backend.get_ready_items(self.store, sprint["id"])
+        authorities = getattr(identity, "authorities", None)
+        ready = _dispatchcore.assess(
+            self.backend, self.store, self.backend.get_ready_items(self.store, sprint["id"]),
+            authorities=authorities,
+        )
         graph_ready = bool(ready)
+        shown = ("id", "title", "unresolved_remote_blockers", *_dispatchcore.ASSESSMENT_FIELDS)
         remote = [
-            {key: row[key] for key in ("id", "title", "unresolved_remote_blockers")}
-            for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
-            if "unresolved_remote_blockers" in row
+            {key: row[key] for key in shown}
+            for row in _dispatchcore.assess(
+                self.backend, self.store,
+                [
+                    row for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
+                    if "unresolved_remote_blockers" in row
+                ],
+                authorities=authorities,
+            )
         ]
         return {
             **({"waiting_on_other_repositories": remote} if remote else {}),
@@ -4484,9 +4523,10 @@ class WorkApplication:
                     f"Item #{item_id} has no current release",
                     404,
                 )
+        warnings = _releases.release_warnings(release)
         return {
             "repo_id": self.repo_id,
-            "release": release,
+            "release": {**release, "warnings": warnings} if warnings else release,
             "commits": self.backend.list_release_commits(
                 self.store, release["release_digest"]
             ),

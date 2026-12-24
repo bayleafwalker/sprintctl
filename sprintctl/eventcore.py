@@ -118,6 +118,21 @@ def list_events(conn: EventConn, sprint_id: int) -> list[dict]:
     return [_stringify_payload(r) for r in rows]
 
 
+def list_item_events(conn: EventConn, item_ids: list[int], event_types: list[str]) -> list[dict]:
+    """Events of the named types on the named items, in id order, whatever their sprint."""
+    if not item_ids:
+        return []
+    items = ", ".join([conn.ph] * len(item_ids))
+    types = ", ".join([conn.ph] * len(event_types))
+    sql = (
+        "SELECT * FROM event"
+        f"{_where(conn, f'work_item_id IN ({items})', f'event_type IN ({types})')}"
+        " ORDER BY id ASC"
+    )
+    rows = conn.query_all(sql, conn.tenant_params() + tuple(item_ids) + tuple(event_types))
+    return [_stringify_payload(r) for r in rows]
+
+
 def list_events_limited(conn: EventConn, sprint_id: int, limit: int = 50) -> list[dict]:
     sql = (
         f"SELECT * FROM event{_where(conn, f'sprint_id = {conn.ph}')}"

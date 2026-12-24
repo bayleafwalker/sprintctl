@@ -1784,10 +1784,13 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         native_pending = None
         native_status_error = "native-evidence-status-unavailable"
     try:
-        reserve_pending = _reserve_intake.status(rollout_paths.outbox_path)["pending_reserve_request_ids"]
+        reserve_state = _reserve_intake.status(rollout_paths.outbox_path)
+        reserve_pending = reserve_state["pending_reserve_request_ids"]
+        reserve_warnings = reserve_state.get("reserve_warnings", [])
         reserve_status_error = None
     except (ValueError, OSError, sqlite3.Error):
         reserve_pending = None
+        reserve_warnings = []
         reserve_status_error = "native-reserve-status-unavailable"
     try:
         proposal_pending = _proposal_intake.status(rollout_paths.outbox_path)["pending_proposal_request_ids"]
@@ -1828,6 +1831,8 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         payload["stream_blocked"] = True
     if native_status_error is not None:
         payload["native_evidence_status_error"] = native_status_error
+    if reserve_warnings:
+        payload["reserve_warnings"] = reserve_warnings
     if reserve_status_error is not None:
         payload["native_reserve_status_error"] = reserve_status_error
     if proposal_status_error is not None:
@@ -1849,6 +1854,7 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
             click.echo("Native reserve pending status is unavailable; do not infer absorption.", err=True)
         if reserve_pending:
             click.echo(f"{len(reserve_pending)} native reserve requests pending; use authority reserve-sync.", err=True)
+        _echo_reserve_warnings(reserve_warnings)
         if proposal_status_error is not None:
             click.echo("Native proposal pending status is unavailable; do not infer absorption.", err=True)
         if proposal_pending:
@@ -1866,6 +1872,11 @@ def _served_authority_sync(config, batch_size: int, as_json: bool) -> None:
         click.echo(f"Error: authority sync stopped before the end of the outbox.\n{blocked_message}", err=True)
     if blocked_message is not None or foreign:
         sys.exit(1)
+
+
+def _echo_reserve_warnings(warnings: list[dict]) -> None:
+    for entry in warnings:
+        click.echo(f"Warning: reserve request {entry['request_id']}: {entry['warning']}", err=True)
 
 
 @authority_commands.command("reserve-queue")
@@ -1892,6 +1903,7 @@ def reserve_status():
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException("native reserve status unavailable") from exc
     click.echo(json.dumps(result, indent=2))
+    _echo_reserve_warnings(result.get("reserve_warnings", []))
 
 
 @authority_commands.command("reserve-sync")
@@ -1910,6 +1922,7 @@ def reserve_sync(obj):
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(result, indent=2))
+    _echo_reserve_warnings(result.get("reserve_warnings", []))
     if result["pending_reserve_request_ids"]:
         raise click.ClickException("native reserve remains pending; inspect exact retry or owner reconciliation")
 

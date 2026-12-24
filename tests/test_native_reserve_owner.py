@@ -102,6 +102,7 @@ def test_native_reserve_is_only_catalog_addition_with_all_legacy_bytes_preserved
         "work.evidence.entry-v1", "work.lease.parking-context-v1",
         "work.evidence.evaluate-v1", "work.effect.preview-v1",
         "work.effect.acceptance-snapshot-v1", "work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.basis-v1",
+        "work.effect.export-proposal-v4", "work.effect.basis-v2",
         "work.run.continuation-delta-v1", "work.lease.report-outcome-v2", "work.lease.currentness-v1",
         "work.run.register-correlated-v1", "work.run.invocation-receipt-get-v1",
         "work.item.create-v1", "work.outcome.accept-v1",
@@ -116,6 +117,7 @@ def test_native_reserve_is_only_catalog_addition_with_all_legacy_bytes_preserved
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
         "work.read.next-work",  # optional waiting_on_other_repositories (#2215)
+        "work.project.next-work-explain",  # optional summary (#2075)
     }
     preserved = set(expected) - budgeted
     assert {name: actual[name] for name in preserved} == {
