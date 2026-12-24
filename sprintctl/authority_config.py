@@ -20,7 +20,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-from typing import Callable, Mapping
+from typing import Callable, Iterable, Mapping
 from uuid import UUID
 
 from . import backend, outbox
@@ -68,8 +68,8 @@ class AuthorityCommandConfig:
             ) from exc
         if self.version != AUTHORITY_COMMAND_CONFIG_VERSION:
             raise AuthorityCommandConfigError(
-                "unsupported authority command config version "
-                f"{self.version!r}; expected {AUTHORITY_COMMAND_CONFIG_VERSION}"
+                "unsupported authority command config version; "
+                f"expected {AUTHORITY_COMMAND_CONFIG_VERSION}"
             )
         object.__setattr__(self, "mode", mode)
 
@@ -155,23 +155,24 @@ def authority_command_paths(
 def _parse_config(path: Path) -> AuthorityCommandConfig:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise AuthorityCommandConfigError(
-            f"invalid authority command config {path}: {exc}"
+            f"invalid authority command config {path}: cannot be read as JSON ({type(exc).__name__})"
         ) from exc
     if not isinstance(raw, dict):
         raise AuthorityCommandConfigError(
             f"invalid authority command config {path}: expected an object"
         )
     expected = {"version", "mode"}
-    unknown = sorted(set(raw) - expected)
+    unknown = set(raw) - expected
     missing = sorted(expected - set(raw))
     if unknown or missing:
         details = []
         if missing:
             details.append("missing " + ", ".join(missing))
         if unknown:
-            details.append("unknown " + ", ".join(unknown))
+            # A name is not repeated: anything may have been pasted there.
+            details.append(f"{len(unknown)} unknown field(s); only mode and version are allowed")
         raise AuthorityCommandConfigError(
             f"invalid authority command config {path}: " + "; ".join(details)
         )
@@ -413,7 +414,9 @@ def archive_terminal_authority_outbox(
                     "changed. Move the archive to another name to keep it, then run rollover "
                     f"again:\n    mv -n -- {shlex.quote(str(archive))} {shlex.quote(str(aside))}"
                 ) from None
-        _write_rollover_manifest(paths, archive, canonical_stream, reason)
+        _write_rollover_manifest(
+            paths, archive, canonical_stream, reason, sorted(outbox.damaged_rows(conn).values())
+        )
         _sync_directory(paths.state_dir)
         clearing = True
         outbox.start_fresh_stream(conn)
@@ -677,23 +680,71 @@ def _copy_database(source: Path, destination: Path) -> None:
 
 
 def _write_rollover_manifest(
-    paths: AuthorityCommandPaths, archive: Path, stream_id: str, reason: str
+    paths: AuthorityCommandPaths, archive: Path, stream_id: str, reason: str,
+    damaged_sequences: list[int],
 ) -> None:
-    manifest = paths.state_dir / f"authority-command-outbox.{stream_id}.rollover.json"
-    payload = json.dumps({
+    _write_state_file(paths, f"authority-command-outbox.{stream_id}.rollover.json", {
         "origin_stream_id": stream_id,
         "archived_outbox": archive.name,
         "reason": reason.strip(),
-    }, sort_keys=True) + "\n"
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{manifest.name}.", dir=paths.state_dir, text=True
-    )
+        # Shown to the operator before closing, so the doctor tells them from later damage.
+        "damaged_sequences": damaged_sequences,
+    })
+
+
+def damaged_when_closed(manifest: Path | None, stream_id: str) -> frozenset[int]:
+    """Return the sequences that rollover recorded as already damaged."""
+    value = _read_state_file(manifest, stream_id)
+    found = value.get("damaged_sequences")
+    return frozenset(n for n in found if type(n) is int) if isinstance(found, list) else frozenset()
+
+
+def _delivered_path(paths: AuthorityCommandPaths, stream_id: str) -> Path:
+    return paths.state_dir / f"authority-observations.{_canonical_event_id(stream_id)}.delivered.json"
+
+
+def delivered_observations(paths: AuthorityCommandPaths, stream_id: str) -> frozenset[str]:
+    """Return the observations of a stream that a reconciliation found in the served ledger.
+
+    A file that is missing or malformed proves nothing; reconciling writes it again.
+    """
+    path = _delivered_path(paths, stream_id)
+    if path.exists():
+        _require_private(path, directory=False)
+    found = _read_state_file(path, stream_id).get("event_ids")
+    return frozenset(i for i in found if isinstance(i, str)) if isinstance(found, list) else frozenset()
+
+
+def record_delivered_observations(
+    paths: AuthorityCommandPaths, stream_id: str, event_ids: Iterable[str]
+) -> None:
+    """Keep local proof of delivery, which commands have as receipts, for observations."""
+    path = _delivered_path(paths, stream_id)
+    _write_state_file(paths, path.name, {
+        "origin_stream_id": stream_id,
+        "event_ids": sorted(delivered_observations(paths, stream_id) | set(event_ids)),
+    })
+    _sync_directory(paths.state_dir)
+
+
+def _read_state_file(path: Path | None, stream_id: str) -> dict[str, object]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) and value.get("origin_stream_id") == stream_id else {}
+
+
+def _write_state_file(paths: AuthorityCommandPaths, name: str, value: dict[str, object]) -> None:
+    target = paths.state_dir / name
+    payload = json.dumps(value, sort_keys=True) + "\n"
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{name}.", dir=paths.state_dir, text=True)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload); handle.flush(); os.fsync(handle.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, manifest)
+        os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
 

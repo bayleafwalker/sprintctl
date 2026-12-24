@@ -155,6 +155,36 @@ def _record_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_FINGERPRINTED = (
+    "schema_version", "record_class", "event_type", "actor", "runtime_session_id",
+    "occurred_at", "basis_revision", "correlation_id", "causation_id", "payload_sha256",
+)
+
+
+def row_intact(row: Mapping[str, Any]) -> bool:
+    """True if a stored row still matches both digests written when it was appended.
+
+    An outbox from before ``record_sha256`` existed has only the payload's.
+    """
+    try:
+        if _canonical_payload(json.loads(row["payload"]))[2] != row["payload_sha256"]:
+            return False
+        return "record_sha256" not in row or row["record_sha256"] == _record_fingerprint(
+            **{name: row[name] for name in _FINGERPRINTED}
+        )
+    except (LookupError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def damaged_rows(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return the event id and sequence of every row that no longer matches its digests."""
+    return {
+        row["event_id"]: row["origin_seq"]
+        for row in map(dict, conn.execute("SELECT * FROM outbox_record ORDER BY origin_seq"))
+        if not row_intact(row)
+    }
+
+
 def _required_text(value: str, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"outbox {field} must be a non-empty string")

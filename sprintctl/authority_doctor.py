@@ -197,7 +197,7 @@ def local_snapshot(path: Path) -> dict:
                         "No command can read past this record. Keep the outbox and restore it from "
                         "a backup; do not remove the record."))
                 record = outbox._record_from_row(value)
-                if not _payload_intact(record):
+                if not outbox.row_intact(dict(value)):
                     return _check("fail", "local-record-invalid", stream_id=stream,
                                   origin_seq=record.origin_seq, event_id=str(UUID(record.event_id)),
                                   record_class=record.record_class)
@@ -385,8 +385,8 @@ def rollover_leftovers(paths) -> dict:
 def archived_stream(archived: authority_config.ArchivedOutbox, ledger: dict | None) -> dict:
     """Judge one closed stream's file: is what rollover kept still all there?
 
-    Closing a stream was the operator's decision, so records the server does
-    not have are counted, not failed.  Losing or damaging them afterwards fails.
+    Records the server does not have are counted, not failed: closing a stream
+    can leave some behind.  Losing or damaging them afterwards fails.
     """
     path = archived.path
     result = {"role": archived.role, "path": str(path), "stream_id": archived.stream_id}
@@ -426,19 +426,13 @@ def archived_stream(archived: authority_config.ArchivedOutbox, ledger: dict | No
     served_ids = {raw.get("event_id") for _, raw in ledger["rows"]
                   if raw.get("origin_stream_id") == archived.stream_id}
     result["not_on_server_count"] = sum(row["event_id"] not in served_ids for row in records)
-    damaged = [row for row in records if not _row_intact(row)]
+    damaged = [row for row in records if not outbox.row_intact(row)]
     if damaged:
         result["damaged_sequences"] = [row["origin_seq"] for row in damaged][:MAX_LISTED_RETIRED]
-    if any(row["event_id"] not in served_ids for row in damaged):
+    known = authority_config.damaged_when_closed(archived.manifest, archived.stream_id)
+    if any(row["event_id"] not in served_ids and row["origin_seq"] not in known for row in damaged):
         return lost("archived-record-damaged")
     return {**result, **_check("pass", "archive-complete")}
-
-
-def _row_intact(row: dict) -> bool:
-    try:
-        return outbox._canonical_payload(json.loads(row["payload"]))[2] == row["payload_sha256"]
-    except (TypeError, ValueError, RecursionError):
-        return False
 
 
 def _worst(statuses) -> str:

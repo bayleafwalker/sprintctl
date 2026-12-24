@@ -35,7 +35,7 @@ from tests.test_authority_retired_records import (
 )
 from tests.test_authority_rollover_races import _event_ids, closed  # noqa: F401 - fixture
 from tests.test_served_authority_sync import (
-    _configure_served_repo, _decision_result, _rollout_paths,
+    _append_observation, _configure_served_repo, _decision_result, _rollout_paths,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -224,7 +224,9 @@ def test_a_damaged_served_record_has_one_way_out(runner, tmp_path, monkeypatch):
         assert "next_command" not in step and "sprintctl authority" not in step["next_step"]
 
 
-@pytest.mark.parametrize("column, value", [("payload_sha256", "0" * 64), ("actor", "")])
+@pytest.mark.parametrize("column, value", [
+    ("payload_sha256", "0" * 64), ("actor", ""), ("actor", "someone-else"), ("event_type", "item.done"),
+])
 def test_a_damaged_local_copy_of_a_decided_command_is_settled_not_reissued(
     runner, tmp_path, monkeypatch, column, value
 ):
@@ -257,8 +259,7 @@ def test_a_decided_command_in_conflict_is_never_offered_for_reissue(runner, tmp_
     _configure_served_repo(tmp_path, monkeypatch)
     accepted = _transition(tmp_path, 41)
     _append_historical(tmp_path, "claim.renew")
-    _damage_local(_rollout_paths(tmp_path).outbox_path, accepted.event_id, "actor", "someone-else")
-    _serve(monkeypatch, records=[asdict(accepted)], decisions=[_decision_result(accepted)],
+    _serve(monkeypatch, records=[{**asdict(accepted), "actor": "someone-else"}], decisions=[_decision_result(accepted)],
            high_water={accepted.origin_stream_id: 1})
     report = _reconcile(runner)
     assert report["conflicts"][0]["reason"] == "semantic-record-mismatch"
@@ -314,6 +315,241 @@ def test_a_damaged_retired_record_is_damage_not_divergence(mixed, monkeypatch):
     _owner(monkeypatch, [records[0], remote, records[2]], {stream: 3})
     check = doctor.diagnose(paths, None, repo_id="repo")["checks"]["server_sequence"]
     assert (check["reason"], check["ingest_offset"]) == ("server-record-integrity-invalid", 2)
+
+
+def _damaged_stream(tmp_path, monkeypatch, *, column="payload_sha256", value="0" * 64):
+    """An observation, a request damaged before it was sent, and another observation."""
+    _configure_served_repo(tmp_path, monkeypatch)
+    records = [_append_note(tmp_path), _transition(tmp_path, 42), _append_note(tmp_path)]
+    _damage_local(_rollout_paths(tmp_path).outbox_path, records[1].event_id, column, value)
+    return _rollout_paths(tmp_path), records, records[0].origin_stream_id
+
+
+def _strict_server(monkeypatch, records=()):
+    """A server that admits whole, in-order batches of undamaged records."""
+    ledger = [asdict(r) for r in records]
+
+    def apply(*args, records, **kwargs):
+        admitted = []
+        for raw in records:
+            record = outbox.OutboxRecord(**raw)
+            if not doctor._payload_intact(record) or not record.actor:
+                raise RuntimeError("payload-digest-mismatch: record payload digest does not match")
+            expected = sum(r["origin_stream_id"] == record.origin_stream_id for r in ledger + admitted) + 1
+            if record.origin_seq > expected:
+                raise RuntimeError(f"origin stream '{record.origin_stream_id}' expected sequence "
+                                   f"{expected}, received {record.origin_seq}")
+            if record.origin_seq == expected:
+                admitted.append(raw)
+        ledger.extend(admitted)
+        return {"results": [{"kind": "record", "event_id": r["event_id"]} for r in records]}
+
+    def serve():
+        high_water = {}
+        for raw in ledger:
+            high_water[raw["origin_stream_id"]] = raw["origin_seq"]
+        _serve(monkeypatch, records=ledger, high_water=high_water)
+        monkeypatch.setattr(doctor.served, "batch_apply", lambda *a, **k: (apply(*a, **k), serve())[0])
+
+    serve()
+    return ledger
+
+
+@pytest.mark.parametrize("column, value", [
+    ("payload_sha256", "0" * 64), ("actor", ""), ("actor", "someone-else"), ("payload", "[]"),
+])
+def test_a_request_damaged_before_it_was_sent_has_one_path_that_ends(
+    runner, tmp_path, monkeypatch, column, value
+):
+    paths, records, stream = _damaged_stream(tmp_path, monkeypatch, column=column, value=value)
+    ledger = _strict_server(monkeypatch)
+    bad = records[1].event_id
+    # Sync delivers what it can and names the record; it does not fail the same way for ever.
+    sync = runner.invoke(cli, ["authority", "sync"])
+    assert sync.exit_code == 1 and bad in sync.output and "damaged" in sync.output
+    assert [raw["event_id"] for raw in ledger] == [records[0].event_id]
+    # Another request is refused before it is recorded, and so is this one.
+    monkeypatch.setattr(doctor.served, "read_item", lambda *a, **k: {
+        "item": {"id": 7, "status": "pending", "aggregate_uuid": str(uuid4())}})
+    for item in ("7", "42"):
+        refused = runner.invoke(cli, ["item", "status", "--id", item, "--status", "active"])
+        assert refused.exit_code == 1 and bad in refused.output, refused.output
+        assert "authority reconcile" in refused.output
+    assert len(_records(paths.outbox_path)) == 3
+
+    _owner(monkeypatch, ledger, {stream: 1})
+    local = doctor.diagnose(paths, None, repo_id="repo")["checks"]["local_sequence"]
+    assert (local["reason"], local["event_id"]) == ("local-record-invalid", bad)
+    assert local["next_command"] == "sprintctl authority reconcile --json"
+    _strict_server(monkeypatch, [records[0]])
+    report = _reconcile(runner)
+    [blocker] = report["stream_blockers"]
+    assert (blocker["event_id"], blocker["state"]) == (bad, "damaged")
+    assert [c.split("--")[0].strip() for c in blocker["next_commands"]] == [
+        "sprintctl authority quarantine", "sprintctl authority rollover"]
+    assert not any("authority sync" in c for c in blocker["next_commands"])
+    [row] = [r for r in report["undelivered"] if r["event_id"] == bad]
+    assert row["damaged"] and "item status" not in row["reissue"]
+    # The path ends: the stream closes, the doctor passes and a new request is not blocked.
+    digest = _digest(_quarantine(runner, stream))
+    assert _quarantine(runner, stream, "--apply", ACK, digest).exit_code == 0
+    dry = _rollover(runner)
+    assert f"sequence 2 ({bad}) is damaged" in dry.output
+    assert _rollover(runner, "--apply", ACK, _digest(dry)).exit_code == 0
+    fresh = _append_note(tmp_path)
+    _owner(monkeypatch, [records[0], fresh], {fresh.origin_stream_id: 1})
+    report = doctor.diagnose(paths, None, repo_id="repo", check_permissions=False)
+    assert [(r["status"], r["reason"]) for r in report["streams"]] == [
+        ("pass", "server-client-committed-prefix-aligned"), ("pass", "archive-complete")]
+    assert report["streams"][1]["damaged_sequences"] == [2]
+    # Only the damage that was there at the time is excused.
+    archive = Path(report["streams"][1]["path"])
+    _damage_local(archive, records[2].event_id)
+    assert doctor.diagnose(paths, None, repo_id="repo")["streams"][1]["reason"] == "archived-record-damaged"
+
+
+def test_sync_names_a_damaged_record_with_nothing_after_it(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record = _transition(tmp_path, 42)
+    _damage_local(_rollout_paths(tmp_path).outbox_path, record.event_id)
+    _strict_server(monkeypatch)
+    result = runner.invoke(cli, ["authority", "sync"])
+    assert result.exit_code == 1
+    assert record.event_id in result.output and "sequence 1" in result.output
+    assert "sprintctl authority reconcile" in result.output
+
+
+def test_an_intact_record_the_server_would_always_refuse_is_named_too(runner, tmp_path, monkeypatch):
+    """It was stored as it is now, so only the server's own validation shows it."""
+    _configure_served_repo(tmp_path, monkeypatch)
+    _strict_server(monkeypatch)
+    record = _append_observation(tmp_path, payload={"schema_version": "sprintctl-item-evidence/v1"})
+    result = runner.invoke(cli, ["authority", "sync"])
+    assert result.exit_code == 1 and record.event_id in result.output
+    [blocker] = _reconcile(runner)["stream_blockers"]
+    assert blocker["state"] == "damaged"
+    assert blocker["next_commands"] == ["sprintctl authority rollover --reason '<why>'"]
+
+
+def test_a_damaged_observation_that_was_delivered_does_not_stop_sync(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    records = [_append_note(tmp_path), _append_note(tmp_path)]
+    ledger = _strict_server(monkeypatch, records[:1])
+    _damage_local(_rollout_paths(tmp_path).outbox_path, records[0].event_id)
+    assert runner.invoke(cli, ["authority", "sync"]).exit_code == 0
+    assert [raw["event_id"] for raw in ledger] == [r.event_id for r in records]
+
+
+@pytest.mark.parametrize("change", [
+    {"origin_seq": 7}, {"origin_stream_id": "11111111-1111-4111-8111-111111111111"},
+])
+def test_a_damaged_copy_the_server_holds_at_another_position_is_a_conflict(
+    runner, tmp_path, monkeypatch, change
+):
+    """Its content cannot be compared, so only the position tells it from another record."""
+    _configure_served_repo(tmp_path, monkeypatch)
+    record = _transition(tmp_path, 42)
+    _damage_local(_rollout_paths(tmp_path).outbox_path, record.event_id)
+    _serve(monkeypatch, records=[{**asdict(record), **change}], decisions=[_decision_result(record)],
+           high_water={record.origin_stream_id: 1})
+    report = _reconcile(runner)
+    assert report["confirmed"] == []
+    assert report["conflicts"][0]["reason"] == "semantic-record-mismatch"
+    assert runner.invoke(cli, ["authority", "reconcile", "--apply"]).exit_code == 1
+
+
+# --- observations the server already has -------------------------------------------
+
+def test_a_delivered_observation_is_listed_and_not_offered_again(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    records = [_append_note(tmp_path), _append_note(tmp_path)]
+    stream = records[0].origin_stream_id
+    # Rollover alone cannot know, so it says how to find out.
+    for row in json.loads(_rollover(runner, "--json").output)["undelivered"]:
+        assert row["delivery"] == "unknown"
+        assert "may already be on the server" in row["reissue"] and "reconcile" in row["reissue"]
+    _serve(monkeypatch, records=[asdict(records[0])], high_water={stream: 1})
+    report = _reconcile(runner)
+    assert [r["event_id"] for r in report["delivered_observations"]] == [records[0].event_id]
+    assert report["applied_delivered_observations"] == 0
+    assert records[0].event_id in runner.invoke(cli, ["authority", "reconcile"]).output
+    assert len(json.loads(_rollover(runner, "--json").output)["undelivered"]) == 2, "a dry run writes nothing"
+    assert _reconcile(runner, "--apply")["applied_delivered_observations"] == 1
+    assert [r["event_id"] for r in json.loads(_rollover(runner, "--json").output)["undelivered"]] == [
+        records[1].event_id]
+    assert _reconcile(runner)["delivered_observations"] == []
+    # A later run adds to the proof.
+    _serve(monkeypatch, records=[asdict(records[1])], high_water={stream: 2})
+    assert _reconcile(runner, "--apply")["applied_delivered_observations"] == 1
+    assert _rollover(runner, "--apply").exit_code == 0
+
+
+def test_a_damaged_observation_is_delivered_only_at_its_own_position(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record = _append_note(tmp_path)
+    _damage_local(_rollout_paths(tmp_path).outbox_path, record.event_id)
+    high_water = {record.origin_stream_id: 1}
+    _serve(monkeypatch, records=[{**asdict(record), "origin_seq": 7}], high_water=high_water)
+    report = _reconcile(runner)
+    assert report["delivered_observations"] == []
+    assert report["conflicts"][0]["reason"] == "semantic-record-mismatch"
+    _serve(monkeypatch, records=[asdict(record)], high_water=high_water)
+    assert len(_reconcile(runner)["delivered_observations"]) == 1
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"actor": "someone-else"}, "semantic-record-mismatch"),
+    ({"origin_seq": 7}, "semantic-record-mismatch"),
+    ({"payload_sha256": "0" * 64}, "served-record-invalid"),
+])
+def test_an_observation_the_server_holds_differently_is_not_delivered(
+    runner, tmp_path, monkeypatch, change, reason
+):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record = _append_note(tmp_path)
+    _serve(monkeypatch, records=[{**asdict(record), **change}], high_water={record.origin_stream_id: 1})
+    report = _reconcile(runner, "--apply")
+    assert report["delivered_observations"] == []
+    [conflict] = report["conflicts"]
+    assert (conflict["event_id"], conflict["reason"]) == (record.event_id, reason)
+    assert record.event_id in _rollover(runner).output
+
+
+def test_a_broken_delivery_record_proves_nothing_and_is_replaced(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record, paths = _append_note(tmp_path), _rollout_paths(tmp_path)
+    _serve(monkeypatch, records=[asdict(record)], high_water={record.origin_stream_id: 1})
+    _reconcile(runner, "--apply")
+    [path] = paths.state_dir.glob("*.delivered.json")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    for content in ("{private", "[]", json.dumps({"origin_stream_id": str(uuid4()), "event_ids": [record.event_id]})):
+        path.write_text(content)
+        assert record.event_id in _rollover(runner).output
+    _reconcile(runner, "--apply")
+    assert record.event_id not in _rollover(runner).output
+    path.chmod(0o644)
+    refused = _rollover(runner)
+    assert refused.exit_code == 1 and f"chmod 600 {path}" in refused.output
+
+
+# --- refused values are not repeated --------------------------------------------------
+
+SECRET = "postgresql://user:pa55-word@host/db"
+
+
+@pytest.mark.parametrize("module, valid", [
+    (authority_config, {"mode": "off", "version": 1}), (projection_reads, {"enabled": False, "version": 1}),
+])
+@pytest.mark.parametrize("content", [
+    lambda valid: {**valid, "version": SECRET}, lambda valid: {**valid, SECRET: 1},
+    lambda valid: {SECRET: 1}, lambda valid: {name: SECRET for name in valid}, lambda valid: SECRET,
+])
+def test_a_refused_config_value_is_not_repeated(tmp_path, module, valid, content):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(content(valid)))
+    with pytest.raises(ValueError) as caught:
+        module._parse_config(path)
+    assert "pa55" not in str(caught.value)
 
 
 # --- why a served read failed ----------------------------------------------------
@@ -447,6 +683,22 @@ def test_a_harmed_archive_fails_the_preflight_and_has_a_way_out(
     _run(archive["next_command"])
     assert (closed["paths"].state_dir / "set-aside" / closed["archive"].name).exists() == existed
     assert _judge(closed)[1]["reason"] == "no-archived-stream"
+
+
+@pytest.mark.parametrize("column, value", [
+    ("actor", "someone-else"), ("event_type", "item.noted"), ("occurred_at", "2020-01-01T00:00:00Z"),
+    ("runtime_session_id", "another"), ("record_sha256", "0" * 64), ("payload", '{"text":"changed"}'),
+])
+def test_an_altered_field_of_an_archived_record_is_damage(
+    tmp_path, monkeypatch, closed, column, value  # noqa: F811
+):
+    """Either digest may still match; both are needed."""
+    _healthy_after_rollover(closed, tmp_path, monkeypatch, served_ids=closed["ids"][:2])
+    assert _judge(closed)[1]["status"] == "pass"
+    _damage_local(closed["archive"], closed["ids"][2], column, value)
+    _, summary, [archive] = _judge(closed)
+    assert summary["status"] == "fail"
+    assert (archive["reason"], archive["damaged_sequences"]) == ("archived-record-damaged", [3])
 
 
 def test_an_unread_ledger_leaves_an_archive_unknown(tmp_path, monkeypatch, closed):  # noqa: F811

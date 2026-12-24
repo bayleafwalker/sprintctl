@@ -429,12 +429,13 @@ def test_unknown_large_columns_are_not_materialized(producer, monkeypatch):
     assert not any("SELECT *" in sql for sql in statements)
 
 
-def test_deep_payload_is_controlled_unknown(producer):
+def test_deep_payload_is_a_named_damaged_record(producer):
     paths, _ = producer
     with sqlite3.connect(paths.outbox_path) as conn:
         conn.execute("DROP TRIGGER outbox_record_is_immutable_update")
         conn.execute("UPDATE outbox_record SET payload=?", ("[" * 2000 + "0" + "]" * 2000,))
-    assert doctor.local_snapshot(paths.outbox_path)["status"] == "unknown"
+    check = doctor.local_snapshot(paths.outbox_path)
+    assert (check["status"], check["reason"], check["origin_seq"]) == ("fail", "local-record-invalid", 1)
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])

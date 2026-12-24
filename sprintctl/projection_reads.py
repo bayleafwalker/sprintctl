@@ -63,8 +63,8 @@ class ProjectionReadsConfig:
             raise ProjectionReadsConfigError("projection reads enabled must be a boolean")
         if self.version != PROJECTION_READS_CONFIG_VERSION:
             raise ProjectionReadsConfigError(
-                "unsupported projection reads config version "
-                f"{self.version!r}; expected {PROJECTION_READS_CONFIG_VERSION}"
+                "unsupported projection reads config version; "
+                f"expected {PROJECTION_READS_CONFIG_VERSION}"
             )
 
     def to_dict(self) -> dict[str, object]:
@@ -139,20 +139,23 @@ def projection_reads_paths(
 def _parse_config(path: Path) -> ProjectionReadsConfig:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ProjectionReadsConfigError(f"invalid projection reads config {path}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ProjectionReadsConfigError(
+            f"invalid projection reads config {path}: cannot be read as JSON ({type(exc).__name__})"
+        ) from exc
     if not isinstance(raw, dict):
         raise ProjectionReadsConfigError(f"invalid projection reads config {path}: expected an object")
 
     expected = {"version", "enabled"}
-    unknown = sorted(set(raw) - expected)
+    unknown = set(raw) - expected
     missing = sorted(expected - set(raw))
     if unknown or missing:
         details = []
         if missing:
             details.append(f"missing {', '.join(missing)}")
         if unknown:
-            details.append(f"unknown {', '.join(unknown)}")
+            # A name is not repeated: anything may have been pasted there.
+            details.append(f"{len(unknown)} unknown field(s); only enabled and version are allowed")
         raise ProjectionReadsConfigError(
             f"invalid projection reads config {path}: {'; '.join(details)}"
         )

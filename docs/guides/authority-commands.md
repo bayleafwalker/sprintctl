@@ -122,10 +122,12 @@ visible name or, if it cannot be read completely, moves it to
 `streams` gives a verdict for the current stream and for every closed one: each
 archive, and each other copy that rollover or an operator kept. The overall
 status follows the worst. A closed stream passes while its file is complete.
-Records that the server does not have were left behind on purpose when the
-stream was closed, so they are counted (`not_on_server_count`) and do not fail
-it. A file that is missing or cannot be read completely, or a damaged record that
-the server does not have, fails. Restore the file from a backup, or set it aside
+Records that the server does not have are counted (`not_on_server_count`) and do
+not fail it. The count does not say why they were left: an archive made before
+rollover asked for an acknowledgement can hold records that nobody was shown.
+A file that is missing or cannot be read completely fails. So does a record that
+no longer matches the digests it was stored with, unless the server has it or it
+was already damaged when rollover closed the stream. Restore the file from a backup, or set it aside
 with the command shown; the doctor does not look in `.sprintctl/set-aside/`.
 
 A served read that fails says why. No answer (`server-unreachable`) stays
@@ -160,7 +162,7 @@ Every check and stream has `status` and `reason`, a stable code. Either can have
 | `role` | `current`, `archive` or `kept-copy` |
 | `path`, `stream_id` | The file and its stream; `stream_id` is `null` if the live outbox has none |
 | `record_count`, `not_on_server_count` | Closed streams, when they could be determined |
-| `damaged_sequences` | Closed streams: records that do not match their digest, at most 100 |
+| `damaged_sequences` | Closed streams: records that do not match their digests, at most 100 |
 
 An authenticated read does not prove write access. Without an explicit probe,
 `write_probe` remains unknown and the command exits 1. To record ordinary
@@ -264,7 +266,11 @@ written if a record was added since.
 Quarantine and rollover never contact the server, so they cannot tell whether a
 request without a local receipt was accepted. Look for its event ID under
 `confirmed` in `reconcile --json` before closing the stream, and do not reissue
-it if it is there.
+it if it is there. Observations have no receipts. `reconcile` lists those that the
+server has under `delivered_observations`, and `--apply` records that in
+`.sprintctl/authority-observations.<stream>.delivered.json`, so that quarantine
+and rollover no longer list them. An observation that the server holds with other
+content is listed under `conflicts`; it does not refuse `--apply`.
 
 Rollover copies the whole outbox to
 `.sprintctl/authority-command-outbox.<stream>.quarantined.db`, then starts a new
@@ -295,10 +301,19 @@ The producer outbox fingerprint and served ingestion fingerprint are distinct
 integrity domains. Compare canonical record content through `reconcile`, not
 their separately stored `record_sha256` columns.
 
-A record can be damaged: a field is not valid, or the payload does not match its
-digest. If the server decided a command whose local copy is damaged, `reconcile`
-lists it under `confirmed` with `local_damage`. Do not issue it again: run
-`reconcile --apply`, then `rollover`. If the server's copy is damaged, the conflict
+A record can be damaged: a field is not valid, or the record does not match its
+digests. A damaged record is never sent. `sync` sends what comes before it, names
+it (`damaged_event_ids`) and exits 1, and `item status` and `sprint status` record
+nothing after it. Run `reconcile`:
+
+- If the server decided the command, it is under `confirmed` with `local_damage`.
+  Do not issue it again: run `reconcile --apply`, then `rollover`.
+- If the server never received it, it blocks the stream with the state `damaged`.
+  Run the `next_commands`: `quarantine`, then `rollover`. Then issue the request
+  again if it is still wanted. The archive keeps the damaged copy, and the doctor
+  counts it without failing.
+
+If the server's copy is damaged, the conflict
 is `served-record-invalid`. Only the server's operator can repair that, and the
 doctor says the same.
 
