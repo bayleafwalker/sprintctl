@@ -130,11 +130,11 @@
     "sprintctl/pg.py:_lock_ingest_repo_cursor",
     "sprintctl/authority.py:arbitrate_command",
     "sprintctl/projection.py:rebuild_cached_projection",
-    "sprintctl/cli.py:_get_store",
+    "sprintctl/commands/remote_schema.py",
     "tests/test_pg_bootstrap.py:test_runtime_compatibility_probe_is_read_only_and_publishes_work_api",
-    "tests/test_pg_integration.py:TestInitDb.test_concurrent_migration_serializes_on_disposable_postgres",
-    "tests/test_pg_integration.py:TestInitDb.test_interleaved_legacy_offsets_backfill_per_repository_and_translate_fk",
-    "tests/test_pg_integration.py:TestProducerOutboxIngestion.test_concurrent_first_appends_use_public_one_and_distinct_internal_ids",
+    "tests/pg/test_schema.py:TestInitDb.test_concurrent_migration_serializes_on_disposable_postgres",
+    "tests/pg/test_schema.py:TestInitDb.test_interleaved_legacy_offsets_backfill_per_repository_and_translate_fk",
+    "tests/pg/test_outbox.py:TestProducerOutboxIngestion.test_concurrent_first_appends_use_public_one_and_distinct_internal_ids",
     "tests/test_projection.py:test_high_water_rebuild_rejects_suffix_and_preserves_live_cache"
   ],
   "expansions": ["semantic-doc", "stateful-test", "concurrent-history", "fault-scenario"]
