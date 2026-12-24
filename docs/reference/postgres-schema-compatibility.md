@@ -16,9 +16,9 @@ create, alter, or repair schema objects.
 work API as `sprintctl-work/v1`, reports the actual remote schema version, and
 reports the minimum and maximum versions this runtime supports.
 
-The current source accepts remote schema versions 32 through 37, subject to the
+The current source accepts remote schema versions 32 through 38, subject to the
 corresponding storage catalog checks. `MINIMUM_SCHEMA_VERSION` is 32,
-`MAXIMUM_SCHEMA_VERSION` and `remote-schema-version` are 37. Versions outside
+`MAXIMUM_SCHEMA_VERSION` and `remote-schema-version` are 38. Versions outside
 that range and incomplete required catalogs fail closed before a runtime command
 is served.
 
@@ -39,6 +39,20 @@ Releases that support at most schema 35 refuse schema 36, and there is no
 downgrade: returning to one means restoring the backup taken before the
 migration. `sprintctl remote-schema migrate --target-version 35` upgrades the
 package without taking schema 36 yet.
+
+Schema 38 adds the nullable `maintenance_capability_receipt.decided_at`, the
+database instant that decided a maintenance receipt's admissibility. Existing
+receipts keep NULL, which reads as unknown; there is no backfill. The migration
+changes the maintenance catalog fingerprint, and the handshake expects the
+fingerprint that belongs to the ledger version. Below schema 38 this runtime
+still works and records no instant. A ledger whose receipt table belongs to
+another version is refused as `maintenance-storage-partial`.
+
+A release that supports at most schema 37 refuses schema 38
+(`schema-too-new`). To roll back, restore the backup taken before the migration
+together with the older release. Do not drop the column instead: PostgreSQL
+keeps a dropped column's attribute number, so a later migration would add
+`decided_at` at a different position and its fingerprint would be refused.
 
 Schema 32 adds recipient routing-consent binding storage. It requires an explicit
 deployment-owned migration; this source contract does not activate delivery.

@@ -1516,6 +1516,17 @@ def _apply_schema_version_6(cur: Any) -> None:
     )
 
 
+def _apply_maintenance_decision_instant(cur: Any) -> None:
+    """Record the database decision instant on maintenance receipts.
+
+    Existing receipts keep NULL, which reads as unknown.
+    """
+    cur.execute(
+        "ALTER TABLE maintenance_capability_receipt "
+        "ADD COLUMN IF NOT EXISTS decided_at timestamptz"
+    )
+
+
 def _apply_schema_version_7(cur: Any) -> None:
     """Install repository-scoped maintenance resource observation storage."""
     cur.execute(
