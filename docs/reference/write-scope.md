@@ -58,7 +58,7 @@ basis v2 is basis v1, with a new `schema` value and these Release fields:
 - `warnings`: says when the stored value is not a valid scope.
 
 Both new versions still refuse a stored value that holds a decimal number or an
-integer above 2^53, because it has no exact JSON form.
+integer above 2^53−1, because it has no exact JSON form.
 
 **Upgrade order.** Upgrade the server, then every consumer that reads proposal
 exports or effect bases, and only then

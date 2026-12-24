@@ -229,10 +229,12 @@ def _load_served_profile_from_mapping(raw: object, path: Path) -> ServedProfile:
         raise ServedProfileError(
             f"Error: profile {path} target.endpoint must be an https:// URL."
         )
-    if "@" in re.split(r"[/?#]", endpoint.removeprefix("https://"), maxsplit=1)[0]:
-        # The endpoint is shown in output, so it must not carry a credential.
+    if re.search(r"[@?#]", endpoint):
+        # The endpoint is shown in output, so it must not carry a credential. An "@"
+        # after a "/" counts: a password may hold a "/" that nobody encoded.
         raise ServedProfileError(
-            f"Error: profile {path} target.endpoint must not contain a user name or password."
+            f"Error: profile {path} target.endpoint must not contain a user name or password, "
+            "nor any '@', '?' or '#'."
         )
 
     expected_environment = target.get("environment_id")

@@ -76,12 +76,13 @@ class TestReleaseIntegrity:
         while preserving the schema35
         owner and 32-through-35 runtime compatibility contract. Minor 0.35.0
         adds schema36 historical import storage and schema37 dependencies between
-        repositories, schema38 maintenance decision instants, and accepts 32 through 38."""
+        repositories, schema38 maintenance decision instants, and accepts 32 through 38.
+        Minor 0.36.0 expires attempt authorizations on the same schemas."""
         from sprintctl import pg_migrations
 
         with (ROOT / "pyproject.toml").open("rb") as fh:
             pyproject = tomllib.load(fh)
-        assert pyproject["project"]["version"] == __version__ == "0.35.0"
+        assert pyproject["project"]["version"] == __version__ == "0.36.0"
         assert pyproject["tool"]["sprintctl"]["remote-schema-version"] == 38
         assert pg_migrations.MINIMUM_SCHEMA_VERSION == 32
         assert pg_migrations.CURRENT_SCHEMA_VERSION == 38

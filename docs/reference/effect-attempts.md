@@ -32,7 +32,7 @@ longer one is `invalid-arguments` (422). The result carries the applied
 returns the original one. From that instant on the owner's clock, a redemption
 that has not happened yet is refused with `effect-attempt-expired` (409), also
 if it waited for a lock past it. The refusal is kept as an item event
-`effect-attempt-redeem-expired`, which no other operation can write, once per
+`effect-attempt-redeem-expired`, which no other served operation or event command can write, once per
 idempotency key, and the same key
 gets the same refusal again. The authorization stays `accepted`, readable and
 sealable. Replays and reports of an earlier redemption are not affected.

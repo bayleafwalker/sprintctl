@@ -807,8 +807,8 @@ def requires_archive_import_handling(event_type: str, *, demote_item_edits: bool
     source's ``item-edited`` events describe edits of a different item, so
     they are kept as history instead of counting toward the new item's edit
     revision.  The same goes for refused redemptions, whose authorizations stay
-    in the source database.  Whole-repository transfers keep them, because they carry the
-    item they belong to.
+    in the source database.  Whole-repository transfers keep both types as they
+    are, because they carry the item they belong to.
     """
     types = {
         SPRINT_CLOSE_BOUNDARY_EVENT_TYPE,
