@@ -109,15 +109,17 @@ def db_recover_from_remote(output_path: str, run_verify: bool) -> None:
         sys.exit(1)
 
     from .. import pg as _pg  # noqa: PLC0415
+    from .. import project_deps as _project_deps  # noqa: PLC0415
 
     try:
         store = _pg.get_connection(config.url)
     except Exception as exc:
-        detail = cli_support._redacted_postgres_error(exc, config.url)
+        detail = cli_support._redacted_postgres_error(exc)
         click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {detail}", err=True)
         sys.exit(1)
     try:
         snapshot = _pg.recover_repo_snapshot(store)
+        project_deps = _project_deps.count_active(store.conn, store.repo_id)
     finally:
         store.conn.close()
 
@@ -162,6 +164,8 @@ def db_recover_from_remote(output_path: str, run_verify: bool) -> None:
         "(a recovered database is a new authority instance; work must be "
         "re-reserved against it)"
     )
+    if project_deps:
+        click.echo(f"  {_project_deps.omission_note(project_deps)}")
 
     if not run_verify:
         return
@@ -194,6 +198,9 @@ def db_recover_from_remote(output_path: str, run_verify: bool) -> None:
         parity_ok = False
     click.echo(
         f"  event: source={source_events} recovered={destination_events} [{status}]"
+    )
+    click.echo(
+        f"  project_dep: source={project_deps} recovered=0 [not copied]"
     )
     click.echo(
         f"  recovery_record: +1 (this recovery; "

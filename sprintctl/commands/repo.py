@@ -56,16 +56,12 @@ def repo_list(obj: dict[str, Any], as_json: bool) -> None:
             )["repositories"]
         ]
     else:
-        store, _module = _registered_store(obj)
-        if not hasattr(store, "conn"):
-            click.echo(
-                "Error: repo list requires the served backend (SPRINTCTL_BACKEND=served)",
-                err=True,
-            )
-            sys.exit(1)
-        from .. import pg as _pg
-
-        repo_ids = _pg.list_repos(store.conn)
+        _registered_store(obj)
+        click.echo(
+            "Error: repo list requires the served backend (SPRINTCTL_BACKEND=served)",
+            err=True,
+        )
+        sys.exit(1)
     if as_json:
         click.echo(json.dumps({
             "repositories": [{"repo_id": repo_id} for repo_id in repo_ids],

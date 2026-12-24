@@ -2,23 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
+from . import connection_errors as _connection_errors
 from . import reservation as _reservation
 
 
-def _redacted_postgres_error(exc: Exception, url: str | None) -> str:
+def _redacted_postgres_error(exc: Exception) -> str:
     """Return a connection error without exposing PostgreSQL credentials."""
-    message = str(exc)
-    if url:
-        message = message.replace(url, "<redacted SPRINTCTL_URL>")
-    return re.sub(
-        r"(postgres(?:ql)?://)[^\s@]+@",
-        r"\1<redacted>@",
-        message,
-        flags=re.IGNORECASE,
-    )
+    return _connection_errors.describe(exc)
 
 
 def note_reservation_activity(store: Any, backend: Any, item_id: int | None) -> None:

@@ -113,7 +113,7 @@ def test_next_work_does_not_ask_to_resolve_an_abandoned_blocker(runner, conn, pl
         plan["survey"]: [plan["objective"]],
     }
     assert payload["conflicts"] == []
-    assert payload["next_action"]["kind"] == "start-ready-item"
+    assert payload["next_action"]["kind"] == "document-ready-item"
     assert payload["next_action"]["item_id"] == plan["unrelated"]
 
     _withdraw(runner, plan["unrelated"])

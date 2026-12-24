@@ -49,3 +49,8 @@ errors. SQLite is explicitly unsupported. Existing proposal export v2/v3 bytes
 and descriptors remain unchanged. Source qualification uses disposable
 PostgreSQL16 and the frozen service protocol catalog; publication alone does not
 prove deployment, protected consumer execution, or production migration.
+
+A Release that declares a write scope is refused here with
+`effect-basis-invalid`. `work.effect.basis-v2` returns it; see
+[declared write scope](write-scope.md#effects). This v1 request and response are
+unchanged.

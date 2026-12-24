@@ -8,10 +8,13 @@ command needs an entry in ``SHORT_HELP`` and ``GROUPS`` (tests enforce it).
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import textwrap
 
 import click
+
+from . import connection_errors
 
 PURPOSE = "Advisory sprint coordination for agent sessions and operators."
 
@@ -44,7 +47,7 @@ SHORT_HELP = {
     "effect": "read effect acceptance facts",
     "result": "inspect offline owner read artifacts",
     "agent-protocol": "print the reservation protocol",
-    "sync": "synchronize local observations (writes)",
+    "sync": "retired; use `authority sync`",
     "export": "export a sprint to a JSON file",
     "import": "import a sprint from an export file (writes)",
     "maintain": "stale-item checks, sweeps, carryover",
@@ -87,6 +90,23 @@ def apply_short_help(group: click.Group, *, top: bool = True) -> None:
 
 class RootGroup(click.Group):
     """Root group: grouped help, did-you-mean, and bare invocation prints help."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        misplaced = connection_errors.misplaced_connection_string(args, os.environ)
+        if misplaced:
+            raise click.ClickException(misplaced)
+        ctx.meta["sprintctl.split_connection_string"] = connection_errors.split_connection_string(args)
+        return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except click.UsageError as exc:
+            split = ctx.meta.get("sprintctl.split_connection_string")
+            unexpected = isinstance(exc, click.NoSuchOption) or "extra argument" in exc.message
+            if split and unexpected:
+                raise click.UsageError(split, exc.ctx) from None
+            raise
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         formatter.write_text(PURPOSE)

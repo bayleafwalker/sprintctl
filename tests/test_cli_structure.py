@@ -148,17 +148,6 @@ def test_extracted_repo_preserves_order_aliases_and_served_guard_markers():
     } == set(leaves)
 
 
-def test_extracted_repo_keeps_cli_get_store_monkeypatch_seam(runner, monkeypatch):
-    store = SimpleNamespace(conn=object())
-    monkeypatch.setattr(cli_module, "_get_store", lambda _obj: (store, pg))
-    monkeypatch.setattr(pg, "list_repos", lambda conn: ["alpha", "beta"])
-
-    result = runner.invoke(cli, ["repo", "list"])
-
-    assert result.exit_code == 0, result.output
-    assert result.output == "alpha\nbeta\n"
-
-
 def test_extracted_db_preserves_order_aliases_and_served_guard_markers():
     assert list(cli.commands)[7:11] == ["takeup", "maintain", "db", "export"]
     assert list(cli.commands["db"].commands) == [

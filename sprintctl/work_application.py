@@ -545,8 +545,13 @@ class WorkApplication:
             ),
         }
 
-    def _scoped_for(self, repo_id: str) -> WorkApplication:
+    def _scoped_for(
+        self, repo_id: str, reads_repo: Callable[[str], bool] | None = None
+    ) -> WorkApplication:
         """Return a copy of this application bound to ``repo_id`` for one call.
+
+        ``reads_repo`` is the calling identity's repository check; the scoped
+        store uses it to decide what to show of blockers in other repositories.
 
         The underlying connection (``store.conn``) is shared, unchanged from
         today's single-tenant behavior; only the repository scope is
@@ -566,6 +571,8 @@ class WorkApplication:
         store = self.store
         if is_dataclass(store) and any(field.name == "repo_id" for field in fields(store)):
             scoped_store = replace(store, repo_id=repo_id)
+            if hasattr(scoped_store, "reads_repo"):
+                scoped_store.reads_repo = reads_repo
             return replace(
                 self,
                 repo_id=repo_id,
@@ -781,7 +788,9 @@ class WorkApplication:
                 "run invocation receipts require the compatible PostgreSQL schema 23 owner",
                 503,
             )
-        target = self._scoped_for(requested_repo_id)
+        target = self._scoped_for(
+            requested_repo_id, getattr(context.identity, "authorizes_repo", None)
+        )
         handlers = {
             "work.identity.current": target._identity_current,
             "work.read.sprints": target._read_sprints,
@@ -874,7 +883,9 @@ class WorkApplication:
             _effect.OPERATION_GET: target._effect_get,
             _effect.OPERATION_EXPORT_PROPOSAL: target._export_effect_proposal,
             _effect.OPERATION_EXPORT_PROPOSAL_V3: target._export_effect_proposal_v3,
+            _effect.OPERATION_EXPORT_PROPOSAL_V4: target._export_effect_proposal_v4,
             _effect.OPERATION_BASIS: target._read_effect_basis,
+            _effect.OPERATION_BASIS_V2: target._read_effect_basis_v2,
             _effect.OPERATION_ACCEPTANCE_SNAPSHOT: target._read_effect_acceptance_snapshot,
             _effect.OPERATION_PREVIEW: target._effect_preview,
             _effect.OPERATION_LIST_PROPOSED: target._effect_list_proposed,
@@ -1006,13 +1017,15 @@ class WorkApplication:
                 for event in self.backend.list_events(self.store, item["sprint_id"])
                 if event.get("work_item_id") == item_id
             ],
-            "active_reservations": self.backend.list_reservations(
-                self.store, item_id, active_only=True
+            "active_reservations": self._with_release_warnings(
+                self.backend.list_reservations(self.store, item_id, active_only=True)
             ),
             "refs": self.backend.list_refs(self.store, item_id),
             "deps": {
                 "blocked_by": self.backend.list_deps_blocking(self.store, item_id),
                 "blocks": self.backend.list_deps_blocked_by(self.store, item_id),
+                # Edges to other repositories, when the authority stores them.
+                **getattr(self.backend, "remote_deps", lambda *_: {})(self.store, item_id),
             },
         }
 
@@ -1049,14 +1062,13 @@ class WorkApplication:
             "state": "ok",
         }
 
-    def _public_unresolved_blockers(self, item_id: int) -> list[int]:
-        """Work ids of unresolved dependencies, from the dep rows only.
+    def _public_unresolved_blockers(self, item_id: int) -> list[dict[str, Any]]:
+        """Unresolved dependency rows, never description text.
 
         Same rule as :func:`get_ready_items` (:func:`depcore.is_unresolved`).
         """
         return [
-            int(dep["item_id"])
-            for dep in self.backend.list_deps_blocking(self.store, item_id)
+            dep for dep in self.backend.list_blockers(self.store, item_id)
             if _blockers.is_unresolved(dep)
         ]
 
@@ -1124,7 +1136,10 @@ class WorkApplication:
                 **self._public_list_fields(item, bool(blocked_by)),
                 "created_at": item["created_at"],
                 "resolution": item.get("resolution"),
-                "blocked_by": blocked_by,
+                # A blocker in another repository counts for ``blocked`` only.
+                "blocked_by": [
+                    int(dep["item_id"]) for dep in blocked_by if not _blockers.is_remote(dep)
+                ],
             },
         }
 
@@ -1177,7 +1192,7 @@ class WorkApplication:
             "repositories": [{"repo_id": name} for name in stored if authorizes_repo(name)],
         }
 
-    def _read_context(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _read_context(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         """Return ContextContract v1 from one repeatable-read server snapshot.
 
         This intentionally returns the contract itself, with no transport
@@ -1187,6 +1202,7 @@ class WorkApplication:
         point in time instead of exposing a client-composed partial result.
         """
         now = datetime.now(timezone.utc)
+        authorities = getattr(context.identity, "authorities", None)
         snapshot = getattr(self.backend, "repeatable_read_snapshot", None)
         if callable(snapshot):
             # Never alter the service's shared connection: a prior invocation
@@ -1197,11 +1213,11 @@ class WorkApplication:
                     snapshot_store,
                     snapshot_app._resolve_sprint(arguments.get("sprint_id")),
                     now,
-                    backend=self.backend,
+                    backend=self.backend, authorities=authorities,
                 )
         return context_contract.build_context_contract(
             self.store, self._resolve_sprint(arguments.get("sprint_id")), now,
-            backend=self.backend,
+            backend=self.backend, authorities=authorities,
         )
 
     def _read_context_candidates(
@@ -1384,6 +1400,17 @@ class WorkApplication:
         }
         return {"repo_id": self.repo_id, "capability": capability}
 
+    def _maintenance_effect_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Project a lifecycle effect onto its published, closed result schema.
+
+        The receipt's database decision instant stays owner-side evidence:
+        the published result contracts do not declare it.
+        """
+        return {
+            "repo_id": self.repo_id,
+            **{key: value for key, value in result.items() if key != "decided_at"},
+        }
+
     def _maintenance_prepare(
         self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
@@ -1407,7 +1434,7 @@ class WorkApplication:
             actor=context.identity.actor,
             at=self._maintenance_now(),
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def _maintenance_transition(
         self, arguments: dict[str, Any], context: InvocationContext
@@ -1426,7 +1453,7 @@ class WorkApplication:
             effect_ref=arguments.get("effect_ref"),
             reconciliation=arguments.get("reconciliation"),
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def _maintenance_resource_prepare(
         self, arguments: dict[str, Any], context: InvocationContext
@@ -1443,7 +1470,7 @@ class WorkApplication:
             envelope=envelope, actor=context.identity.actor,
             at=self._maintenance_now(), resource=True,
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def maintenance_resource_reference(self, result: dict[str, Any]) -> dict[str, Any]:
         """Owner decoder registered at Vuoro's service composition boundary."""
@@ -1489,7 +1516,7 @@ class WorkApplication:
         )
         return {"repo_id": self.repo_id, **result}
 
-    def _read_handoff(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _read_handoff(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         events_limit = _positive_int(arguments.get("events_limit"), "events_limit")
         if events_limit > 500:
             raise ApplicationRejection("invalid-arguments", "events_limit must be at most 500", 422)
@@ -1502,6 +1529,7 @@ class WorkApplication:
             return handoff.build_handoff_bundle(
                 store, sprint, events_limit, backend=self.backend,
                 version=__import__("sprintctl").__version__, git_context=git_context,
+                authorities=getattr(context.identity, "authorities", None),
             )
 
         snapshot = getattr(self.backend, "repeatable_read_snapshot", None)
@@ -1881,9 +1909,9 @@ class WorkApplication:
         return active
 
     def _read_next_work(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        return self.next_work(arguments.get("sprint_id"))
+        return self.next_work(arguments.get("sprint_id"), identity=context.identity)
 
     def _note_implicit_activity(
         self, operation: str, arguments: Mapping[str, Any], result: Mapping[str, Any]
@@ -1924,7 +1952,11 @@ class WorkApplication:
         value = self.backend.get_reservation(self.store, reservation_id)
         if value is None:
             raise ApplicationRejection("reservation-not-found", "reservation not found", 404)
-        return {"repo_id": self.repo_id, "reservation": value}
+        return {"repo_id": self.repo_id, "reservation": self._with_release_warnings([value])[0]}
+
+    def _with_release_warnings(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return _releases.annotate_reservations(
+            rows, lambda digest: self.backend.get_release(self.store, digest))
 
     def _reservation_reserve(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         actor = _required_text(arguments.get("actor"), "actor")
@@ -1996,8 +2028,12 @@ class WorkApplication:
             if basis is None or role != "execution":
                 raise ApplicationRejection("invalid-arguments",
                     "an explicit acceptance contract requires an execution reservation and expected_revision", 422)
+        # The ledger digest covers the scope as sent, so a request accepted
+        # before scopes were checked still replays; only a new one is checked.
+        given = arguments.get("acceptance_contract")
         try:
-            contract = _releases.normalize_acceptance_contract(arguments.get("acceptance_contract"))
+            contract = (_releases.read_acceptance_contract(given) if given is not None
+                        else _releases.normalize_acceptance_contract(None))
         except ValueError as exc:
             raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
         normalized = {"item_id": _positive_int(arguments.get("item_id"), "item_id"),
@@ -2008,8 +2044,13 @@ class WorkApplication:
         from . import pg as _pg
 
         def effect(cur: Any) -> dict[str, Any]:
+            try:
+                checked = _releases.normalize_acceptance_contract(contract)
+            except ValueError as exc:
+                raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
             row = participant(cur, self.store, normalized["item_id"],
-                **{name: value for name, value in normalized.items() if name != "item_id"})
+                **{**{name: value for name, value in normalized.items() if name != "item_id"},
+                   "acceptance_contract": checked})
             # Native ledger snapshots are JSON; direct compatibility callers
             # retain their existing backend timestamp representations.
             return {**_pg._norm(row), "conflicting_reservations": [
@@ -3292,6 +3333,9 @@ class WorkApplication:
             # Committed first, refused second: the report stays on the item
             # as evidence (a replay of this key refuses the same way).
             detail = report.get("detail") or report["reason_code"]
+            if report["reason_code"] == "work-blocked":
+                # The kept report only counts blockers in other repositories.
+                detail += self._readable_blockers(report["item_id"])
             raise ApplicationRejection(
                 report["reason_code"],
                 f"{detail}; the outcome was retained as evidence "
@@ -3628,7 +3672,10 @@ class WorkApplication:
             )
         return self._effect_intent_result(intent)
 
-    def _read_effect_basis(self, arguments, context):
+    def _read_effect_basis_v2(self, arguments, context):
+        return self._read_effect_basis(arguments, context, version=2)
+
+    def _read_effect_basis(self, arguments, context, *, version=1):
         from . import effect_basis
         from .effect_intent_export import ExportRefused
 
@@ -3645,12 +3692,16 @@ class WorkApplication:
         ):
             raise ApplicationRejection("unsupported-backend", "effect basis requires the PostgreSQL owner", 501)
         try:
-            return effect_basis.read_basis(self.backend, self.store, intent_id, revision, workspace_id)
+            return effect_basis.read_basis(self.backend, self.store, intent_id, revision, workspace_id,
+                                           version=version)
         except ExportRefused as exc:
             raise ApplicationRejection(exc.code, "the bounded effect basis is unavailable", 409) from None
 
     def _export_effect_proposal_v3(self, arguments, context):
         return self._export_effect_proposal(arguments, context, version=3)
+
+    def _export_effect_proposal_v4(self, arguments, context):
+        return self._export_effect_proposal(arguments, context, version=4)
 
     def _export_effect_proposal(
         self, arguments: dict[str, Any], context: InvocationContext, *, version: int = 2
@@ -3746,7 +3797,7 @@ class WorkApplication:
             expected_revisions = None
             obligations: list[str] = []
             if release is not None:
-                contract = _releases.normalize_acceptance_contract(release["acceptance_contract"])
+                contract = _releases.read_acceptance_contract(release["acceptance_contract"])
                 expected_revisions = contract.get("effect_check_revisions")
                 obligations = list(contract.get("evidence_obligations") or [])
             receipt_status = "not-supplied"
@@ -4149,7 +4200,7 @@ class WorkApplication:
 
 
     def _read_next_work_explain(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
         """Return the complete, server-assembled next-work explain contract.
 
@@ -4158,18 +4209,39 @@ class WorkApplication:
         sequence of independently-versioned read calls.
         """
         sprint = self._resolve_sprint(arguments.get("sprint_id"))
+        return self.explain_next_work(sprint, identity=context.identity)
+
+    def explain_next_work(self, sprint: dict[str, Any], *, identity: Any) -> dict[str, Any]:
         return _next_work_explain_contract(
             self.backend, self.store, sprint, repo_id=self.repo_id,
             now=datetime.now(timezone.utc),
+            authorities=getattr(identity, "authorities", None),
         )
 
     def next_work(
-        self, sprint_id: Any = None, *, prefer_backlog: bool = False
+        self, sprint_id: Any = None, *, prefer_backlog: bool = False, identity: Any = None
     ) -> dict[str, Any]:
         sprint = self._resolve_sprint(sprint_id, prefer_backlog=prefer_backlog)
-        ready = self.backend.get_ready_items(self.store, sprint["id"])
+        authorities = getattr(identity, "authorities", None)
+        ready = _dispatchcore.assess(
+            self.backend, self.store, self.backend.get_ready_items(self.store, sprint["id"]),
+            authorities=authorities,
+        )
         graph_ready = bool(ready)
+        shown = ("id", "title", "unresolved_remote_blockers", *_dispatchcore.ASSESSMENT_FIELDS)
+        remote = [
+            {key: row[key] for key in shown}
+            for row in _dispatchcore.assess(
+                self.backend, self.store,
+                [
+                    row for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
+                    if "unresolved_remote_blockers" in row
+                ],
+                authorities=authorities,
+            )
+        ]
         return {
+            **({"waiting_on_other_repositories": remote} if remote else {}),
             "repo_id": self.repo_id,
             "sprint": sprint,
             "ready_items": ready,
@@ -4228,7 +4300,19 @@ class WorkApplication:
     def _lifecycle_arbitrate(
         self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        return self._arbitrate_one(arguments, context, LIFECYCLE_COMMAND_TYPES)
+        result = self._arbitrate_one(arguments, context, LIFECYCLE_COMMAND_TYPES)
+        if result.get("reason_code") == "unresolved-dependencies":
+            # The stored refusal only counts blockers in other repositories.
+            # Name the ones this caller may read in this answer alone.
+            item_id = self.backend.item_id_of(
+                self.store, arguments["record"]["payload"]["refs"]["aggregate_uuid"]
+            )
+            result["reason_detail"] += self._readable_blockers(item_id)
+        return result
+
+    def _readable_blockers(self, item_id: int | None) -> str:
+        refs = [] if item_id is None else self.backend.visible_blocker_refs(self.store, item_id)
+        return f": {', '.join(refs[:_blockers.NAMED_BLOCKERS])}" if refs else ""
 
     def _arbitrate_one(
         self,
@@ -4457,9 +4541,10 @@ class WorkApplication:
                     f"Item #{item_id} has no current release",
                     404,
                 )
+        warnings = _releases.release_warnings(release)
         return {
             "repo_id": self.repo_id,
-            "release": release,
+            "release": {**release, "warnings": warnings} if warnings else release,
             "commits": self.backend.list_release_commits(
                 self.store, release["release_digest"]
             ),

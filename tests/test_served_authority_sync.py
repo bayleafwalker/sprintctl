@@ -604,7 +604,7 @@ def test_served_authority_reconcile_rejection_reaches_the_operator_as_a_cli_erro
     """
 
     class _Rejected(Exception):
-        pass
+        __module__ = "vuoro_client.errors"
 
     _configure_served_repo(tmp_path, monkeypatch)
     _mint_command(
@@ -640,7 +640,7 @@ def test_served_authority_reconcile_decision_rejection_is_a_cli_error(
     """The decision page read shares the record page read's failure surface."""
 
     class _Rejected(Exception):
-        pass
+        __module__ = "vuoro_client.errors"
 
     _configure_served_repo(tmp_path, monkeypatch)
     command = _mint_command(

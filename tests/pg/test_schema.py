@@ -310,21 +310,6 @@ class TestMaintenanceCapabilityLifecycle:
                     cur.execute(statement, (repo_id,))
             scoped_store.conn.rollback()
 
-class TestRemoteSafety:
-    def test_superseded_marker_is_read_from_disposable_temp_table(self, store):
-        """The marker probe is read-only; the temporary fixture disappears with this connection."""
-        with store.conn.cursor() as cur:
-            cur.execute("CREATE TEMP TABLE superseded_marker (message text NOT NULL)")
-            cur.execute(
-                "INSERT INTO superseded_marker(message) VALUES (%s)",
-                ("this database was superseded; use served mode",),
-            )
-        try:
-            assert pg.superseded_marker_message(store) == "this database was superseded; use served mode"
-        finally:
-            with store.conn.cursor() as cur:
-                cur.execute("DROP TABLE superseded_marker")
-
 class TestInitDb:
     def test_idempotent(self, store):
         pg.init_db(store)
@@ -530,7 +515,7 @@ class TestInitDb:
 
         probe_role = "sprintctl_production_probe"
         with store.conn.cursor() as cur:
-            owner_layout = pg_migrations._read_maintenance_bridge(cur)
+            owner_layout = pg_migrations._read_maintenance_bridge(cur, pg_migrations.CURRENT_SCHEMA_VERSION)
             cur.execute(f"GRANT USAGE ON SCHEMA public TO {probe_role}")
             cur.execute(
                 f"GRANT SELECT ON sprintctl_schema_capability TO {probe_role}"
@@ -543,7 +528,7 @@ class TestInitDb:
             probe = psycopg.connect(guard_url, row_factory=dict_row)
             try:
                 with probe.cursor() as cur:
-                    probe_layout = pg_migrations._read_maintenance_bridge(cur)
+                    probe_layout = pg_migrations._read_maintenance_bridge(cur, pg_migrations.CURRENT_SCHEMA_VERSION)
             finally:
                 probe.close()
         finally:

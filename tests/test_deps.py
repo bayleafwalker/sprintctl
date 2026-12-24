@@ -442,7 +442,8 @@ class TestNextWork:
         result = runner.invoke(cli, ["next-work", "--sprint-id", str(active_sprint["id"]), "--json"])
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
-        assert data == expected
+        assert [{k: v for k, v in row.items() if k in expected[0]} for row in data] == expected
+        assert set(data[0]) - set(expected[0]) == {"graph_ready", "dispatch_admissible", "reasons"}
 
     def test_next_work_json_explain_output(self, runner, conn, active_sprint, db_path):
         iid_ready = _item(conn, active_sprint["id"], "Ready task")
@@ -456,24 +457,25 @@ class TestNextWork:
         assert data["sprint"]["id"] == active_sprint["id"]
         assert data["summary"]["ready"] == 1
         assert data["summary"]["waiting_on_dependencies"] == 0
-        assert data["next_action"]["kind"] == "start-ready-item"
+        assert data["next_action"]["kind"] == "document-ready-item"
         ready = data["ready_items"][0]
         assert ready["id"] == iid_ready
         assert ready["reason_code"] == "ready-unblocked"
         assert data["recommended_commands"] == [
-            f"sprintctl reservation reserve --item-id {iid_ready} --actor <name> --session-id <session-id> --json",
             f"sprintctl item show --id {iid_ready}",
+            f"sprintctl item ref add --id {iid_ready} --type doc --url <path-or-url>",
+            f"sprintctl item note --id {iid_ready} --type decision --summary 'No doc: <reason>'",
         ]
         bundle = data["recommended_command_bundle"]
         assert bundle["bundle_version"] == "1"
-        assert bundle["next_action_kind"] == "start-ready-item"
-        assert [step["kind"] for step in bundle["steps"]] == ["reservation-reserve", "item-show"]
-        assert bundle["steps"][0]["placeholders"] == ["<name>", "<session-id>"]
-        assert bundle["steps"][0]["requires_input"] is True
-        assert bundle["steps"][0]["is_executable"] is False
-        assert bundle["steps"][1]["placeholders"] == []
-        assert bundle["steps"][1]["requires_input"] is False
-        assert bundle["steps"][1]["is_executable"] is True
+        assert bundle["next_action_kind"] == "document-ready-item"
+        assert [step["kind"] for step in bundle["steps"]] == ["item-show", "other", "other"]
+        assert bundle["steps"][1]["placeholders"] == ["<path-or-url>"]
+        assert bundle["steps"][1]["requires_input"] is True
+        assert bundle["steps"][1]["is_executable"] is False
+        assert bundle["steps"][0]["placeholders"] == []
+        assert bundle["steps"][0]["requires_input"] is False
+        assert bundle["steps"][0]["is_executable"] is True
 
     def test_next_work_json_explain_includes_waiting_dependency_details(
         self, runner, conn, active_sprint, db_path

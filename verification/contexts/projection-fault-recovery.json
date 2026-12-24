@@ -84,7 +84,7 @@
     "tests/test_sync.py:test_sync_recovers_after_lost_response_or_projection_apply_failure",
     "tests/test_projection.py:test_offline_catch_up_and_full_log_rebuild_converge",
     "tests/test_projection.py:test_retained_suffix_cannot_advance_an_empty_projection",
-    "tests/test_pg_integration.py:test_disposable_remote_history_rebuilds_projection"
+    "tests/pg/test_outbox.py:TestProducerOutboxIngestion.test_disposable_remote_history_rebuilds_projection"
   ],
   "expansions": ["semantic-doc", "stateful-test", "fault-scenario"]
 }

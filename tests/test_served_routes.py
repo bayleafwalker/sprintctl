@@ -58,14 +58,15 @@ def test_next_work_has_preconditioned_routes_and_a_distinct_explain_aggregate():
     for route in routes:
         assert route.precondition, "next-work routes must be preconditioned"
     explain = routes_for("next-work.explain")
-    assert len(explain) == 1
-    assert explain[0].operation == "work.read.next-work-explain"
-    assert explain[0].precondition
+    assert {route.operation: route.precondition for route in explain} == {
+        "work.read.next-work-explain": "project_path is None and explain",
+        "work.project.next-work-explain": "project_path is not None and explain",
+    }
 
 
 def test_single_route_commands_have_no_ambiguity():
     for route in SERVED_COMMAND_ROUTES:
-        if route.command_path in {"next-work", "usage.context", "sprint.list", "item.list"}:
+        if route.command_path in {"next-work", "next-work.explain", "usage.context", "sprint.list", "item.list"}:
             continue
         assert len(routes_for(route.command_path)) == 1
 

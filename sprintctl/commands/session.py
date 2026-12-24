@@ -28,6 +28,7 @@ from .. import commands as _commands
 from .. import context_candidates as _context_candidates
 from .. import context_contract as _context_contract
 from .. import contracts as _contracts
+from .. import dispatchcore as _dispatchcore
 from .. import db as _db
 from .. import reservation as _reservation
 from .. import reservation_policy as _reservation_policy
@@ -241,8 +242,8 @@ def handoff_cmd(obj, mode, sprint_id, output_path, events_limit, fmt, dry_run) -
             _served.handoff_record(config.served_profile, repo_id=config.repo_id,
                 sprint_id=sid, bundle=bundle)
         except Exception as error:
-            click.echo(f"Handoff bundle written, but served recording is unconfirmed: {error}", err=True)
-            raise click.exceptions.Exit(1) from error
+            click.echo(f"Handoff bundle written, but served recording is unconfirmed: {_served_failure_detail(error)}", err=True)
+            raise click.exceptions.Exit(1) from None
         if dest != "-":
             click.echo(f"Handoff bundle for sprint #{sid} written to {dest}")
         return
@@ -502,6 +503,46 @@ def _served_reservation_holders(config, sprint_id: int) -> dict[int, dict]:
     return _orientation.reserved_by(snapshot)
 
 
+def _echo_denials(ready) -> None:
+    for line in _dispatchcore.denial_lines(ready):
+        click.echo(f"  Not admissible for dispatch: {line}")
+
+
+def _served_project_explain(config, sprint_id, context, *, as_json: bool) -> None:
+    result = _run_served(
+        "project next-work --explain",
+        _served.project_next_work_explain,
+        config.served_profile,
+        sprint_id=sprint_id,
+        resolved_context=context,
+    )
+    if any(row.get("status") != "unavailable" and "next_work" not in row for row in result["repositories"]):
+        _served_operation_unavailable(
+            "project next-work --explain",
+            replacement="The server is older than this command: it sends no explanation per repository.",
+        )
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+    click.echo(f"Project {result['project_id']}")
+    for entry in result["repositories"]:
+        click.echo(f"\n=== {entry['origin_repo']} ===")
+        if entry.get("status") == "unavailable":
+            click.echo(f"  Unavailable: {entry['message']}")
+        else:
+            click.echo(_render_next_work_explained_text(entry["next_work"]))
+    click.echo(_render_resolved_context(context))
+
+
+def _echo_waiting_on_other_repositories(result) -> None:
+    for row in result.get("waiting_on_other_repositories", ()):
+        refs = ", ".join(
+            view["ref"] or "an item in a repository you cannot read"
+            for view in row["unresolved_remote_blockers"]
+        )
+        click.echo(f"  Not ready: #{row['id']} {row['title']} waits on {refs}")
+
+
 @click.command("next-work")
 @click.option("--sprint-id", type=str, default=None, help="Sprint ID or repo#id (defaults to active)")
 @click.option(
@@ -542,10 +583,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
         context = _resolved_context(config)
         if explain:
             if project_path is not None:
-                _served_operation_unavailable(
-                    "project next-work --explain",
-                    replacement="The project explain aggregate is not yet served.",
-                )
+                _served_project_explain(config, sprint_id, context, as_json=as_json)
+                return
             payload = _run_served(
                 "next-work --explain",
                 _served.read_next_work_explain,
@@ -576,6 +615,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 return
             if not ready:
                 click.echo(f"No pending items ready to start in sprint #{s['id']} ({s['name']}).")
+                _echo_waiting_on_other_repositories(result)
                 click.echo(_render_resolved_context(context))
                 return
             click.echo(f"Ready to start in sprint #{s['id']} ({s['name']}):")
@@ -589,6 +629,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(ready)
+            _echo_waiting_on_other_repositories(result)
             click.echo(_render_resolved_context(context))
             return
 
@@ -615,6 +657,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                     f"No pending items ready to start in sprint #{sprint_row['id']} "
                     f"({sprint_row['name']})."
                 )
+                _echo_waiting_on_other_repositories(entry)
                 continue
             rows = []
             for item_row in tagged_ready:
@@ -629,6 +672,8 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(tagged_ready)
+            _echo_waiting_on_other_repositories(entry)
         click.echo(_render_resolved_context(context))
         return
 
@@ -643,7 +688,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             s = _resolve_implicit_sprint(store, m=m)
             if s is None:
                 _orientation.no_active_sprint()
-        ready = m.get_ready_items(store, s["id"])
+        ready = _dispatchcore.assess(m, store, m.get_ready_items(store, s["id"]))
         payload = None
         # next-work suggestions require current item/dependency state, which
         # the cached projection never materializes (only observation events
@@ -654,14 +699,9 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             payload = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=s,
-                ready_items=ready,
                 now=datetime.now(timezone.utc),
                 m=m,
-                repo_id=(
-                    obj["backend_config"].repo_id
-                    if obj["backend_config"].mode == "remote"
-                    else None
-                ),
+                repo_id=None,
             )
             payload["projection"] = projection_status
         # Interrupted items surface here too (2450-S6c, agentops#2475): a plain
@@ -706,6 +746,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
                 )
             for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
                 click.echo(f"  {line}")
+            _echo_denials(ready)
         if checkpoints:
             click.echo("")
             _echo_checkpointed_unacked_section(checkpoints)
@@ -717,7 +758,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
     ready_items: list[dict] = []
     repositories: list[dict] = []
     for repo_id, store, m, sprint_row in resolved:
-        ready = m.get_ready_items(store, sprint_row["id"])
+        ready = _dispatchcore.assess(m, store, m.get_ready_items(store, sprint_row["id"]))
         tagged_ready = [_with_origin(item, repo_id) for item in ready]
         ready_items.extend(tagged_ready)
         entry: dict = {
@@ -736,7 +777,6 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             detailed = _collect_next_work_explained_payload(
                 conn=store,
                 sprint=sprint_row,
-                ready_items=ready,
                 now=now,
                 m=m,
                 repo_id=repo_id,
@@ -794,6 +834,7 @@ def next_work_cmd(obj, sprint_id, project_path, as_json, explain, include_checkp
             )
         for line in _render_table(["ID", "PRI", "TRACK", "ASSIGNEE", "TITLE"], rows):
             click.echo(f"  {line}")
+        _echo_denials(tagged_ready)
 
 
 @click.command("context-candidates")
@@ -1314,7 +1355,7 @@ def migrate_to_remote_cmd(
 
     if repo_id_assert is not None and repo_id_assert != repo_id:
         click.echo(
-            f"Error: --repo-id='{repo_id_assert}' does not match path-derived repo_id='{repo_id}'.",
+            f"Error: --repo-id does not match path-derived repo_id='{repo_id}'.",
             err=True,
         )
         sys.exit(1)
@@ -1352,7 +1393,7 @@ def migrate_to_remote_cmd(
         pg_store = _pg.get_connection(url)
         _pg.init_db(pg_store)
     except Exception as e:
-        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {e}", err=True)
+        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
 
     # Check for existing pg data
@@ -1517,6 +1558,7 @@ def remote_backfill_cmd(
     exactly this reason when importing into a shared database.
     """
     from .. import pg as _pg  # noqa: PLC0415
+    from .. import project_deps as _project_deps  # noqa: PLC0415
 
     dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
     if not dest_url:
@@ -1526,16 +1568,17 @@ def remote_backfill_cmd(
     try:
         source_store = _pg.get_connection(source_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to --source-url: {e}", err=True)
+        click.echo(f"Error: could not connect to --source-url: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
     try:
         dest_store = _pg.get_connection(dest_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to destination Postgres: {e}", err=True)
+        click.echo(f"Error: could not connect to destination Postgres: {_redacted_postgres_error(e)}", err=True)
         source_store.conn.close()
         sys.exit(1)
 
     source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+    omitted = _project_deps.count_active(source_store.conn, repo_id)
     if sum(source_counts.values()) == 0:
         click.echo(f"Error: no rows found for repo_id '{repo_id}' at --source-url.", err=True)
         source_store.conn.close()
@@ -1554,11 +1597,14 @@ def remote_backfill_cmd(
                 "repo_id": repo_id,
                 "source_counts": source_counts,
                 "existing_destination_counts": existing_dest_counts,
+                "omitted_project_dependencies": omitted,
             }, indent=2))
         else:
             click.echo(f"Dry run for repo '{repo_id}'")
             for table, count in source_counts.items():
                 click.echo(f"  {table}: {count} rows")
+            if omitted:
+                click.echo(f"  {_project_deps.omission_note(omitted)}")
             if existing_total > 0:
                 click.echo(
                     f"Note: destination already has {existing_total} row(s) "
@@ -1620,12 +1666,15 @@ def remote_backfill_cmd(
             "imported_counts": imported_counts,
             "parity": parity,
             "parity_ok": all_match,
+            "omitted_project_dependencies": omitted,
         }, indent=2))
     else:
         click.echo(f"Backfilled repo '{repo_id}'.")
         for table, v in parity.items():
             mark = "ok" if v["source"] == v["destination"] else "MISMATCH"
             click.echo(f"  {table}: source={v['source']} destination={v['destination']} [{mark}]")
+        if omitted:
+            click.echo(f"  {_project_deps.omission_note(omitted)}")
         if not all_match:
             click.echo("Error: row count parity check failed after import.", err=True)
             sys.exit(1)

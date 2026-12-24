@@ -98,7 +98,7 @@
   "implementation_anchors": [
     "sprintctl/effect_causal.py",
     "sprintctl/pg.py::effect_causal_admission_in_transaction",
-    "sprintctl/work_application.py::_effect_propose_impl",
+    "sprintctl/work_application.py:WorkApplication._effect_propose_impl",
     "tests/pg/test_bound_proposal_owner.py"
   ],
   "expansions": [

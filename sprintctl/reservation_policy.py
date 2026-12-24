@@ -37,10 +37,10 @@ def _positive_float(env: str) -> float | None:
         return None
     try:
         value = float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{env} must be a positive number, got {raw!r}") from exc
-    if value <= 0:
-        raise ValueError(f"{env} must be a positive number, got {raw!r}")
+    except ValueError:
+        value = 0.0  # Refused below, outside this handler: its error quotes the value.
+    if not value > 0:
+        raise ValueError(f"{env} must be a positive number")
     return value
 
 

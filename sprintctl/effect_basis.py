@@ -6,10 +6,12 @@ import re
 
 from . import effect_intent, releases
 from .effect_intent_export import (_canonical, _require, _text, ExportRefused,
-                                   CONTRACT_KEYS, MAX_SAFE_INTEGER)
+                                   CONTRACT_KEYS, SCOPED_CONTRACT_KEYS, MAX_SAFE_INTEGER,
+                                   project_release, scoped_release_schema)
 from .effect_verification_export import RESULT_SCHEMA_V3
 
 SCHEMA = "sprintctl-effect-basis/v1"
+SCHEMA_V2 = "sprintctl-effect-basis/v2"
 _STATES = ("pending", "active", "blocked", "done")
 
 
@@ -23,7 +25,7 @@ def _full_revision(value, aggregate_uuid):
     return edit
 
 
-def read_basis(backend, store, intent_id, revision, workspace_id):
+def read_basis(backend, store, intent_id, revision, workspace_id, *, version=1):
     try:
         with backend.repeatable_read_snapshot(store) as snapshot:
             intent = backend.get_effect_intent(snapshot, intent_id)
@@ -59,8 +61,9 @@ def read_basis(backend, store, intent_id, revision, workspace_id):
                 _require(release["work_item_id"] == intent["item_id"])
                 _full_revision(release["item_revision"], aggregate_uuid)
                 contract = release["acceptance_contract"]
-                _require(type(contract) is dict and set(contract) <= CONTRACT_KEYS)
-                _require(releases.normalize_acceptance_contract(contract) == contract)
+                _require(type(contract) is dict
+                         and set(contract) <= (SCOPED_CONTRACT_KEYS if version >= 2 else CONTRACT_KEYS))
+                _require(releases.read_acceptance_contract(contract) == contract)
                 if "review_required" in contract:
                     _require(type(contract["review_required"]) is bool)
                 obligations = contract.get("evidence_obligations", [])
@@ -72,10 +75,9 @@ def read_basis(backend, store, intent_id, revision, workspace_id):
                 _require(refs == releases.canonical_context_refs(refs))
                 _require(releases.release_digest(aggregate_uuid, release["item_revision"], contract, refs)
                          == release["release_digest"])
-                selected_release = {key: release[key] for key in (
-                    "work_item_id", "item_revision", "release_digest", "acceptance_contract", "context_refs")}
+                selected_release = project_release(release, scoped=version >= 2)
             result = {
-                "schema": SCHEMA, "repo_id": store.repo_id, "workspace_id": workspace_id,
+                "schema": SCHEMA_V2 if version >= 2 else SCHEMA, "repo_id": store.repo_id, "workspace_id": workspace_id,
                 "intent": {key: intent[key] for key in (
                     "intent_id", "revision", "state", "canonical_intent_digest", "release_digest", "item_id",
                     "repository", "base_commit", "title", "rationale", "unified_diff", "run_id")},
@@ -108,3 +110,8 @@ work_schema["properties"]["status"] = {"enum": list(_STATES)}
 work_schema["properties"]["item_revision"] = deepcopy(RESULT_SCHEMA["properties"]["release"]["properties"]["item_revision"])
 work_schema["required"].extend(("status", "item_revision"))
 RESULT_SCHEMA["properties"]["release"] = {"anyOf": [RESULT_SCHEMA["properties"]["release"], {"type": "null"}]}
+# v2 is v1 plus a Release's declared write scope.
+RESULT_SCHEMA_V2 = deepcopy(RESULT_SCHEMA)
+RESULT_SCHEMA_V2["properties"]["schema"] = {"const": SCHEMA_V2}
+RESULT_SCHEMA_V2["properties"]["release"] = {"anyOf": [
+    scoped_release_schema(RESULT_SCHEMA["properties"]["release"]["anyOf"][0]), {"type": "null"}]}

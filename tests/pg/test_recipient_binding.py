@@ -412,6 +412,7 @@ def test_historical_replay_rechecks_gateway_expiry_after_request_lock_wait(case)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         with store.conn.cursor() as cur:
+            cur.execute("SELECT pg_stat_clear_snapshot()")  # query text is cached per transaction
             cur.execute("SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s",
                         (application_name,))
             activity = cur.fetchone()
@@ -694,6 +695,9 @@ def test_schema32_remains_compatible_but_private_delivery_fails_closed(case):
         cur.execute("DROP TABLE operator_request_delivery_key")
         cur.execute("DROP TABLE operator_request_delivery")
         cur.execute("DROP FUNCTION sprintctl_request_delivery_append_only()")
+        cur.execute("DROP TABLE project_dep")
+        # Schema 38 added this column; a schema 32 database does not have it.
+        cur.execute("ALTER TABLE maintenance_capability_receipt DROP COLUMN decided_at")
         cur.execute("UPDATE schema_version SET version=32")
         handshake = pg_migrations.compatibility_handshake(store)
         assert handshake["compatible"] and handshake["remote_schema"]["actual"] == 32
@@ -866,6 +870,7 @@ def test_authority_read_age_is_rechecked_after_waiting_on_jti_uniqueness(case):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with store.conn.cursor() as cur:
+                cur.execute("SELECT pg_stat_clear_snapshot()")  # query text is cached per transaction
                 cur.execute("SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s",
                             (app_name,))
                 activity = cur.fetchone()
@@ -1156,6 +1161,7 @@ def test_private_lookup_rechecks_freshness_after_waiting_for_request_lock(case):
         assert started.wait(5)
         while time.monotonic() < deadline:
             with store.conn.cursor() as cur:
+                cur.execute('SELECT pg_stat_clear_snapshot()')  # query text is cached per transaction
                 cur.execute('SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s',
                             (application_name,))
                 activity = cur.fetchone()
@@ -1237,6 +1243,7 @@ def test_private_adapter_rechecks_gateway_expiry_after_owner_lock_wait(case, tmp
         assert started.wait(5)
         while time.monotonic() < deadline:
             with store.conn.cursor() as cur:
+                cur.execute('SELECT pg_stat_clear_snapshot()')  # query text is cached per transaction
                 cur.execute('SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s',
                             (application_name,))
                 activity = cur.fetchone()
@@ -1266,6 +1273,7 @@ def test_migration_fingerprint_and_rollback(case, monkeypatch):
         cur.execute('DROP TABLE operator_request_delivery')
         cur.execute('DROP FUNCTION sprintctl_request_delivery_append_only()')
         cur.execute('DROP TABLE operator_request_recipient_binding')
+        cur.execute("DROP TABLE project_dep")
         cur.execute('UPDATE schema_version SET version=31')
     original = schema.install
     def fail(cur):
@@ -1279,7 +1287,7 @@ def test_migration_fingerprint_and_rollback(case, monkeypatch):
         assert cur.fetchone() == {'version': 31, 'relation': None}
     store.conn.rollback()
     monkeypatch.setattr(schema, 'install', original)
-    assert pg_migrations.migrate_schema(store)['applied_versions'] == [32, 33, 34, 35]
+    assert pg_migrations.migrate_schema(store)['applied_versions'] == [32, 33, 34, 35, 36, 37, 38]
     assert pg_migrations.migrate_schema(store)['applied_versions'] == []
     with store.conn.transaction(), store.conn.cursor() as cur:
         cur.execute('ALTER TABLE operator_request_recipient_binding ADD COLUMN drift integer')
@@ -1509,6 +1517,7 @@ def test_collision_preserves_foreign_relation(case):
         cur.execute('DROP TABLE operator_request_recipient_binding')
         cur.execute('CREATE TABLE operator_request_recipient_binding (foreign_value integer)')
         cur.execute('INSERT INTO operator_request_recipient_binding VALUES (42)')
+        cur.execute("DROP TABLE project_dep")
         cur.execute('UPDATE schema_version SET version=31')
     for _ in range(2):
         with pytest.raises(pg_migrations.RemoteSchemaMigrationError):

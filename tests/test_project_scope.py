@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 from sprintctl import db
 from sprintctl import project
@@ -180,36 +179,6 @@ def test_project_binding_accepts_repository_provenance_fields(tmp_path):
     assert member.default_ref == "refs/heads/main"
 
 
-def test_remote_project_stores_use_each_repo_discriminator(tmp_path, monkeypatch):
-    project_path = _write_project(
-        tmp_path / "project.toml",
-        [("agentops", True), ("sprintctl", True), ("kctl", False)],
-        home_repo="agentops",
-    )
-
-    class Store:
-        def __init__(self, conn, repo_id):
-            self.conn = conn
-            self.repo_id = repo_id
-
-    module = SimpleNamespace(PgStore=Store)
-
-    def fake_get_store(obj):
-        obj["backend_config"] = SimpleNamespace(mode="remote", repo_id="agentops")
-        return Store(object(), "agentops"), module
-
-    monkeypatch.setattr(cli_module, "_get_store", fake_get_store)
-    binding, scopes = cli_module._get_project_stores({}, project_path)
-
-    assert binding.project_id == PROJECT_ID
-    assert [repo_id for repo_id, _store, _module in scopes] == ["agentops", "sprintctl"]
-    assert [store.repo_id for _repo_id, store, _module in scopes] == [
-        "agentops",
-        "sprintctl",
-    ]
-    assert scopes[0][1].conn is scopes[1][1].conn
-
-
 def test_local_multi_repo_project_is_declined(runner, tmp_path):
     project_path = _write_project(
         tmp_path / "project.toml",
@@ -223,7 +192,7 @@ def test_local_multi_repo_project_is_declined(runner, tmp_path):
 
     assert result.exit_code != 0
     assert (
-        "multi-repository --project views require the remote backend" in result.output
+        "multi-repository --project views require served mode" in result.output
     )
 
 

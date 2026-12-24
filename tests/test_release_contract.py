@@ -44,7 +44,9 @@ def _assert_release_order(workflow: str) -> None:
     assert workflow.count('"3.12"') == 2
     assert workflow.count("uv build --wheel") == 1
     assert workflow.count("uses: actions/attest@v4") == 1
-    assert "needs: [tests, gateway-admission]" in workflow
+    assert "needs: [tests, gateway-admission, historical-import-integration]" in workflow
+    historical_job = workflow.split("  historical-import-integration:", 1)[1].split("\n  publish:", 1)[0]
+    assert "uses: ./.github/workflows/historical-import-integration.yml" in historical_job
 
     gateway_job = workflow.split("  gateway-admission:", 1)[1].split("\n  publish:", 1)[0]
     assert "uses: ./.github/workflows/gateway-admission.yml" in gateway_job
@@ -128,7 +130,11 @@ def test_release_workflow_has_two_python_gates_and_one_gated_build() -> None:
         lambda workflow: workflow.replace("  contents: write", "  contents: read"),
         lambda workflow: workflow.replace("  id-token: write", "  id-token: read"),
         lambda workflow: workflow.replace(
-            "needs: [tests, gateway-admission]", "needs: tests"
+            "needs: [tests, gateway-admission, historical-import-integration]", "needs: [tests, historical-import-integration]"
+        ),
+        lambda workflow: workflow.replace(
+            "needs: [tests, gateway-admission, historical-import-integration]",
+            "needs: [tests, gateway-admission]",
         ),
     ],
     ids=(
@@ -140,6 +146,7 @@ def test_release_workflow_has_two_python_gates_and_one_gated_build() -> None:
         "read-only-release-permission",
         "read-only-attestation-permission",
         "release-without-gateway-admission-gate",
+        "release-without-historical-import-gate",
     ),
 )
 def test_release_workflow_contract_rejects_regressions(broken) -> None:
