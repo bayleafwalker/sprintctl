@@ -521,7 +521,7 @@ def test_connection_errors_never_repeat_the_password(url):
     from sprintctl.cli_support import _redacted_postgres_error
 
     for leaked in ("pw%zz5f1c", "pw%405f1c", "pw@5f1c", url):
-        text = _redacted_postgres_error(ValueError(f'invalid percent-encoded token: "{leaked}"'), url)
+        text = _redacted_postgres_error(ValueError(f'invalid percent-encoded token: "{leaked}"'))
         if leaked in url or leaked == "pw@5f1c" and "%40" in url:
             assert "5f1c" not in text, text
 

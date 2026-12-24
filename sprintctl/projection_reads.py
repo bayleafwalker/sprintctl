@@ -183,7 +183,7 @@ def _env_override(environ: Mapping[str, str]) -> bool | None:
     if normalized in _FALSE_VALUES:
         return False
     raise ProjectionReadsConfigError(
-        f"invalid {ENV_VAR}={raw!r}; expected one of "
+        f"invalid {ENV_VAR}; expected one of "
         f"{sorted(_TRUE_VALUES | _FALSE_VALUES)}"
     )
 

@@ -158,8 +158,9 @@ def test_doctor_labels_markerless_remote_backend_as_retired(tmp_path):
     assert "legacy-direct-remote-retired" in findings
     assert "backend-config-invalid" not in findings
     assert "SPRINTCTL_VUORO_PROFILE" in findings["legacy-direct-remote-retired"]["guidance"][0]
-    assert report["backend"]["repo_id"] == "sprintctl"
-    assert report["backend"]["repo_source"] == "env"
+    # The refused configuration's repository name was never checked, so it is not repeated.
+    assert report["backend"]["repo_id"] is None
+    assert report["backend"]["repo_source"] is None
 
 
 def test_doctor_human_output_names_provenance_and_guidance(monkeypatch, runner):
@@ -328,7 +329,7 @@ def test_probe_served_backend_reports_catalog_transport_failure(tmp_path, monkey
 
     assert result["credential_resolved"] is True
     assert result["status"] == "unavailable"
-    assert result["error"] == "connection refused"
+    assert result["error"] == "connection refused; check that the server runs (RuntimeError)"
 
 
 @pytest.mark.skipif(
@@ -563,7 +564,10 @@ def test_probe_served_backend_identity_failure_does_not_change_status(tmp_path, 
     profile = _current_served_profile(tmp_path, monkeypatch)
 
     def _reject(served_profile, *, repo_id):
-        raise RuntimeError("repo-not-authorized: identity has no grant")
+        class Rejected(Exception):
+            __module__ = "vuoro_client.errors"
+
+        raise Rejected("repo-not-authorized: identity has no grant")
 
     monkeypatch.setattr(doctor._served, "identity_current", _reject)
 

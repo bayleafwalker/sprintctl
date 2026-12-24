@@ -138,7 +138,7 @@ def test_served_unknown_failure_does_not_retry_or_fallback(runner, conn, item_id
     state["after_write"] = after_write
     output = runner.invoke(cli, _arguments(item_id))
     assert output.exit_code == 1
-    assert "response lost" in output.output
+    assert "the served client failed" in output.output and "(RuntimeError)" in output.output
     assert len(calls) == 1
     assert len(_notes(conn, item_id)) == (1 if after_write else 0)
 

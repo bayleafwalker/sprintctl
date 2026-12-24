@@ -30,6 +30,7 @@ from . import backend as _backend
 from . import authority as _authority
 from . import authority_config as _authority_config
 from . import commands as _commands
+from . import connection_errors as _connection_errors
 from . import context_candidates as _context_candidates
 from . import context_contract as _context_contract
 from . import contracts as _contracts
@@ -135,7 +136,7 @@ def _apply_scoped_id(obj: dict, value: str | int, *, field: str = "id") -> int:
         explicit_repo_id = obj.get("explicit_repo_id")
         if explicit_repo_id is not None and explicit_repo_id != reference_repo_id:
             raise click.ClickException(
-                f"Error: repo scope mismatch: --repo-id='{explicit_repo_id}' "
+                "Error: repo scope mismatch: --repo-id is another repository, "
                 f"but {field} reference selects '{reference_repo_id}'."
             )
         obj["explicit_repo_id"] = reference_repo_id
@@ -348,21 +349,8 @@ def _guard_served_command(command_path: str, params: dict[str, object]) -> None:
 
 
 def _served_failure_detail(exc: BaseException) -> str:
-    """Never render an empty failure detail.
-
-    Transport exceptions (timeouts, closed connections) often stringify to ''.
-    An operator then sees ``Error: served item list failed:`` and nothing else,
-    which reads like an empty result piped through jq (dogfood 2026-09-16).
-    Name the exception type, and its cause when that carries the detail.
-    """
-    detail = str(exc).strip()
-    if detail:
-        return detail
-    cause = exc.__cause__ or exc.__context__
-    cause_detail = str(cause).strip() if cause is not None else ""
-    if cause_detail:
-        return f"{type(exc).__name__}: {type(cause).__name__}: {cause_detail}"
-    return f"{type(exc).__name__} (no detail from the served client)"
+    """Never empty, and never the text of an exception that nobody wrote for the operator."""
+    return _connection_errors.describe_served(exc)
 
 
 def _run_served(operation_label: str, func, *args, resolved_context: dict[str, str | None] | None = None, **kwargs):

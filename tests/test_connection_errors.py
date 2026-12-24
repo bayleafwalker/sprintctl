@@ -30,9 +30,7 @@ def _forms(password: str) -> list[str]:
         f"password={password}",
         password,
     ]
-    # With "@host" missing, "user:left@right" is a well-formed string whose host is
-    # "right". No reader can tell that it was meant as a password.
-    return forms if "@" in password else [*forms, f"postgresql://user:{password}"]
+    return [*forms, f"postgresql://user:{password}"]
 
 
 CASES = [url for password in PASSWORDS for url in _forms(password)]
@@ -105,31 +103,85 @@ def test_no_entry_point_prints_a_fragment(name, workspace, monkeypatch, runner, 
             assert "could not connect" in result.output, result.output
 
 
-def test_a_well_formed_string_keeps_the_drivers_reason():
+def test_a_failure_names_a_useful_reason():
     pytest.importorskip("psycopg")
     from sprintctl import pg
 
-    with pytest.raises(Exception, match="Connection refused|connection failed") as caught:
+    with pytest.raises(Exception, match="connection refused; check that the server runs") as caught:
         pg.get_connection("postgresql://user:Qx7Lk2Wv%40Rt9Jm4Hs@127.0.0.1:1/work")
     _assert_no_fragment(str(caught.value))
 
 
+@pytest.mark.parametrize("message, reason", [
+    ('connection failed: FATAL:  password authentication failed for user "{0}"', "refused the user name or password"),
+    ('FATAL:  database "{0}" does not exist', "database or role does not exist"),
+    ('definition of service "{0}" not found', "check the host, port, database"),
+    ('invalid sslmode value: "{0}"', "check the host, port, database"),
+    ("failed to resolve host '{0}'", "host name was not found"),
+    ("connection timeout expired {0}", "timed out"),
+])
+def test_every_reason_is_fixed_text(message, reason):
+    class OperationalError(Exception):
+        pass
+
+    error = OperationalError(message.format("Qx7Lk2WvRt9Jm4Hs"))
+    text = connection_errors.describe(error)
+    assert reason in text and text.endswith("(OperationalError)")
+    _assert_no_fragment(text)
+    # Describing the result again, as a command does, keeps the reason.
+    assert connection_errors.describe(OperationalError(text)) == text
+
+
+@pytest.mark.parametrize("setting", ["PGPORT", "PGSERVICE", "PGSSLMODE", "PGHOSTADDR", "PGHOST"])
+def test_a_misused_driver_variable_is_not_repeated(setting, workspace, monkeypatch, runner):
+    pytest.importorskip("psycopg")
+    monkeypatch.setenv(setting, "postgresql://user:Qx7Lk2Wv@Rt9Jm4Hs@127.0.0.1/work")
+    result = runner.invoke(cli, ["remote-schema", "check", "--url", "postgresql:///work"])
+    assert result.exit_code == 1 and "could not connect" in result.output
+    _assert_no_fragment(result.output, setting)
+
+
+def _connection_sites(source: str) -> list[tuple[str, str]]:
+    """Every use of a driver connect in ``source``, with the enclosing function."""
+    sites = []
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        names = {"connect", "Connection", "AsyncConnection", "ConnectionPool", "AsyncConnectionPool"}
+        if isinstance(node, ast.Attribute) and node.attr in names and "sqlite" not in ast.unparse(node.value):
+            sites.append((function, ast.unparse(node)))
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in {"psycopg", "psycopg_pool"}:
+            sites.extend((function, alias.name) for alias in node.names if alias.name in names)
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) in {"getattr", "importlib.import_module", "__import__"}:
+            if "psycopg" in ast.unparse(node):
+                sites.append((function, ast.unparse(node)))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(ast.parse(source), "")
+    return sites
+
+
 def test_only_one_place_opens_a_connection():
     """A new direct connect would hand callers the driver's own exception."""
-    sites = []
-    for path in sorted((ROOT / "sprintctl").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for function in ast.walk(tree):
-            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for node in ast.walk(function):
-                    if isinstance(node, ast.Attribute) and node.attr in {"connect", "ConnectionPool", "AsyncConnectionPool"}:
-                        owner = ast.unparse(node.value)
-                        if "sqlite" not in owner:
-                            sites.append((path.relative_to(ROOT).as_posix(), function.name, owner))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in {"psycopg", "psycopg_pool"}:
-                assert not {alias.name for alias in node.names} & {"connect", "Connection", "AsyncConnection", "ConnectionPool"}, path
-    assert sites == [("sprintctl/pg.py", "_connect", "psycopg")]
+    found = {
+        path.relative_to(ROOT).as_posix(): sites
+        for path in sorted((ROOT / "sprintctl").rglob("*.py"))
+        if (sites := _connection_sites(path.read_text(encoding="utf-8")))
+    }
+    assert found == {"sprintctl/pg.py": [("_connect", "psycopg.connect")]}
+
+
+@pytest.mark.parametrize("source", [
+    "def f():\n    return psycopg.connect(url)",
+    "factory = lambda: psycopg.connect(url)",
+    "opened = getattr(psycopg, 'connect')(url)",
+    "from psycopg import connect as c",
+    "class A:\n    pool = ConnectionPools.psycopg_pool.ConnectionPool(url)",
+])
+def test_the_site_check_sees_each_way_to_connect(source):
+    assert _connection_sites(source)
 
 
 URL = "postgresql://user:Qx7Lk2Wv@db.invalid/work"
@@ -165,6 +217,16 @@ def test_a_connection_string_in_another_setting_is_refused_by_name(args, setting
         ["--repo-id", URL, "status"],
         ["migrate-to-remote", "--db", "host=db.invalid password=Qx7Lk2Wv"],
         [URL],
+        ["--repo-id", "postgresql://db.invalid/work?user=u&password=Qx7Lk2Wv", "status"],
+        ["import", "--file", "sslmode=require password=Qx7Lk2Wv"],
+        ["import", "--file", "service=work password=Qx7Lk2Wv"],
+        ["import", "--file", f"'{URL}'"],
+        ["import", "--file", f"jdbc:{URL}"],
+        ["export", "--sprint-id", "1", "--output", f"SPRINTCTL_URL={URL}"],
+        [f"SPRINTCTL_URL={URL}"],
+        ["remote-schema", "check", "--json", URL],
+        ["item", "ref", "add", "--id", "1", "--type", "command", "--url", URL],
+        ["remote-backfill", f"--repo-id={URL}"],
     ],
 )
 def test_a_connection_string_in_another_argument_is_refused(args, workspace, runner):
@@ -174,22 +236,73 @@ def test_a_connection_string_in_another_argument_is_refused(args, workspace, run
     _assert_no_fragment(result.output)
 
 
-@pytest.mark.parametrize("setting", ["SPRINTCTL_BACKEND", "SPRINTCTL_VUORO_PROFILE"])
-def test_a_bare_secret_in_a_mode_or_path_setting_is_not_repeated(setting, workspace, monkeypatch, runner):
+BARE_SETTINGS = [
+    "SPRINTCTL_BACKEND", "SPRINTCTL_VUORO_PROFILE", "SPRINTCTL_REPO_ID", "SPRINTCTL_PROJECTION_READS",
+    "SPRINTCTL_RESERVATION_INTERRUPT_AFTER_DAYS",
+    "SPRINTCTL_STALE_THRESHOLD", "SPRINTCTL_PENDING_STALE_THRESHOLD",
+]
+
+
+@pytest.mark.parametrize("setting", BARE_SETTINGS)
+def test_a_bare_secret_in_a_mode_name_or_number_is_not_repeated(setting, workspace, monkeypatch, runner):
+    marker = workspace.parent / ".sprintctl"
+    marker.mkdir()
+    (marker / "backend.json").write_text('{"backend": "local", "repo_id": "here"}', encoding="utf-8")
+    runner.invoke(cli, ["sprint", "create", "--name", "S", "--status", "active"])
     if setting == "SPRINTCTL_VUORO_PROFILE":
         monkeypatch.setenv("SPRINTCTL_BACKEND", "served")
     monkeypatch.setenv(setting, "Qx7Lk2WvRt9Jm4Hs")
-    for args in (["status"], ["doctor"], ["doctor", "--json"]):
+    named = False
+    for args in (["status"], ["doctor"], ["doctor", "--json"], ["reservation", "list"], ["maintain", "check"],
+                 ["maintain", "sweep"], ["projection-reads", "status"], ["reservation", "sweep"]):
         result = runner.invoke(cli, args)
-        _assert_no_fragment(result.output, setting)
+        shown = result.output + "".join(traceback.format_exception(result.exception) if result.exception else [])
+        _assert_no_fragment(shown, setting, str(args))
+        named = named or setting in shown or "repo_id" in shown and "mismatch" in shown
+    assert named, "no command reported the setting"
+
+
+def test_a_bad_stale_after_setting_is_not_repeated(monkeypatch):
+    from sprintctl import reservation_policy
+
+    monkeypatch.setenv("SPRINTCTL_RESERVATION_STALE_AFTER_HOURS", PASSWORDS[0])
+    with pytest.raises(ValueError, match="SPRINTCTL_RESERVATION_STALE_AFTER_HOURS must be a positive number") as caught:
+        reservation_policy.stale_after()
+    assert caught.value.__context__ is None
+    _assert_no_fragment(str(caught.value))
+
+
+def test_a_refused_repository_flag_is_not_repeated(workspace, runner):
+    for args in (["--repo-id", "Qx7Lk2WvRt9Jm4Hs", "status"],
+                 ["migrate-to-remote", "--repo-id", "Qx7Lk2WvRt9Jm4Hs", "--url", "postgresql:///work", "--yes"]):
+        result = runner.invoke(cli, args)
+        assert result.exit_code == 1, result.output
+        _assert_no_fragment(result.output, str(args))
+
+
+@pytest.mark.parametrize("name", ["SPRINTCTL_REMOTE_SCHEMA_MODE", "SPRINTCTL_MIGRATION_LOCK_TIMEOUT"])
+def test_the_hosted_owner_does_not_repeat_a_setting(name, monkeypatch):
+    from sprintctl import pg_migrations
+
+    environ = dict([(name, PASSWORDS[0])])
+    monkeypatch.setenv(name, PASSWORDS[0])
+    with pytest.raises(RuntimeError, match=name) as caught:
+        if name == "SPRINTCTL_REMOTE_SCHEMA_MODE":
+            pg_migrations.startup_schema_handshake(None, environ)
+        else:
+            pg_migrations.migrate_schema(None)
+    _assert_no_fragment("".join(traceback.format_exception(caught.value)))
 
 
 def test_ordinary_values_and_prose_are_left_alone():
     check = connection_errors.misplaced_connection_string
     assert check(["remote-schema", "check", "--url", URL], {"SPRINTCTL_URL": URL, "SPRINTCTL_TEST_PG_URL": URL}) is None
     assert check(["remote-backfill", f"--source-url={URL}"], {"OTHER": URL}) is None
-    assert check(["item", "note", "--summary", f"Reject {URL} here"], {}) is None
-    assert check(["--db", "/tmp/a@b:c.db"], {"SPRINTCTL_DB": "/tmp/a@b:c.db", "SPRINTCTL_REPO_ID": "a-b"}) is None
+    for text in (f"Reject {URL} here", URL, "password = must rotate", "postgres://localhost: ask ops@team"):
+        assert check(["item", "note", "--id", "1", "--summary", text], {}) is None
+        assert check(["item", "add", f"--title={text}"], {}) is None
+    for value in ("/tmp/a@b:c.db", "https://example.invalid/a?b=c@d", "ssh://git@example.invalid/x", "a-b", "--password-file"):
+        assert check(["--db", value], {"SPRINTCTL_DB": value, "SPRINTCTL_REPO_ID": "a-b"}) is None
 
 
 def test_the_installed_command_prints_no_fragment(workspace):
@@ -205,3 +318,115 @@ def test_the_installed_command_prints_no_fragment(workspace):
         )
         assert done.returncode != 0
         _assert_no_fragment(done.stdout + done.stderr, url)
+
+
+SECRET = "Qx7Lk2WvRt9Jm4Hs"  # synthetic; gitleaks:allow
+SERVED_COMMANDS = [
+    ["authority", "reconcile", "--json"],
+    ["authority", "sync"],
+    ["item", "status", "--id", "4", "--status", "active", "--actor", "worker"],
+    ["item", "show", "--id", "4"],
+    ["item", "list", "--sprint-id", "1"],
+    ["sprint", "status", "--id", "1", "--status", "active", "--actor", "worker"],
+    ["next-work", "--sprint-id", "1", "--json"],
+    ["doctor", "--json"],
+]
+
+
+@pytest.mark.parametrize("args", SERVED_COMMANDS, ids=lambda args: " ".join(args[:2]))
+def test_a_served_command_does_not_print_what_the_client_raised(args, tmp_path, monkeypatch, runner):
+    from sprintctl import served, vuoro_credentials
+    from tests.test_served_authority_sync import _append_observation, _configure_served_repo
+
+    _configure_served_repo(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(vuoro_credentials, "resolve_file_credential", lambda _ref: "token")
+    _append_observation(tmp_path)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError(f"cannot use {SECRET} here")
+
+    for name, value in vars(served).items():
+        if not name.startswith("_") and callable(value) and getattr(value, "__module__", "") == served.__name__ \
+                and not isinstance(value, type):
+            monkeypatch.setattr(served, name, fail)
+    result = runner.invoke(cli, args)
+    _assert_no_fragment(result.output, *args)
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert "the served client failed" in result.output or "unavailable" in result.output, result.output
+
+
+def test_a_served_failure_keeps_only_text_written_for_the_operator():
+    from sprintctl.served import ServedRequestError
+
+    describe = connection_errors.describe_served
+
+    class Refused(Exception):
+        code, status_code = "item-not-found", 404
+
+    class Unusable(Exception):
+        code, status_code = "transport-error", 502
+
+    Refused.__module__ = Unusable.__module__ = "vuoro_client.errors"
+    assert describe(Refused("item-not-found: Item #1 not found")) == "item-not-found: Item #1 not found"
+    assert describe(ServedRequestError("needs a key")) == "needs a key"
+    assert describe(Unusable(f"transport-error: <html>{SECRET}")) == (
+        "transport-error: the server answered HTTP 502 without a usable result"
+    )
+    for error in (RuntimeError(SECRET), ValueError(SECRET), ConnectionResetError(f"{SECRET} reset by peer")):
+        text = describe(error)
+        _assert_no_fragment(text)
+        assert text.endswith(f"({type(error).__name__})")
+
+
+def _raw_served_output(source: str) -> list[int]:
+    """Lines where a broad handler around a served call formats the exception itself."""
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Try) or not any(
+            isinstance(name, ast.Name) and name.id == "_served"
+            for statement in node.body for name in ast.walk(statement)
+        ):
+            continue
+        for handler in node.handlers:
+            if not (isinstance(handler.type, ast.Name) and handler.type.id == "Exception" and handler.name):
+                continue
+            for inner in ast.walk(ast.Module(handler.body, [])):
+                shown = []
+                if isinstance(inner, ast.FormattedValue):
+                    shown = [inner.value]
+                elif isinstance(inner, ast.Call) and getattr(inner.func, "attr", "") in {"echo", "ClickException"}:
+                    shown = inner.args
+                elif isinstance(inner, ast.Assign):
+                    shown = [inner.value]
+                for value in shown:
+                    if isinstance(value, ast.Call) and getattr(value.func, "id", "") in {"str", "repr"} and value.args:
+                        value = value.args[0]
+                    if isinstance(value, ast.Name) and value.id == handler.name:
+                        lines.append(inner.lineno if hasattr(inner, "lineno") else handler.lineno)
+    return lines
+
+
+def test_no_handler_around_a_served_call_prints_the_exception():
+    found = {
+        path.relative_to(ROOT).as_posix(): lines
+        for path in sorted((ROOT / "sprintctl").rglob("*.py"))
+        if (lines := _raw_served_output(path.read_text(encoding="utf-8")))
+    }
+    assert found == {}
+    sample = "try:\n    _served.x()\nexcept Exception as exc:\n    {}"
+    for body in ('click.echo(f"failed: {exc}")', "click.echo(str(exc))", 'result["error"] = str(exc)'):
+        assert _raw_served_output(sample.replace("{}", body, 1)), body
+
+
+def test_a_refused_marker_or_profile_value_is_not_repeated(tmp_path):
+    from sprintctl import backend
+
+    marker = tmp_path / "backend.json"
+    marker.write_text(f'{{"backend": "{SECRET}"}}', encoding="utf-8")
+    with pytest.raises(backend.BackendConfigError, match="not recognized") as caught:
+        backend._load_marker(marker)
+    _assert_no_fragment(str(caught.value))
+    with pytest.raises(backend.BackendConfigError, match="unsupported schema_version") as caught:
+        backend._load_served_profile_from_mapping({"schema_version": SECRET}, marker)
+    _assert_no_fragment(str(caught.value))

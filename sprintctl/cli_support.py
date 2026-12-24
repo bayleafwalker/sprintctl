@@ -8,9 +8,9 @@ from . import connection_errors as _connection_errors
 from . import reservation as _reservation
 
 
-def _redacted_postgres_error(exc: Exception, url: str | None) -> str:
+def _redacted_postgres_error(exc: Exception) -> str:
     """Return a connection error without exposing PostgreSQL credentials."""
-    return _connection_errors.describe(exc, url)
+    return _connection_errors.describe(exc)
 
 
 def note_reservation_activity(store: Any, backend: Any, item_id: int | None) -> None:

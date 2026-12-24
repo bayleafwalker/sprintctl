@@ -99,6 +99,6 @@ def test_unavailable_owner_is_an_error_not_empty_success(runner, diagnostic_clie
     monkeypatch.setattr(served, "_invoke_operation", unavailable)
     result = runner.invoke(cli, ["maintain", "check", "--json"])
     assert result.exit_code == 1
-    assert "maintenance owner timed out" in result.output
+    assert "the server did not answer in time" in result.output
     assert "No active sprint" not in result.output
     assert diagnostic_client == []

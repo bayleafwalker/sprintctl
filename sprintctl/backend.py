@@ -128,7 +128,7 @@ def _load_marker(path: Path) -> BackendMarker:
     backend = raw.get("backend")
     if backend not in {"local", "remote", "served"}:
         raise BackendConfigError(
-            f"Error: invalid backend marker backend={backend!r}. "
+            f"Error: the backend in marker {path} is not recognized. "
             "Expected 'local', 'remote', or 'served'."
         )
     repo_id = raw.get("repo_id")
@@ -212,7 +212,7 @@ def _load_served_profile_from_mapping(raw: object, path: Path) -> ServedProfile:
     schema_version = raw.get("schema_version")
     if schema_version != SERVED_PROFILE_SCHEMA_VERSION:
         raise ServedProfileError(
-            f"Error: profile {path} has unsupported schema_version={schema_version!r}; "
+            f"Error: profile {path} has an unsupported schema_version; "
             f"expected {SERVED_PROFILE_SCHEMA_VERSION!r}."
         )
 
@@ -411,8 +411,8 @@ def load_backend_config(
     # environment override may silently repoint a checkout at another tenant.
     if marker_repo_id is not None and repo_id is not None and repo_id != marker_repo_id:
         raise BackendConfigError(
-            f"Error: repo scope mismatch: {repo_source} repo_id='{repo_id}' "
-            f"but repo marker requires '{marker_repo_id}'."
+            f"Error: repo scope mismatch: the {repo_source} repo_id is not the marker's; "
+            f"the repo marker requires '{marker_repo_id}'."
         )
     # Without a marker, an explicit repo scope must still corroborate an
     # available cwd identity rather than silently cross a repository boundary.
@@ -423,8 +423,8 @@ def load_backend_config(
         and explicit_repo_id != inferred_repo_id
     ):
         raise BackendConfigError(
-            f"Error: repo scope mismatch: flag repo_id='{explicit_repo_id}' "
-            f"but cwd resolves to '{inferred_repo_id}'."
+            "Error: repo scope mismatch: the flag repo_id is not this directory's; "
+            f"cwd resolves to '{inferred_repo_id}'."
         )
     if mode in {"remote", "served"} and repo_id is None:
         raise BackendConfigError(

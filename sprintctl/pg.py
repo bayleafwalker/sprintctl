@@ -1186,13 +1186,13 @@ def _connect(url: str) -> Any:
         return psycopg.connect(url, row_factory=dict_row, **_connection_liveness_options(url))
     except Exception as exc:  # noqa: BLE001 - re-raised below without the driver's text
         kind = type(exc) if isinstance(exc, psycopg.Error) else psycopg.OperationalError
-        failure = kind(_connection_errors.describe(exc, url))
+        failure = kind(_connection_errors.describe(exc))
     raise failure
 
 
 def get_connection(url: str) -> PgStore:
     if not _PSYCOPG_AVAILABLE:  # pragma: no cover
-        raise RuntimeError("psycopg is not installed. Install sprintctl[remote].")
+        raise _connection_errors.driver_missing()
     repo_id = _repo_id_from_cwd()
     conn = _connect(url)
     return PgStore(

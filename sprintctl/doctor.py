@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 from . import CLI_CAPABILITIES, __version__
 from . import backend as _backend
+from . import connection_errors as _connection_errors
 from . import served as _served
 from .db import CURRENT_SCHEMA_VERSION as SQLITE_SCHEMA_VERSION
 from .pg_migrations import CURRENT_SCHEMA_VERSION as REMOTE_SCHEMA_VERSION  # noqa: F401
@@ -137,11 +138,9 @@ def _backend_facts(cwd: Path, environ: Mapping[str, str]) -> dict[str, Any]:
         except _backend.BackendConfigError:
             return facts
         facts["repo_root"] = str(repo_root) if repo_root else None
-        env_repo_id = environ.get("SPRINTCTL_REPO_ID")
-        facts["repo_id"] = env_repo_id or repo_id
-        facts["repo_source"] = (
-            "env" if env_repo_id else "marker" if marker and marker.repo_id else "cwd" if repo_id else None
-        )
+        # The configuration was refused, so an unverified SPRINTCTL_REPO_ID is not repeated.
+        facts["repo_id"] = repo_id
+        facts["repo_source"] = "marker" if marker and marker.repo_id else "cwd" if repo_id else None
         if marker:
             facts["marker"] = {
                 "path": str(marker.path),
@@ -280,7 +279,7 @@ def _probe_served_backend(
     try:
         operations = _served.catalog_operation_names(served_profile)
     except Exception as exc:  # transport, handshake, and schema failures vary by client
-        result["error"] = str(exc)
+        result["error"] = _connection_errors.describe_served(exc)
         return result
 
     actual = sorted(operations)
@@ -298,7 +297,7 @@ def _probe_served_backend(
         identity = _served.identity_current(served_profile, repo_id=repo_id)
         result["authenticated_actor"] = identity["actor"]
     except Exception as exc:  # rejection, transport, and shape failures vary by client
-        result["identity_error"] = str(exc) or type(exc).__name__
+        result["identity_error"] = _connection_errors.describe_served(exc)
     return result
 
 
