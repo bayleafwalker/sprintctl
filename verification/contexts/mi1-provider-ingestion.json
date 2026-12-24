@@ -123,7 +123,7 @@
   "implementation_anchors": [
     "sprintctl/evidence_intake.py::capture",
     "sprintctl/evidence_intake.py::synchronize",
-    "sprintctl/work_application.py::_evidence_append",
+    "sprintctl/work_application.py:WorkApplication._evidence_append",
     "tests/pg/test_mi1_provider_ingestion.py::test_two_provider_producers_contend_on_real_native_key_without_duplicate_evidence"
   ],
   "expansions": [

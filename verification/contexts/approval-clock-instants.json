@@ -69,7 +69,7 @@
     "sprintctl/approval.py:record",
     "sprintctl/approval.py:get",
     "sprintctl/approval_schema.py:MAX_LIFETIME_SECONDS",
-    "tests/pg/test_run_resolution_facts.py:test_lifetime_is_elapsed_seconds_across_dst",
+    "tests/pg/test_run_resolution_facts.py:TestApprovalRecordAndGet.test_lifetime_is_elapsed_seconds_across_dst",
     "tests/test_approval_clock.py"
   ],
   "expansions": [

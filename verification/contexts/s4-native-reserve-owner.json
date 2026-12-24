@@ -102,7 +102,7 @@
   "implementation_anchors": [
     "sprintctl/pg.py::reserve_in_transaction",
     "sprintctl/pg.py::current_reservation_with_conflicts",
-    "sprintctl/work_application.py::_reservation_reserve_v1",
+    "sprintctl/work_application.py:WorkApplication._reservation_reserve_v1",
     "tests/pg/test_native_reserve_owner.py::test_native_reserve_maintenance_interleaves_at_each_lock_boundary"
   ],
   "expansions": [

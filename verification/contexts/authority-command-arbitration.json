@@ -10,7 +10,7 @@
   "source_of_truth": "postgresql-authority-state-plus-immutable-ingest-ledger",
   "depth": 2,
   "backends": ["sqlite-producer-outbox", "postgresql-remote-authority"],
-  "actors": ["producer", "remote-authority", "competing-claim-owner"],
+  "actors": ["producer", "remote-authority", "competing-writer"],
   "initial_state": [
     "authority-command-mode=off",
     "producer-command-outbox-empty",
@@ -34,9 +34,9 @@
       "synchronization": "after accepted decision commit using identical stream identity"
     },
     {
-      "name": "submit-stale-or-expired-command",
-      "actors": ["producer", "competing-claim-owner", "remote-authority"],
-      "synchronization": "after remote basis or claim grant advances"
+      "name": "submit-stale-command",
+      "actors": ["producer", "competing-writer", "remote-authority"],
+      "synchronization": "after the remote basis advances"
     },
     {
       "name": "inject-decision-write-failure",
@@ -46,11 +46,11 @@
   ],
   "consistency": {
     "target": "application-invariant",
-    "object": "request-effect-decision-atomicity-and-claim-grant-safety"
+    "object": "request-effect-decision-atomicity"
   },
   "assumptions": {
     "isolation": "PostgreSQL READ COMMITTED with explicit aggregate row locks",
-    "clock": "PostgreSQL transaction clock for claim expiry",
+    "clock": "none",
     "fairness": "none"
   },
   "bounds": {
@@ -58,25 +58,22 @@
     "remote_authorities": 1,
     "command_types": 9,
     "identical_retries": 1,
-    "competing_claim_owners": 2,
+    "competing_writers": 1,
     "injected_transaction_failures": 1
   },
   "invariants": [
-    "producer-outbox-never-contains-remote-decisions-or-raw-proofs",
+    "producer-outbox-never-contains-remote-decisions-or-proofs",
     "unaccepted-command-never-mutates-authority-state",
     "accepted-effect-and-remote-decision-commit-atomically",
     "identical-retry-returns-the-first-decision-without-a-second-effect",
-    "expired-grant-cannot-be-renewed-after-reassignment",
     "semantic-rejection-retains-request-plus-remote-rejection",
-    "claim-proof-sidecars-are-private-digest-bound-and-restart-safe",
+    "no-command-accepts-or-stores-a-client-supplied-proof",
     "cached-decision-watermark-never-authorizes-an-effect"
   ],
   "faults": [
     "lost-response-and-identical-retry",
     "stale-basis-after-remote-advance",
-    "expired-claim-after-reassignment",
-    "missing-transient-proof",
-    "unavailable-capability-artifact",
+    "retired-claim-or-capability-receipt-command",
     "decision-write-infrastructure-failure"
   ],
   "oracles": [
@@ -84,17 +81,15 @@
     "authority-state-row-query",
     "ingest-request-and-decision-query",
     "authority-decision-binding-query",
-    "cached-decision-watermark-query",
-    "proof-sidecar-mode-and-digest-check"
+    "cached-decision-watermark-query"
   ],
   "implementation_anchors": [
     "sprintctl/contracts.py:AuthorityCommand",
     "sprintctl/outbox.py:append_authority_command",
     "sprintctl/authority.py:arbitrate_command",
-    "sprintctl/authority_config.py:store_pending_authority_credentials",
     "sprintctl/sync.py:synchronize_outbox",
-    "sprintctl/cli.py:authority_submit",
-    "tests/test_pg_integration.py:TestAuthorityCommandArbitration"
+    "sprintctl/commands/operations.py:authority_submit",
+    "tests/pg/test_authority.py:TestAuthorityCommandArbitration"
   ],
   "expansions": ["semantic-doc", "concurrent-history", "fault-scenario"]
 }
