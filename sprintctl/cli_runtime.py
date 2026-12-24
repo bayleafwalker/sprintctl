@@ -182,8 +182,11 @@ def _get_store(obj: dict):
         sys.exit(1)
     obj["backend_config"] = config
     if config.mode != "local":
+        command_path = click.get_current_context().command_path.partition(" ")[2]
+        replacement = _SERVED_REPLACEMENTS.get(command_path)
         click.echo(
-            f"Error: this command has no {config.mode} route and cannot open a local store.",
+            f"Error: this command has no {config.mode} route and cannot open a local store."
+            + (f" {replacement}" if replacement else ""),
             err=True,
         )
         sys.exit(1)
@@ -312,6 +315,21 @@ def _served_disposition(command_path: str, params: dict[str, object]) -> _served
     return _served_routes.disposition_for(command_path)
 
 
+_SERVED_REPLACEMENTS = {
+    "takeup sweep": (
+        "Legacy ActionQ sweep is retired on all backends. "
+        "Do not switch backend to sweep; use authorized operator review of "
+        "native runtime state and an explicit local release if applicable."
+    ),
+    "session resume": (
+        "The combined session-resume contract is not yet served. "
+        "Use 'sprintctl usage --context --json', 'sprintctl next-work --json --explain', "
+        "and 'sprintctl reservation list --all --json'."
+    ),
+    "sync": "Use 'sprintctl authority sync'.",
+}
+
+
 def _guard_served_command(command_path: str, params: dict[str, object]) -> None:
     """Fail unavailable served commands before their callback can open a store."""
     # This guard is installed around every leaf, including the deliberately
@@ -326,19 +344,7 @@ def _guard_served_command(command_path: str, params: dict[str, object]) -> None:
     config = _served_config_or_none(click.get_current_context().find_root().obj)
     if config is None or disposition == "catalog":
         return
-    replacements = {
-        "takeup sweep": (
-            "Legacy ActionQ sweep is retired on all backends. "
-            "Do not switch backend to sweep; use authorized operator review of "
-            "native runtime state and an explicit local release if applicable."
-        ),
-        "session resume": (
-            "The combined session-resume contract is not yet served. "
-            "Use 'sprintctl usage --context --json', 'sprintctl next-work --json --explain', "
-            "and 'sprintctl reservation list --all --json'."
-        ),
-    }
-    _served_operation_unavailable(command_path, replacement=replacements.get(command_path))
+    _served_operation_unavailable(command_path, replacement=_SERVED_REPLACEMENTS.get(command_path))
 
 
 def _served_failure_detail(exc: BaseException) -> str:

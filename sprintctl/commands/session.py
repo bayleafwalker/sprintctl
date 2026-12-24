@@ -1210,7 +1210,7 @@ def migrate_to_remote_cmd(
         pg_store = _pg.get_connection(url)
         _pg.init_db(pg_store)
     except Exception as e:
-        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {e}", err=True)
+        click.echo(f"Error: could not connect to postgres from SPRINTCTL_URL: {_redacted_postgres_error(e, url)}", err=True)
         sys.exit(1)
 
     # Check for existing pg data
@@ -1384,12 +1384,12 @@ def remote_backfill_cmd(
     try:
         source_store = _pg.get_connection(source_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to --source-url: {e}", err=True)
+        click.echo(f"Error: could not connect to --source-url: {_redacted_postgres_error(e, source_url)}", err=True)
         sys.exit(1)
     try:
         dest_store = _pg.get_connection(dest_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to destination Postgres: {e}", err=True)
+        click.echo(f"Error: could not connect to destination Postgres: {_redacted_postgres_error(e, dest_url)}", err=True)
         source_store.conn.close()
         sys.exit(1)
 

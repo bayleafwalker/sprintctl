@@ -18,7 +18,7 @@ sprintctl authority sync --batch-size 100 --json
 only to say so. Nothing in served or local mode fills `sync-projection.db`, so
 reads come from the authority.
 
-The command is safe to retry. Remote ingest deduplicates producer stream
+`authority sync` is safe to retry. Remote ingest deduplicates producer stream
 records, so an interrupted response cannot create a second observation.
 Authority requests remain durable when their outcome is unknown. See
 [authority commands](authority-commands.md) for how requests in the same outbox
