@@ -51,11 +51,12 @@ Native work: `sprintctl#2661`, `sprintctl#2662`, `sprintctl#2663`. The first tri
 above is unchanged. This one used packets made by `result packet export` from
 tracker records of real tasks that were interrupted, handed off and resumed.
 
-**Code used.** The packets and the inspect command came from commit
-`987d72a55576aca1c4d30e1aff1290c34b265302` of pull request #261. The "before" runs
-below used the same code without its blocker records. The packet format changed
-afterwards under the same name, so the current `inspect` refuses these packets; use that
-commit to read them. The later format was not tried with readers.
+**Code used.** The packets and the inspect command came from the code of commit
+`987d72a55576aca1c4d30e1aff1290c34b265302` in pull request #261, minutes before it was
+committed; the package files are identical. The "before" runs below used the same code
+without its blocker records. The packet format changed afterwards under the same name,
+so the current `inspect` refuses these packets; use that commit to read them. The later
+format was not tried with readers.
 
 **Protocol.** Three accepted tasks (`sprintctl#2820`, `sprintctl#2821`,
 `agentops#2654`) were each read in four conditions: intact, receipt absent, receipt

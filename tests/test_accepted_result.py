@@ -1440,6 +1440,8 @@ def test_an_event_type_the_generic_writer_refuses_is_refused_before_the_write(ru
     envelope["events"][0]["event_type"] = "work.parked"
     envelope["events"][0]["payload"] = "[]"
     assert "events record 1 has an unsupported value" in refused(runner, tmp_path, envelope)
+    envelope["events"][0]["payload"] = "{}"
+    assert "nothing was written" not in refused(runner, tmp_path, envelope)  # refused before the write began
 
 
 def test_an_import_keeps_status_and_time(runner, conn, sprint, tmp_path):
@@ -1554,6 +1556,8 @@ def test_a_retained_packet_refusal_repeats_no_record_key():
     (lambda e: next(iter(e["refs"].values())).append(BAD), "refs record 2 of entry 1 has an unsupported value"),
     (lambda e: e.update(refs={**e["refs"], BAD: []}), "refs entry 2 is not filed under an item id"),
     (lambda e: e.update(refs=[BAD]), "refs must be an object"),
+    (lambda e: next(iter(e["refs"].values()))[0].update(url=5), "refs record 1 of entry 1 has an unsupported value"),
+    (lambda e: e.update(refs={"\u00b2": []}), "refs entry 1 is not filed under an item id"),
     (lambda e: e.update(refs={"1": {BAD: 1}}), "refs entry 1 must be a list"),
     (lambda e: e["items"][0].update(title=BAD, track_id=99), "items record 1 names a track"),
     (lambda e: e["items"][0].update(status=BAD), "items record 1"),
@@ -1569,7 +1573,7 @@ def test_a_retained_packet_refusal_repeats_no_record_key():
 def test_an_import_refusal_names_the_position_and_repeats_nothing(change, message, runner, envelope, tmp_path):
     change(envelope)
     output = refused(runner, tmp_path, envelope)
-    assert message in output and "hunter2" not in output and "\x1b" not in output
+    assert message in output and "hunter2" not in output and "\x1b" not in output and "constraint" not in output
 
 
 @pytest.mark.parametrize("change,message", [
@@ -1637,6 +1641,7 @@ SECRET = "ghp_" + "a" * 36
     lambda p: p["source"].update(item_revision=SECRET), lambda p: p["source"].update(status_revision=SECRET),
     lambda p: p["source"].update(observed_at=SECRET), lambda p: p["subject"].update(repo_id=SECRET),
     lambda p: p["records"][0].update(removed=[SECRET]), lambda p: p["links"][0].update(to=SECRET),
+    lambda p: p["coverage"].update(note=SECRET), lambda p: p["closure"].update(note=SECRET),
 ])
 def test_a_credential_anywhere_in_a_packet_is_refused(change):
     packet = build(chain())
@@ -1660,3 +1665,39 @@ def test_an_imported_export_says_when_older_packets_are_left_out(runner, envelop
                                      "--output", str(tmp_path / f"{item}.json")])
         assert result.exit_code == 0 and result.stdout.strip() == packet["packet_sha256"]
         assert (note in result.stderr) if note else result.stderr == ""
+
+
+def test_a_refusal_counts_records_from_one():
+    rows = chain()
+    decision = next(row for kind, row in rows if kind == "decision")
+    with pytest.raises(PacketError, match="^decision record 2 was supplied before"):
+        build([*rows, ("decision", {**decision, "rationale": "another"})])
+    packet = build(chain())
+    packet["records"][0].update(removed=["b", "a"])
+    with pytest.raises(PacketError, match=r"^packet record 1 \("):
+        packets.inspect(packet)
+
+
+def test_a_retained_packet_names_an_owner_digest_problem_by_position():
+    packet = build(chain())
+    content(packet, "report")["payload"] = {"changed": True}
+    reseal(packet)
+    problems = packets.inspect(packet)["integrity"]["problems"]
+    assert any(line.startswith("report:") for line in problems)
+    with pytest.raises(PacketError, match=r"record \d+ \(report\): ") as refusal:
+        packets.retained({"packet_sha256": packet["packet_sha256"], "packet": packet})
+    assert "report:" not in str(refusal.value)
+
+
+def test_an_imported_export_writes_the_newest_packet(runner, envelope, tmp_path):
+    (packet,) = envelope["result_packets"].values()
+    older = {**deepcopy(packet), "packaged_at": "2020-01-01T00:00:00Z"}
+    older["packet_sha256"] = packets._digest({k: v for k, v in older.items() if k != "packet_sha256"})
+    event = {**imported_event(envelope, {"packet_sha256": older["packet_sha256"], "packet": older}),
+             "work_item_id": envelope["items"][0]["id"]}
+    path = tmp_path / "ok.json"
+    path.write_text(json.dumps({**envelope, "events": [*envelope["events"], event]}))
+    run(runner, "import", "--file", path)
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", "1", "--imported",
+                                 "--output", str(tmp_path / "newest.json")])
+    assert result.stdout.strip() == packet["packet_sha256"] != older["packet_sha256"]
