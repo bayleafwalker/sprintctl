@@ -7,7 +7,7 @@
 1. Back up the database.
 2. Upgrade every service and CLI that uses it. This release still runs on schemas 32 to 35.
 3. If your deployment grants tables to the runtime role one by one, let it use the new `project_dep` table before you migrate, as the migration role: `ALTER DEFAULT PRIVILEGES IN SCHEMA <schema> GRANT SELECT, INSERT, UPDATE ON TABLES TO <runtime role>`. Without the grant, ready work and status changes fail with "permission denied for table project_dep", and `remote-schema check` does not notice.
-4. Run `remote-schema migrate` with the migration role, then `remote-schema check` and `next-work` as the runtime role.
+4. Run `remote-schema migrate` with the migration role, then `remote-schema check` as the runtime role, and `next-work` through the upgraded service (served mode). Only `next-work` shows a missing grant.
 
 Releases up to 0.34.0 refuse schema 36 and later, and there is no downgrade. To roll back, restore the backup and reinstall the earlier release. Work written after the backup is lost.
 
@@ -19,6 +19,7 @@ Releases up to 0.34.0 refuse schema 36 and later, and there is no downgrade. To 
 - Add `remote-schema migrate --target-version` to stage an older supported schema (35 or later).
 - **Upgrade effect:** PostgreSQL schema 37 stores dependencies between repositories. A runtime without it refuses the schema, so upgrade every service before migrating.
 - Items can depend on items of another repository in the project: `item dep add|list|remove --project` with `repo#id`, served by `work.project.dep.add-v1`, `list-v1` and `remove-v1` from schema 37. The waiting item leaves ready work and cannot be claimed, started or settled until the blocker is accepted or superseded. `next-work`, `item show`, `item dep list` and `item impact` name the blocker, or say that it is in a repository you cannot read.
+- In the `work.public` reads, an item held only by another repository has `blocked: true` with an empty `blocked_by`.
 - `item dep add` refuses a dependency that would close a cycle through another repository. Cycles inside one repository are accepted as before.
 - `maintain carryover` copies dependencies on and from other repositories.
 - Recovery, backfill and work archives report how many dependencies between repositories they leave out, and `--replace` is refused while an active one names an item of the repository.
