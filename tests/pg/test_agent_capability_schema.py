@@ -89,12 +89,13 @@ def test_schema34_migration_from_33_installs_only_adjunct_storage(store, pg_test
         with conn.cursor() as cur:
             cur.execute("DROP TABLE agent_capability_revision")
             cur.execute("DROP FUNCTION sprintctl_agent_capability_append_only()")
+            cur.execute("DROP TABLE project_dep")
             cur.execute("UPDATE schema_version SET version=33")
         conn.commit()
         migrated = pg_migrations.migrate_schema(
             isolated)
-        assert migrated["applied_versions"] == [34, 35]
-        assert migrated["to_version"] == 35
+        assert migrated["applied_versions"] == [34, 35, 36, 37, 38]
+        assert migrated["to_version"] == 38
         with conn.cursor() as cur:
             assert agent_capability_schema.inspect_catalog(cur)["available"]
         conn.commit()

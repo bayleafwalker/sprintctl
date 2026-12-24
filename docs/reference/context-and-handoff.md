@@ -57,8 +57,10 @@ top-level contract.
 `next-work --explain` enriches readiness output with exclusion reasons,
 conflicts, and a next-step recommendation. In served mode it invokes the
 single `work.read.next-work-explain` catalog aggregate; the client only
-renders that response and never reads a local store. Project `--explain`
-remains unavailable until a project aggregate is published.
+renders that response and never reads a local store. With `--project` it invokes
+`work.project.next-work-explain`. Each ready and waiting item also carries
+`graph_ready`, `dispatch_admissible` and `reasons`; see
+[what is known against each item](../guides/project-scope.md#what-is-known-against-each-item).
 
 - text mode (`next-work --explain`) renders a human-readable summary
 - JSON mode (`next-work --json --explain`) emits the full typed contract below
@@ -92,7 +94,7 @@ Field intent:
 - `active_reservations`: current active reservation slice without secrets
 - `active_unreserved_items`: active items with no live reservation
 - `conflicts`: reservation, unreserved-active-work, and dependency conflicts derived from current sprint state
-- `next_action`: one concise recommendation based on the same conflict/priority rules used by context surfaces
+- `next_action`: the same recommendation as `usage --context`. It can name a blocked or stale item, which `conflicts` here does not list; see [the suggested next action](../guides/project-scope.md#the-suggested-next-action)
 - `recommended_commands`: ordered command bundle aligned with `next_action`; some entries intentionally use placeholders like `<name>` where input is required
 - `recommended_command_bundle`: structured version of `recommended_commands` with ordered `steps`; each step includes `kind`, `command`, `placeholders`, and `is_executable`/`requires_input` flags for automation
 - `projection`: projection-read status (`enabled`, `source`, `fallback_reason`, watermark offset/age, `schema_version`) for how this payload was read
@@ -130,7 +132,7 @@ Command bundle schema:
 
 Compatibility note:
 
-- `next-work --json` (without `--explain`) preserves the legacy list-only output shape.
+- `next-work --json` (without `--explain`) preserves the legacy list-only output shape. Items carry the three dispatch fields as additions.
 
 ## `context-candidates --json`
 

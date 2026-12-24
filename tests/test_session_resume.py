@@ -57,13 +57,14 @@ class TestSessionResumeCommand:
         assert list(data["reservation_status"].keys()) == ["current_identity", "active_reservations"]
         assert data["next_work"]["ready_items"][0]["id"] == ready_id
         assert data["next_work"]["recommended_commands"] == [
-            f"sprintctl reservation reserve --item-id {ready_id} --actor <name> --session-id <session-id> --json",
             f"sprintctl item show --id {ready_id}",
+            f"sprintctl item ref add --id {ready_id} --type doc --url <path-or-url>",
+            f"sprintctl item note --id {ready_id} --type decision --summary 'No doc: <reason>'",
         ]
         next_work_bundle = data["next_work"]["recommended_command_bundle"]
         assert next_work_bundle["bundle_version"] == "1"
-        assert next_work_bundle["next_action_kind"] == "start-ready-item"
-        assert [step["kind"] for step in next_work_bundle["steps"]] == ["reservation-reserve", "item-show"]
+        assert next_work_bundle["next_action_kind"] == "document-ready-item"
+        assert [step["kind"] for step in next_work_bundle["steps"]] == ["item-show", "other", "other"]
 
     def test_resume_json_uses_single_next_action_even_when_context_conflicts_exist(
         self, runner, conn, active_sprint

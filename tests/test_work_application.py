@@ -558,6 +558,8 @@ def test_catalog_covers_served_work_surfaces_and_legacy_inventory():
         "work.evidence.ingest",
         "work.batch.apply",
         "work.project.batch",
+        "work.project.dep.add-v1",
+        "work.project.dep.remove-v1",
         "work.maintenance.prepare",
         "work.maintenance.transition",
         "work.maintenance.recovery-record",
@@ -642,7 +644,9 @@ def test_work_read_context_returns_the_exact_frozen_v1_contract(conn, active_spr
     assert result["contract_version"] == "1"
     assert result["sprint"]["id"] == active_sprint["id"]
     assert result["summary"]["ready"] == 1
-    assert result["next_action"]["kind"] == "start-ready-item"
+    # This identity has no authority to start work.
+    assert result["next_action"]["kind"] == "no-action"
+    assert "missing-authority" in result["next_action"]["reason"]
 
 
 def test_work_read_context_preserves_rejection_through_snapshot(conn):
@@ -842,6 +846,10 @@ def test_maintenance_application_delegates_lifecycle_and_recovery_audit_only(
     )
     assert prepared["state"] == "prepared"
     assert prepared["duplicate"] is False
+    # The receipt's decision instant is stored, not added to a closed contract.
+    published = next(c for c in WORK_OPERATION_CONTRACTS if c.name == "work.maintenance.prepare")
+    assert set(prepared) == set(published.result_schema["properties"])
+    assert conn.execute("SELECT decided_at FROM maintenance_capability_receipt").fetchone()[0]
 
     # A later authority-clock observation does not change semantic replay.
     monkeypatch.setattr(
@@ -1146,7 +1154,9 @@ def test_click_next_work_and_application_handler_share_backend_semantics(
     db.create_work_item(conn, backlog_id, backlog_track, "Not direct next-work")
 
     app = _application(store=conn, backend=db)
-    payload = app.invoke("work.read.next-work", {}, _context())
+    context = _context()
+    context.identity.authorities = frozenset({"work:claim", "work:lifecycle"})
+    payload = app.invoke("work.read.next-work", {}, context)
     result = runner.invoke(cli, ["next-work", "--json"])
 
     assert result.exit_code == 0
@@ -2339,7 +2349,7 @@ def test_q4_export_catalog_is_closed_readonly_and_requires_effect_read():
                                  "intent_revision": 1, extra: "forged"}, contract.input_schema)
 
 
-@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.basis-v1"])
+@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.export-proposal-v4", "work.effect.basis-v1", "work.effect.basis-v2"])
 def test_q4_export_sqlite_routing_refuses_authority_and_missing_pg(tmp_path, operation):
     from sprintctl import effect_intent
     conn = db.get_connection(tmp_path / "q4.sqlite")
@@ -2365,7 +2375,7 @@ def test_q4_export_sqlite_routing_refuses_authority_and_missing_pg(tmp_path, ope
     conn.close()
 
 
-@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.basis-v1"])
+@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.export-proposal-v4", "work.effect.basis-v1", "work.effect.basis-v2"])
 def test_native_export_schemas_keep_closed_identical_requests_and_pg_only_routing(operation):
     contract = next(c for c in WORK_OPERATION_CONTRACTS if c.name == operation)
     assert contract.required_authority == "work.effect.get"
@@ -2389,7 +2399,9 @@ _ADDITIONAL_READ_HANDLERS = {
     "work.run.continuation-delta-v1": "_read_run_continuation_delta",
     "work.effect.export-proposal-v2": "_export_effect_proposal",
     "work.effect.export-proposal-v3": "_export_effect_proposal_v3",
+    "work.effect.export-proposal-v4": "_export_effect_proposal_v4",
     "work.effect.basis-v1": "_read_effect_basis",
+    "work.effect.basis-v2": "_read_effect_basis_v2",
     "work.effect.acceptance-snapshot-v1": "_read_effect_acceptance_snapshot",
     "work.effect.preview-v1": "_effect_preview",
     "work.effect.list-accepted-v1": "_effect_list_accepted",
@@ -2401,7 +2413,7 @@ _ADDITIONAL_READ_HANDLERS = {
 def test_repository_read_retry_classification_matches_the_owner_catalog():
     project_reads = {
         "work.project.context", "work.project.sprints", "work.project.items",
-        "work.project.next-work", "work.project.next-work-explain",
+        "work.project.next-work", "work.project.next-work-explain", "work.project.dep.list-v1",
     }
     assert {c.name for c in WORK_OPERATION_CONTRACTS
             if c.name.startswith("work.project.") and c.execution_semantics == "read"} == project_reads

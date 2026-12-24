@@ -350,6 +350,7 @@ def _write_import(
                 source_type=event.get("source_type", "system"),
                 work_item_id=new_item_id,
                 payload=prepared["payload"],
+                imported=True,
             )
 
     for source_id, packet in result_packets.items():

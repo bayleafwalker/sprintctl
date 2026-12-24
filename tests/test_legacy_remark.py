@@ -187,7 +187,7 @@ class TestMigration25:
 
         db.init_db(conn)
         db.init_db(conn)
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 25
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
         triggers = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")
         }

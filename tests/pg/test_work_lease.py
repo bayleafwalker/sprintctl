@@ -692,7 +692,7 @@ class TestTakeoverAndStaleCompletion:
         source = {**archive, "repo_id": destination}
         with psycopg.connect(_PG_URL, row_factory=dict_row) as conn:
             restored = pg.PgStore(
-                conn, destination, remote_schema_version=35,
+                conn, destination, remote_schema_version=38,
                 connection_factory=lambda: psycopg.connect(_PG_URL, row_factory=dict_row),
             )
             restore_meta = {"workspace_id": "destination-workspace", "actor": "destination-admin"}

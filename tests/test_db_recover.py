@@ -6,6 +6,7 @@ Postgres-backed round-trip test.
 """
 
 import json
+import sqlite3
 
 import pytest
 
@@ -335,6 +336,22 @@ class TestProvenance:
             "SELECT COUNT(*) AS n FROM recovery_record"
         ).fetchone()["n"] == 0
         assert conn.execute("SELECT COUNT(*) AS n FROM sprint").fetchone()["n"] == 0
+
+    def test_an_interruption_at_the_provenance_insert_leaves_no_rows_and_no_record(self, conn):
+        """The record is written last; losing it must also undo the data."""
+        conn.execute(
+            "CREATE TRIGGER interrupt_recovery BEFORE INSERT ON recovery_record "
+            "BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+        )
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            db.write_recovery_snapshot(
+                conn,
+                _snapshot(),
+                provenance={"recovered_at": "2026-07-24T00:00:00Z", "source_repo_id": "sprintctl"},
+            )
+        for table in ("recovery_record", "sprint", "track", "work_item", "event", "reservation", "claim_history"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
 
 
 class TestRecoverFromRemoteCLIGuards:

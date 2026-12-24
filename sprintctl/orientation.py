@@ -109,6 +109,7 @@ def next_action_command(action: dict[str, Any], *, served: bool | None = None) -
     item, blocker, reservation = (action.get(k) for k in ("item_id", "blocker_item_id", "reservation_id"))
     if kind in {"review-stale-reservation", "inspect-active-reservation"} and reservation:
         return f"sprintctl reservation show --id {reservation}"
+    blocker = action.get("blocker_ref") or blocker
     if kind in {"unblock-dependent-work", "resolve-blocker"} and blocker:
         return f"sprintctl item show --id {blocker}"
     if kind == "start-ready-item" and item:
@@ -202,8 +203,6 @@ def build_status(
     served = context.get("backend") == "served"
     candidates = [next_action_command(snapshot.get("next_action") or {}, served=served)]
     candidates += [row["command"] for row in needs if row.get("command")][:2]
-    if free:
-        candidates.append(reserve_command(free[0]["id"], served=served))
     if snapshot["summary"]["total"] == 0:
         candidates.append(f"sprintctl item add --sprint-id {snapshot['sprint']['id']} --track main --title \"...\"")
     nxt = list(dict.fromkeys(c for c in candidates if c))[:3]

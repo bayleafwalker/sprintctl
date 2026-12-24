@@ -102,9 +102,13 @@ SERVED_COMMAND_ROUTES: tuple[ServedRoute, ...] = (
     ServedRoute("item.ref.add", "work.item.ref.add"),
     ServedRoute("item.ref.list", "work.read.item"),
     ServedRoute("item.ref.remove", "work.item.ref.remove"),
-    ServedRoute("item.dep.add", "work.item.dep.add"),
-    ServedRoute("item.dep.list", "work.read.item"),
-    ServedRoute("item.dep.remove", "work.item.dep.remove"),
+    ServedRoute("item.dep.add", "work.item.dep.add", precondition="project_path is None"),
+    ServedRoute("item.dep.list", "work.read.item", precondition="project_path is None"),
+    ServedRoute("item.dep.remove", "work.item.dep.remove", precondition="project_path is None"),
+    # Not in the doctor probe: an authority on an older schema has none of these.
+    ServedRoute("item.dep.add.project", "work.project.dep.add-v1", precondition="project_path is not None"),
+    ServedRoute("item.dep.list.project", "work.project.dep.list-v1", precondition="project_path is not None"),
+    ServedRoute("item.dep.remove.project", "work.project.dep.remove-v1", precondition="project_path is not None"),
     ServedRoute("maintain.check", "work.maintain.check"),
     ServedRoute(
         "next-work",
@@ -115,6 +119,11 @@ SERVED_COMMAND_ROUTES: tuple[ServedRoute, ...] = (
         "next-work.explain",
         "work.read.next-work-explain",
         precondition="project_path is None and explain",
+    ),
+    ServedRoute(
+        "next-work.explain",
+        "work.project.next-work-explain",
+        precondition="project_path is not None and explain",
     ),
     ServedRoute(
         "next-work",
@@ -413,6 +422,8 @@ def _cli_path(route_path: str) -> str:
         return "authority evidence-sync"
     if route_path in {"authority.reserve-sync.resolve", "authority.reserve-sync.release"}:
         return "authority reserve-sync"
+    if route_path.startswith("item.dep."):
+        route_path = route_path.removesuffix(".project")
     return route_path.replace(".", " ")
 
 

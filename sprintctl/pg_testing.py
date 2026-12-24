@@ -72,6 +72,7 @@ REPO_TABLES = (
     "ingest_stream",
     "ingest_repo_cursor",
     "recovery_record",
+    "project_dep",
     "dep",
     "ref",
     # reservation cascades from work_item, but claim_history does not:
