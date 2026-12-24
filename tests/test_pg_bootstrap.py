@@ -88,6 +88,8 @@ class _SchemaCursor:
             return [(None,)]
         if "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname='work_evidence')" in self._query:
             return [(False,)]
+        if "FROM evidence_item WHERE kind='historical-source/v1'" in self._query:
+            return [(False,)]
         if "FROM pg_namespace WHERE nspname='work_evidence'" in self._query:
             return []
         # Schema 14 folds retired capability receipts; this fake holds none.
