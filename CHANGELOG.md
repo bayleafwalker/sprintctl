@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Reference and protocol docs, the state-protocol overlay and the dispatch manifest now describe advisory reservations throughout. The retired claim, heartbeat and proof instructions are gone from current docs, and the PostgreSQL compatibility reference states the shipped range (32 through 35).
-
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.
