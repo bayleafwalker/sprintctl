@@ -16,10 +16,10 @@ create, alter, or repair schema objects.
 work API as `sprintctl-work/v1`, reports the actual remote schema version, and
 reports the minimum and maximum versions this runtime supports.
 
-The current source tree accepts remote schema versions 32 through 35, subject
+The current source tree accepts remote schema versions 32 through 34, subject
 to the corresponding storage catalog checks. `MINIMUM_SCHEMA_VERSION` is 32,
-`MAXIMUM_SCHEMA_VERSION` is 35, and `remote-schema-version` in `pyproject.toml`
-is 35. Versions outside that range and incomplete required catalogs fail
+`MAXIMUM_SCHEMA_VERSION` is 34, and `remote-schema-version` in `pyproject.toml`
+is 34. Versions outside that range and incomplete required catalogs fail
 closed before a runtime command is served.
 
 Schema 32 adds recipient routing-consent binding storage. It requires an explicit
