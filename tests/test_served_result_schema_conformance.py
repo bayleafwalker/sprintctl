@@ -41,6 +41,7 @@ ARGUMENT_FREE_READS = (
     "work.read.items",
     "work.read.reservations",
     "work.identity.current",
+    "work.read.repositories",
     "work.public.list-v1",
 )
 

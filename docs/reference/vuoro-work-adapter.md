@@ -18,7 +18,7 @@ no migration or DDL.
 
 | Surface | Operations | Idempotency |
 | --- | --- | --- |
-| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions` | key forbidden |
+| Reads | `work.read.sprints`, `work.read.item`, `work.read.context`, `work.read.context-candidates`, `work.read.next-work`, `work.read.records`, `work.read.decisions`, `work.read.repositories` | key forbidden |
 | Item edit | `work.item.edit` | key forbidden; required `expected_revision` compare-and-swap |
 | Volatile item context | `work.read.item-projection`, `work.validate.item-status-mutation` | read-only, key forbidden; validation is advisory and owner CAS remains final |
 | Reservations | `work.read.reservations`, `work.read.reservation`, `work.reservation.reserve`, `work.reservation.touch`, `work.reservation.reassign`, `work.reservation.release` | reads forbid a key; writes require an envelope key, which does not deduplicate `reserve`: observe current state before retrying it |
@@ -612,6 +612,13 @@ actor, nested command actor and authenticated identity must match. A
 single-command invocation's basis revision and idempotency key must match the
 canonical record. Reservations carry no proof in either mode, and no
 operation accepts a client-supplied one.
+
+`work.read.repositories` returns the repositories that hold a sprint and that
+the authenticated identity is authorized for. The invocation itself is scoped to
+one authorized repository like every other read. An identity without
+per-repository authorization is refused, and the result gives no count or hint
+of repositories left out.
+
 `work.identity.current` returns only the authenticated work actor and
 repository scope. Served lifecycle clients use it before minting a durable
 command so a local OS username or operator-supplied label cannot create a
