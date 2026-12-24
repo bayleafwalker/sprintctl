@@ -82,7 +82,7 @@
   "implementation_anchors": [
     "sprintctl/evidence_evaluation.py",
     "sprintctl/pg.py::evaluate_evidence_snapshot",
-    "sprintctl/work_application.py::_evidence_evaluate",
+    "sprintctl/work_application.py:WorkApplication._evidence_evaluate",
     "tests/test_evidence_evaluation.py",
     "tests/pg/test_evidence_evaluation.py"
   ],
