@@ -1172,7 +1172,7 @@ class WorkApplication:
             self.store, sprint_id=sprint_id, track_name=track_name, status=status
         )}
 
-    def _read_context(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _read_context(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         """Return ContextContract v1 from one repeatable-read server snapshot.
 
         This intentionally returns the contract itself, with no transport
@@ -1182,6 +1182,7 @@ class WorkApplication:
         point in time instead of exposing a client-composed partial result.
         """
         now = datetime.now(timezone.utc)
+        authorities = getattr(context.identity, "authorities", None)
         snapshot = getattr(self.backend, "repeatable_read_snapshot", None)
         if callable(snapshot):
             # Never alter the service's shared connection: a prior invocation
@@ -1192,11 +1193,11 @@ class WorkApplication:
                     snapshot_store,
                     snapshot_app._resolve_sprint(arguments.get("sprint_id")),
                     now,
-                    backend=self.backend,
+                    backend=self.backend, authorities=authorities,
                 )
         return context_contract.build_context_contract(
             self.store, self._resolve_sprint(arguments.get("sprint_id")), now,
-            backend=self.backend,
+            backend=self.backend, authorities=authorities,
         )
 
     def _read_context_candidates(
@@ -1495,7 +1496,7 @@ class WorkApplication:
         )
         return {"repo_id": self.repo_id, **result}
 
-    def _read_handoff(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:
+    def _read_handoff(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         events_limit = _positive_int(arguments.get("events_limit"), "events_limit")
         if events_limit > 500:
             raise ApplicationRejection("invalid-arguments", "events_limit must be at most 500", 422)
@@ -1508,6 +1509,7 @@ class WorkApplication:
             return handoff.build_handoff_bundle(
                 store, sprint, events_limit, backend=self.backend,
                 version=__import__("sprintctl").__version__, git_context=git_context,
+                authorities=getattr(context.identity, "authorities", None),
             )
 
         snapshot = getattr(self.backend, "repeatable_read_snapshot", None)
@@ -1887,9 +1889,9 @@ class WorkApplication:
         return active
 
     def _read_next_work(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        return self.next_work(arguments.get("sprint_id"))
+        return self.next_work(arguments.get("sprint_id"), identity=context.identity)
 
     def _note_implicit_activity(
         self, operation: str, arguments: Mapping[str, Any], result: Mapping[str, Any]
@@ -4158,7 +4160,7 @@ class WorkApplication:
 
 
     def _read_next_work_explain(
-        self, arguments: dict[str, Any], _context: InvocationContext
+        self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
         """Return the complete, server-assembled next-work explain contract.
 
@@ -4167,21 +4169,36 @@ class WorkApplication:
         sequence of independently-versioned read calls.
         """
         sprint = self._resolve_sprint(arguments.get("sprint_id"))
+        return self.explain_next_work(sprint, identity=context.identity)
+
+    def explain_next_work(self, sprint: dict[str, Any], *, identity: Any) -> dict[str, Any]:
         return _next_work_explain_contract(
             self.backend, self.store, sprint, repo_id=self.repo_id,
             now=datetime.now(timezone.utc),
+            authorities=getattr(identity, "authorities", None),
         )
 
     def next_work(
-        self, sprint_id: Any = None, *, prefer_backlog: bool = False
+        self, sprint_id: Any = None, *, prefer_backlog: bool = False, identity: Any = None
     ) -> dict[str, Any]:
         sprint = self._resolve_sprint(sprint_id, prefer_backlog=prefer_backlog)
-        ready = self.backend.get_ready_items(self.store, sprint["id"])
+        authorities = getattr(identity, "authorities", None)
+        ready = _dispatchcore.assess(
+            self.backend, self.store, self.backend.get_ready_items(self.store, sprint["id"]),
+            authorities=authorities,
+        )
         graph_ready = bool(ready)
+        shown = ("id", "title", "unresolved_remote_blockers", *_dispatchcore.ASSESSMENT_FIELDS)
         remote = [
-            {key: row[key] for key in ("id", "title", "unresolved_remote_blockers")}
-            for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
-            if "unresolved_remote_blockers" in row
+            {key: row[key] for key in shown}
+            for row in _dispatchcore.assess(
+                self.backend, self.store,
+                [
+                    row for row in _dependency_waiting_items(self.backend, self.store, sprint["id"])
+                    if "unresolved_remote_blockers" in row
+                ],
+                authorities=authorities,
+            )
         ]
         return {
             **({"waiting_on_other_repositories": remote} if remote else {}),

@@ -2953,7 +2953,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         _object_schema({"sprint_id": {"type": ["integer", "null"], "minimum": 1}}),
         _result_schema(
             ("contract_version", "project_id", "project", "ready_items", "repositories", "graph_ready", "dispatch_admissible", "dispatch_reason", "explanation"),
-            {"contract_version": {"const": "project-1"}, "project_id": {"type": "string"}, "project": {"type": "object"}, "ready_items": {"type": "array"}, "repositories": {"type": "array"}, "graph_ready": {"type": "boolean"}, "dispatch_admissible": {"enum": ["admissible", "inadmissible", "unknown"]}, "dispatch_reason": {"type": "string"}, "explanation": {"type": "object"}},
+            {"contract_version": {"const": "project-1"}, "project_id": {"type": "string"}, "project": {"type": "object"}, "ready_items": {"type": "array"}, "repositories": {"type": "array"}, "graph_ready": {"type": "boolean"}, "dispatch_admissible": {"enum": ["admissible", "inadmissible", "unknown"]}, "dispatch_reason": {"type": "string"}, "summary": {"type": "object"}, "explanation": {"type": "object"}},
         ),
         "work:project-read", "read", "not-allowed",
     ),

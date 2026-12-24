@@ -602,6 +602,15 @@ def project_next_work(
     )
 
 
+def project_next_work_explain(
+    served_profile: ServedProfile, *, sprint_id: int | None = None
+) -> dict[str, Any]:
+    """Invoke ``work.project.next-work-explain`` (``sprintctl next-work --project --explain``)."""
+    return asyncio.run(
+        _invoke_operation(served_profile, "work.project.next-work-explain", {"sprint_id": sprint_id})
+    )
+
+
 def project_dep_add(served_profile: ServedProfile, *, blocker: str, blocked: str) -> dict[str, Any]:
     """Record that ``blocker`` must finish before ``blocked`` (both ``repo#id``)."""
     return _project_dep_write(
@@ -918,6 +927,7 @@ __all__ = [
     "project_dep_remove",
     "project_deps",
     "project_next_work",
+    "project_next_work_explain",
     "project_items",
     "project_context",
     "project_sprints",

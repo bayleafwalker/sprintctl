@@ -304,6 +304,8 @@ def waiting_items(
                 "stopped_by": stopped_by,
                 "stop_reason": _stop_reason(unresolved, stopped_by),
             }
+            if any(is_abandoned(b) for b in local):
+                row["unresolved_blocker_resolutions"] = [b.get("blocker_resolution") for b in local]
             if remote:
                 row["unresolved_remote_blockers"] = [remote_blocker_view(b) for b in remote]
                 row["stopped_by_remote"] = [

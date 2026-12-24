@@ -644,7 +644,9 @@ def test_work_read_context_returns_the_exact_frozen_v1_contract(conn, active_spr
     assert result["contract_version"] == "1"
     assert result["sprint"]["id"] == active_sprint["id"]
     assert result["summary"]["ready"] == 1
-    assert result["next_action"]["kind"] == "start-ready-item"
+    # This identity has no authority to start work.
+    assert result["next_action"]["kind"] == "no-action"
+    assert "missing-authority" in result["next_action"]["reason"]
 
 
 def test_work_read_context_preserves_rejection_through_snapshot(conn):
@@ -1152,7 +1154,9 @@ def test_click_next_work_and_application_handler_share_backend_semantics(
     db.create_work_item(conn, backlog_id, backlog_track, "Not direct next-work")
 
     app = _application(store=conn, backend=db)
-    payload = app.invoke("work.read.next-work", {}, _context())
+    context = _context()
+    context.identity.authorities = frozenset({"work:claim", "work:lifecycle"})
+    payload = app.invoke("work.read.next-work", {}, context)
     result = runner.invoke(cli, ["next-work", "--json"])
 
     assert result.exit_code == 0

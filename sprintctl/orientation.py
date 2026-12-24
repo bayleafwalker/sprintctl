@@ -203,8 +203,6 @@ def build_status(
     served = context.get("backend") == "served"
     candidates = [next_action_command(snapshot.get("next_action") or {}, served=served)]
     candidates += [row["command"] for row in needs if row.get("command")][:2]
-    if free:
-        candidates.append(reserve_command(free[0]["id"], served=served))
     if snapshot["summary"]["total"] == 0:
         candidates.append(f"sprintctl item add --sprint-id {snapshot['sprint']['id']} --track main --title \"...\"")
     nxt = list(dict.fromkeys(c for c in candidates if c))[:3]
