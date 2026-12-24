@@ -88,9 +88,9 @@ An item can wait on an item of another member repository. This needs the served
 PostgreSQL authority on schema 37 or later:
 
 ```bash
-sprintctl item dep add --project --id agentops#7 --blocks-item-id appservice#42
-sprintctl item dep list --project --id appservice#42
-sprintctl item dep remove --project --id appservice#42 --dep-id 9
+sprintctl item dep add --project --id agentops#7 --blocks-item-id outctl#42
+sprintctl item dep list --project --id outctl#42
+sprintctl item dep remove --project --id outctl#42 --dep-id 9
 ```
 
 The waiting item is held by the same rule as for a blocker in its own
