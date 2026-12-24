@@ -54,8 +54,12 @@ obtains only schema USAGE and execute on the exact two entrypoints below.
 The owner catalog probe checks exact normal role boundary and participating
 storage, constraints, indexes, SQL function definitions and triggers,
 without reading material. PostgreSQL 16.16 observed catalog fingerprint:
-`d9cd70203d402194ca9cdcbdfd678093915483d329e69d9c4ac2d9e94d11eeb8`.
-No ad-hoc repair of missing/altered historical storage at runtime. The
+`e765f92fc15ea4ee69881ffb875d9e5b2feb96cbc753dd77d8370ac604c03394`.
+Every function names `pg_temp` last in its `search_path`, so a caller's
+temporary types cannot shadow the built-in ones. The text output of
+`remote-schema check` and `migrate` ends with
+`historical_import_storage=installed`, `not-installed`, `altered` or
+`missing`. No ad-hoc repair of missing/altered historical storage at runtime. The
 existing schema26 approval catalog still fingerprints every original
 trigger; only the exact added schema36 run guard is accounted for by
 the separate historical fingerprint at schema36. Complete composed

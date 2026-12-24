@@ -38,6 +38,14 @@ def _remote_schema_store(pg_url: str | None):
         ) from exc
 
 
+def _historical_storage_text(handshake) -> str:
+    """Optional storage must be visibly present or absent, never assumed."""
+    from ..historical_import_schema import storage_state
+
+    state = storage_state(handshake.get("capabilities", {}).get("historical_import_storage"))
+    return "" if state is None else f" historical_import_storage={state}"
+
+
 @remote_schema.command("check")
 @click.option("--url", "pg_url", default=None, help="Postgres URL (default: $SPRINTCTL_URL)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the compatibility handshake as JSON")
@@ -59,6 +67,7 @@ def remote_schema_check_cmd(pg_url: str | None, as_json: bool) -> None:
             f"work_api={handshake['work_api_version']} "
             f"remote_schema={actual if actual is not None else 'missing'} "
             f"compatible={'yes' if handshake['compatible'] else 'no'}"
+            f"{_historical_storage_text(handshake)}"
         )
     if not handshake["compatible"]:
         raise click.exceptions.Exit(1)
@@ -84,6 +93,7 @@ def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool, target_version:
         click.echo(
             f"remote schema {result['from_version']} -> {result['to_version']}; "
             f"applied={versions or 'none'}"
+            f"{_historical_storage_text(result['compatibility'])}"
         )
         refolded = result.get("capability_receipts_refolded")
         if refolded is not None:

@@ -42,7 +42,7 @@ FUNCTIONS = (
     "historical_import_receipt",
 )
 EXPECTED_CATALOG_FINGERPRINT = (
-    "d9cd70203d402194ca9cdcbdfd678093915483d329e69d9c4ac2d9e94d11eeb8"
+    "e765f92fc15ea4ee69881ffb875d9e5b2feb96cbc753dd77d8370ac604c03394"
 )
 
 
@@ -135,7 +135,16 @@ def _installed_marker(cur) -> bool:
     ) == [[INSTALLED_MARKER]]
 
 
-def install_if_provisioned(cur: Any) -> bool:
+def _orphaned_rows(cur) -> bool:
+    """Imported evidence outlives the store when a restore dropped both store and marker."""
+    return _rows(
+        cur,
+        "SELECT EXISTS(SELECT 1 FROM evidence_item "
+        "WHERE kind='historical-source/v1' AND collector='historical-import')",
+    ) == [[True]]
+
+
+def install_if_provisioned(cur: Any, *, already_at_36: bool = False) -> bool:
     """Install the store when this deployment asks for it; return whether it did.
 
     Either role coordinate or an existing namespace is a request, and every
@@ -148,6 +157,10 @@ def install_if_provisioned(cur: Any) -> bool:
     if not (
         namespace or os.environ.get(IMPORT_ROLE_ENV) or os.environ.get(RUNTIME_ROLE_ENV)
     ):
+        _need(
+            not (already_at_36 and _orphaned_rows(cur)),
+            "imported historical evidence exists without its storage; restore it from backup",
+        )
         return False
     state = inspect_catalog(cur)
     if state["available"] and state["complete"]:
@@ -320,6 +333,15 @@ def _catalog_content(cur) -> dict:
     return {key: _rows(cur, q) for key, q in queries.items()}
 
 
+def storage_state(storage: dict | None) -> str | None:
+    """One word for an operator; None below schema 36."""
+    if storage is None:
+        return None
+    if storage["available"]:
+        return "installed" if storage["complete"] else "altered"
+    return "not-installed" if storage["complete"] else "missing"
+
+
 def _absent(cur) -> dict:
     """No store: fine unless this database once had it."""
     return {
@@ -414,6 +436,9 @@ def inspect_catalog(cur: Any) -> dict:
     }
 
 
+# pg_temp must stay named, and last, in every function's search_path. When it is
+# not named PostgreSQL searches it first for types, so a caller could shadow
+# "jsonb" with a temporary domain and run its own code as the function owner.
 DDL = r"""
 CREATE TABLE work_evidence.import_policy (
   singleton boolean PRIMARY KEY CHECK(singleton),
@@ -486,7 +511,7 @@ CREATE TABLE work_evidence.historical_receipt (
   FOREIGN KEY(repo_id,run_id,item_id) REFERENCES work.evidence_item(repo_id,run_id,item_id) ON DELETE RESTRICT
 );
 CREATE FUNCTION work_evidence.append_only() RETURNS trigger
-LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 BEGIN RAISE EXCEPTION 'historical evidence is append-only' USING ERRCODE='23514'; END $$;
 CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON work_evidence.import_policy FOR EACH ROW EXECUTE FUNCTION work_evidence.append_only();
 CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON work_evidence.import_policy FOR EACH STATEMENT EXECUTE FUNCTION work_evidence.append_only();
@@ -504,7 +529,7 @@ CREATE TRIGGER immutable_row BEFORE UPDATE OR DELETE ON work_evidence.historical
 CREATE TRIGGER immutable_truncate BEFORE TRUNCATE ON work_evidence.historical_receipt FOR EACH STATEMENT EXECUTE FUNCTION work_evidence.append_only();
 
 CREATE FUNCTION work_evidence.guard_work_evidence() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE m work_evidence.historical_manifest%ROWTYPE;
 BEGIN
   IF TG_OP='TRUNCATE' THEN
@@ -539,7 +564,7 @@ CREATE TRIGGER sprintctl_historical_guard_truncate BEFORE TRUNCATE ON work.evide
  FOR EACH STATEMENT EXECUTE FUNCTION work_evidence.guard_work_evidence();
 
 CREATE FUNCTION work_evidence.guard_work_run() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
   IF EXISTS(SELECT 1 FROM work_evidence.historical_manifest WHERE repo_id=OLD.repo_id AND run_id=OLD.run_id) THEN
     RAISE EXCEPTION 'historical import run is immutable' USING ERRCODE='23514';
@@ -551,7 +576,7 @@ CREATE TRIGGER sprintctl_historical_run_guard BEFORE UPDATE OR DELETE ON work.ru
  FOR EACH ROW EXECUTE FUNCTION work_evidence.guard_work_run();
 
 CREATE FUNCTION work_evidence.approve_historical_manifest(p_bytes bytea,p_sha text) RETURNS jsonb
-LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE j json; m jsonb; e jsonb; original json; n integer; i integer:=0; at_time timestamptz;
         expiry timestamptz; policy work_evidence.import_policy%ROWTYPE; old work_evidence.historical_manifest%ROWTYPE;
         r work.run%ROWTYPE;
@@ -615,7 +640,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION work_evidence.close_historical_manifest(p_sha text,p_reason text) RETURNS jsonb
-LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
 DECLARE c work_evidence.historical_manifest_close%ROWTYPE;
 BEGIN
   IF session_user<>current_user THEN RAISE EXCEPTION 'owner administration requires direct migration identity' USING ERRCODE='42501'; END IF;
@@ -634,7 +659,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION work_evidence.historical_import_receipt(p_sha text,p_ordinal integer) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE receipt_value jsonb;
 BEGIN
   IF NOT EXISTS(SELECT 1 FROM work_evidence.historical_manifest WHERE manifest_sha256=p_sha AND importer_role=session_user) THEN
@@ -645,7 +670,7 @@ BEGIN
 END $$;
 
 CREATE FUNCTION work_evidence.import_historical_material(p_sha text,p_ordinal integer,p_digest text,p_material bytea) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE m work_evidence.historical_manifest%ROWTYPE; expected work_evidence.historical_expected%ROWTYPE;
         stored work_evidence.historical_receipt%ROWTYPE; identity_row work_evidence.historical_identity%ROWTYPE;
         previous work_evidence.historical_receipt%ROWTYPE; tail work.evidence_item%ROWTYPE;
