@@ -76,6 +76,12 @@ SERVED_COMMAND_ROUTES: tuple[ServedRoute, ...] = (
     ),
     ServedRoute("handoff", "work.read.handoff"),
     ServedRoute("handoff.record", "work.handoff.record", notes="Internal post-output recording step for `handoff`."),
+    # `handoff --mode review` composes existing reads and records nothing.
+    ServedRoute("handoff.review.sprint", "work.read.sprint", precondition="mode == 'review'"),
+    ServedRoute("handoff.review.items", "work.read.items", precondition="mode == 'review'"),
+    ServedRoute("handoff.review.item", "work.read.item", precondition="mode == 'review'"),
+    ServedRoute("handoff.review.decisions", "work.read.item-decisions", precondition="mode == 'review'"),
+    ServedRoute("handoff.review.release", "work.read.release", precondition="mode == 'review'"),
     ServedRoute(
         "sprint.list",
         "work.read.sprints",
@@ -199,6 +205,7 @@ SERVED_COMMAND_ROUTES: tuple[ServedRoute, ...] = (
     ),
     ServedRoute("run.diagnose", "work.run.continuation-delta-v1"),
     ServedRoute("effect.explain", "work.effect.acceptance-snapshot-v1"),
+    ServedRoute("repo.list", "work.read.repositories"),
 )
 
 
@@ -312,7 +319,7 @@ SERVED_COMMAND_DISPOSITIONS: dict[str, ServedDisposition] = {
     "remote-schema stage-maintenance-bridge": "unavailable",
     "migrate-to-remote": "unavailable",
     "remote-backfill": "unavailable",
-    "repo list": "unavailable",
+    "repo list": "catalog",
     "agent register": "catalog",
     "agent observe": "catalog",
     "agent retire": "catalog",

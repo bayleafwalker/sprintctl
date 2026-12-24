@@ -24,6 +24,8 @@ store.  `Unavailable` likewise never opens a store: it exits with the stable
 | `item impact` | Served | One `work.read.item` per item in the bounded scope, and `work.read.item-decisions` for items declaring `--assumption`. |
 | `item decide` | Served | `work.decision.record`, keyed by the request idempotency key; the actor is the authenticated identity. `item show` reads the terminal decision through `work.read.item-decisions`. |
 | `handoff` | Served | `work.read.handoff` builds the tracker snapshot; after local artifact output, `work.handoff.record` appends the authenticated tracker record. An unconfirmed record exits nonzero without discarding the artifact. |
+| `handoff --mode review` | Served | `work.read.sprint` and `work.read.items` (done), then per item `work.read.item` and `work.read.item-decisions`, then `work.read.release` per named release. Separate reads, not one snapshot; nothing is recorded. |
+| `repo list` | Served | `work.read.repositories`: stored repositories the authenticated identity is authorized for. It neither lists nor counts others. |
 
 `reservation list` and `reservation show` are served-catalog-aware reads. They
 return visible reservation state (no secrets) and are the primary way to find

@@ -27,6 +27,7 @@ import uuid
 from functools import partial
 from typing import Any
 
+from . import debug_diagnostics as _debug_diagnostics
 from . import reservation as _reservation
 from .backend import ServedProfile
 from .served_routes import doctor_probe_command_paths, doctor_probe_operations
@@ -90,7 +91,43 @@ async def _invoke_operation(
               _client(served_profile, credential_resolver=_credential_resolver))
     async with client:
         await client.handshake()
-        return await client.invoke(operation, arguments, **kwargs)
+        return await _debug_diagnostics.observe_invoke(client, operation, arguments, **kwargs)
+
+
+_ABSENT_RECORD_CODES = frozenset({"item-not-found", "release-not-found", "sprint-not-found"})
+
+
+async def _invoke_reads(
+    served_profile: ServedProfile, calls: list[tuple[str, dict[str, Any]]], *, repo_id: str
+) -> list[dict[str, Any] | None]:
+    results: list[dict[str, Any] | None] = []
+    async with _client(served_profile) as client:
+        await client.handshake()
+        for operation, arguments in calls:
+            try:
+                results.append(await _debug_diagnostics.observe_invoke(
+                    client, operation, arguments, repo_id=repo_id))
+            except Exception as exc:  # the client's rejection type needs the served extra
+                if getattr(exc, "code", None) not in _ABSENT_RECORD_CODES:
+                    raise
+                results.append(None)
+    return results
+
+
+def read_many(
+    served_profile: ServedProfile, calls: list[tuple[str, dict[str, Any]]], *, repo_id: str
+) -> list[dict[str, Any] | None]:
+    """Run several ``work.read.*`` operations over one client, in order.
+
+    The exception to one operation per call, for a command that composes a
+    report from per-item reads. The reads are not one snapshot. A record the
+    owner does not have is None; every other failure propagates.
+    """
+    if any(not operation.startswith("work.read.") for operation, _ in calls):
+        raise ValueError("read_many runs work.read.* operations only")
+    if not calls:
+        return []
+    return asyncio.run(_invoke_reads(served_profile, calls, repo_id=repo_id))
 
 
 def _with_session_attribution(operation: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -328,6 +365,13 @@ def read_items(served_profile: ServedProfile, *, repo_id: str, sprint_id: int | 
     return asyncio.run(_invoke_operation(served_profile, "work.read.items", {
         "sprint_id": sprint_id, "track_name": track_name, "status": status,
     }, repo_id=repo_id))
+
+
+def read_repositories(served_profile: ServedProfile, *, repo_id: str) -> dict[str, Any]:
+    """Invoke ``work.read.repositories`` (``sprintctl repo list``)."""
+    return asyncio.run(
+        _invoke_operation(served_profile, "work.read.repositories", {}, repo_id=repo_id)
+    )
 
 
 def read_context(
@@ -941,7 +985,9 @@ __all__ = [
     "identity_current",
     "read_context",
     "read_handoff",
+    "read_many",
     "read_next_work",
+    "read_repositories",
     "read_sprint",
     "read_sprints",
     "sprint_create",
