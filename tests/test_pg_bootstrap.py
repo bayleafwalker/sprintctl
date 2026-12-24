@@ -133,7 +133,12 @@ class _SchemaCursor:
             return None  # This empty fake has no pre-existing binding columns.
         if "AS catalog_fingerprint" in self._query:
             if self._conn.maintenance_relations == 4 and self._conn.maintenance_triggers == 2:
-                fingerprint = pg_migrations.MAINTENANCE_CATALOG_FINGERPRINT
+                fingerprint = (
+                    pg_migrations.MAINTENANCE_CATALOG_FINGERPRINT
+                    if self._conn.version is not None
+                    and self._conn.version >= pg_migrations.MAINTENANCE_DECISION_INSTANT_SCHEMA_VERSION
+                    else pg_migrations.PRE_DECISION_INSTANT_MAINTENANCE_CATALOG_FINGERPRINT
+                )
             elif self._conn.maintenance_relations == 3 and self._conn.maintenance_triggers == 2:
                 fingerprint = pg_migrations.LEGACY_SCHEMA6_MAINTENANCE_CATALOG_FINGERPRINT
             else:

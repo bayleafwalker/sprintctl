@@ -50,7 +50,17 @@ time after acquiring its writer transaction/lock and checking exact replay.
 At or after `expires_at`, it rejects without creating a capability, receipt,
 or resource binding. Supplied `at` remains audit data and cannot admit an
 expired envelope or reject an otherwise valid one. Exact replay still returns
-the original result even after the window closes. A stale revision, wrong
+the original result even after the window closes.
+
+Each receipt has two times. `created_at` is the supplied audit time.
+`decided_at` is the database instant that decided admissibility, exactly as it
+was compared with the window. Exact replay returns the original `decided_at`.
+Receipts written before this field existed, or on a PostgreSQL schema without
+it, have none: their decision instant is unknown, and `created_at` is not a
+substitute. The served operations do not return `decided_at`; their result
+contracts are unchanged.
+
+A stale revision, wrong
 plan/step/command, missing receipt,
 late JIT binding, active reservation, invalid transition, or expired window
 has no requested authority effect. SQLite uses `BEGIN IMMEDIATE`; PostgreSQL

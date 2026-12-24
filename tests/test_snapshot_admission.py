@@ -55,11 +55,11 @@ def test_snapshot_admission_spans_open_transaction_close_and_nested_scope(monkey
         return Connection(events)
 
     owner = object()
-    store = pg.PgStore(owner, "repo-a", "authority", connect, 35, admit)
+    store = pg.PgStore(owner, "repo-a", "authority", connect, 38, admit)
     with pg.repeatable_read_snapshot(store) as snapshot:
         assert snapshot.repo_id == store.repo_id
         assert snapshot.authority_repo_uuid == store.authority_repo_uuid
-        assert snapshot.remote_schema_version == 35
+        assert snapshot.remote_schema_version == 38
         assert snapshot.connection_factory is connect
         assert snapshot.snapshot_admission is admit
         with pg.repeatable_read_snapshot(snapshot) as nested:
