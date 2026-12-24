@@ -70,13 +70,13 @@
     "artifact-validator"
   ],
   "implementation_anchors": [
-    "sprintctl/application.py:WorkApplication.invoke",
-    "sprintctl/application.py:WorkApplication._replace_admin_shutdown_connection",
-    "sprintctl/application.py:WorkApplication.served_runtime_ready",
+    "sprintctl/work_application.py:WorkApplication.invoke",
+    "sprintctl/work_application.py:WorkApplication._replace_runtime_connection",
+    "sprintctl/work_application.py:WorkApplication.served_runtime_ready",
     "tests/test_work_application.py:test_admin_shutdown_reconnects_a_read_once_and_reuses_the_fresh_connection",
-    "tests/test_work_application.py:test_admin_shutdown_never_retries_a_non_idempotent_mutation",
-    "tests/test_work_application_pg.py:test_admin_shutdown_reconnects_a_served_read_after_real_backend_termination",
-    "tests/test_work_application_pg.py:test_second_admin_shutdown_keeps_served_runtime_not_ready_until_later_recovery"
+    "tests/test_work_application.py:test_admin_shutdown_retry_requires_an_explicit_idempotency_key_for_writes", "tests/pg/test_runtime_recovery.py:test_a_mutation_after_termination_is_unknown_and_the_next_request_recovers",
+    "tests/pg/test_runtime_recovery.py:test_a_read_after_termination_reconnects_and_is_replayed",
+    "tests/pg/test_runtime_recovery.py:test_a_second_termination_during_the_replay_is_unavailable_until_recovery"
   ],
   "expansions": ["stateful-test", "fault-scenario", "backend-parity"]
 }

@@ -412,6 +412,7 @@ def test_historical_replay_rechecks_gateway_expiry_after_request_lock_wait(case)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         with store.conn.cursor() as cur:
+            cur.execute("SELECT pg_stat_clear_snapshot()")  # query text is cached per transaction
             cur.execute("SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s",
                         (application_name,))
             activity = cur.fetchone()
@@ -867,6 +868,7 @@ def test_authority_read_age_is_rechecked_after_waiting_on_jti_uniqueness(case):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with store.conn.cursor() as cur:
+                cur.execute("SELECT pg_stat_clear_snapshot()")  # query text is cached per transaction
                 cur.execute("SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s",
                             (app_name,))
                 activity = cur.fetchone()
@@ -1157,6 +1159,7 @@ def test_private_lookup_rechecks_freshness_after_waiting_for_request_lock(case):
         assert started.wait(5)
         while time.monotonic() < deadline:
             with store.conn.cursor() as cur:
+                cur.execute('SELECT pg_stat_clear_snapshot()')  # query text is cached per transaction
                 cur.execute('SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s',
                             (application_name,))
                 activity = cur.fetchone()
@@ -1238,6 +1241,7 @@ def test_private_adapter_rechecks_gateway_expiry_after_owner_lock_wait(case, tmp
         assert started.wait(5)
         while time.monotonic() < deadline:
             with store.conn.cursor() as cur:
+                cur.execute('SELECT pg_stat_clear_snapshot()')  # query text is cached per transaction
                 cur.execute('SELECT wait_event_type,query FROM pg_stat_activity WHERE application_name=%s',
                             (application_name,))
                 activity = cur.fetchone()
