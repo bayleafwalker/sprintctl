@@ -16,9 +16,9 @@ owned by the same actual Work migration principal owning `work`. The
 dedicated importer principal is NOLOGIN by default, NOINHERIT, NOSUPERUSER,
 NOCREATEDB, NOCREATEROLE, NOREPLICATION and NOBYPASSRLS, with no outgoing
 memberships or Work/Audit usage/table rights. Controlled incoming
-deployment-owner administration is not importer authority. Shared role
-coordinate: `vuoro_work_evidence_import`. Cloud uses the per-tenant
-Work purpose `evidence_import`, separate from runtime purposes/DSNs.
+deployment-owner administration is not importer authority. The importer
+role and its connection must be separate from the runtime's; its name is
+the deployment's choice.
 The owner migrator receives role coordinates
 `SPRINTCTL_WORK_EVIDENCE_IMPORT_ROLE` and `SPRINTCTL_WORK_RUNTIME_ROLE`.
 Both are names, not credentials. The normal runtime receives neither
@@ -38,9 +38,8 @@ lost storage is refused rather than recreated empty. No target downgrade is
 permitted. Runtime schema range is
 32–36; installed storage requires its exact read-only structure/ownership/ACL
 fingerprint. Source code does not mutate a deployed schema automatically.
-The candidate owner release, service composition and Cloud schema
-coordinate must be released/qualified separately before migration jobs
-can use 36. Existing released schema35 runtimes refuse 36.
+The release and every service that embeds it must be qualified separately
+before migration jobs can use 36. Existing released schema35 runtimes refuse 36.
 
 Migration refuses a foreign/prepopulated namespace, unexpected namespace
 ACL/metadata, invalid role attributes/effective privilege or existing
@@ -54,8 +53,12 @@ obtains only schema USAGE and execute on the exact two entrypoints below.
 The owner catalog probe checks exact normal role boundary and participating
 storage, constraints, indexes, SQL function definitions and triggers,
 without reading material. PostgreSQL 16.16 observed catalog fingerprint:
-`d9cd70203d402194ca9cdcbdfd678093915483d329e69d9c4ac2d9e94d11eeb8`.
-No ad-hoc repair of missing/altered historical storage at runtime. The
+`e765f92fc15ea4ee69881ffb875d9e5b2feb96cbc753dd77d8370ac604c03394`.
+Every function names `pg_temp` last in its `search_path`, so a caller's
+temporary types cannot shadow the built-in ones. The text output of
+`remote-schema check` and `migrate` ends with
+`historical_import_storage=installed`, `not-installed`, `altered` or
+`missing`. No ad-hoc repair of missing/altered historical storage at runtime. The
 existing schema26 approval catalog still fingerprints every original
 trigger; only the exact added schema36 run guard is accounted for by
 the separate historical fingerprint at schema36. Complete composed
@@ -146,13 +149,12 @@ admission. It never writes terminal/effect authority.
 
 All private material/manifest/closure/source identities and exact receipts
 must survive a qualified owner-controlled database backup/restore with
-the existing Work run-chain references and original tenant role
-coordinates. A different-role/different-tenant restore is not qualified
+the existing Work run-chain references and original role
+coordinates. A restore under different roles is not qualified
 by this slice and must not silently relabel prior importer identities. Ordinary portable Work task-graph
-archive is not that full database backup. The separate Cloud/Appservice
-owner must preserve isolated namespace/owner/grants, include it in
-retirement dump/catalog verification, and restore importer NOLOGIN with
-no usable runtime secret. Before any future importer activation, close
+archive is not that full database backup. A deployment owner must preserve
+the isolated namespace, owner and grants, include them in its dump
+verification, and restore the importer as NOLOGIN without a usable secret. Before any future importer activation, close
 outstanding restored approvals under explicit owner administration
 (including those not yet expired); preserve closure as additional
 immutable history, never silently rewrite prior approval. A later

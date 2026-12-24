@@ -17,6 +17,9 @@ class _Connection:
     def close(self):
         self.closed = True
 
+    def rollback(self):
+        pass
+
 
 def _remote_repo(tmp_path, monkeypatch):
     marker_dir = tmp_path / ".sprintctl"
@@ -143,3 +146,44 @@ def test_remote_schema_migrate_explicit_predecessor_target(tmp_path, monkeypatch
     assert result.exit_code == 0, result.output
     assert targets == [35] and json.loads(result.output)["to_version"] == 35
     assert conn.closed is True
+
+
+@pytest.mark.parametrize(
+    ("storage", "shown"),
+    [
+        (None, None),
+        ({"available": True, "complete": True}, "installed"),
+        ({"available": True, "complete": False}, "altered"),
+        ({"available": False, "complete": True}, "not-installed"),
+        ({"available": False, "complete": False}, "missing"),
+    ],
+)
+def test_remote_schema_text_states_whether_historical_storage_is_installed(
+    tmp_path, monkeypatch, runner, storage, shown
+):
+    _remote_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        pg, "get_connection",
+        lambda _url: pg.PgStore(conn=_Connection(), repo_id=tmp_path.name),
+    )
+    handshake = {
+        "work_api_version": "v1",
+        "remote_schema": {"actual": 36},
+        "compatible": True,
+        "capabilities": {} if storage is None else {"historical_import_storage": storage},
+    }
+    monkeypatch.setattr(pg_migrations, "compatibility_handshake", lambda _store: handshake)
+    monkeypatch.setattr(
+        pg_migrations, "migrate_schema",
+        lambda _store, target_version=None: {
+            "from_version": 35, "to_version": 36, "applied_versions": [36],
+            "compatibility": handshake,
+        },
+    )
+    for command in ("check", "migrate"):
+        result = runner.invoke(cli, ["remote-schema", command])
+        assert result.exit_code == 0, result.output
+        if shown is None:
+            assert "historical_import_storage" not in result.output
+        else:
+            assert f"historical_import_storage={shown}\n" in result.output
