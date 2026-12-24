@@ -770,9 +770,7 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
 
                 # Also runs above 36: a deployment may provision historical
                 # import long after its ledger passed this version.
-                installed = historical.install_if_provisioned(
-                    cur, already_at_36=state.version >= 36
-                )
+                installed = historical.install_if_provisioned(cur)
                 if state.version < 36:
                     cur.execute("UPDATE schema_version SET version = %s", (36,))
                     applied.append(36)

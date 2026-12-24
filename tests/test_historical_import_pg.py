@@ -553,7 +553,7 @@ def test_manifest_owned_transaction_chain_replay_and_runtime_denials(estate):
     ):
         sql, params = insert_to(target, kind, ref)
         deny(estate, "runtime", sql, params, "42501")
-    # Cloud reprovision's ordinary Work grants do not touch the isolated schema.
+    # Granting the ordinary Work tables again does not touch the isolated schema.
     with connect("migration") as conn:
         from psycopg import sql
 
@@ -1417,6 +1417,9 @@ def test_imported_rows_without_storage_or_marker_refuse_migration(estate, monkey
     with connect("migration") as conn:
         conn.execute("DROP SCHEMA work_evidence CASCADE")
         conn.execute("COMMENT ON TABLE work.evidence_item IS NULL")
+    with connect("runtime") as conn:
+        h = pg_migrations.compatibility_handshake(pg.PgStore(conn, "fixture-target"))
+    assert not h["compatible"] and h["reason"] == "historical-import-storage-missing"
     monkeypatch.delenv(schema.IMPORT_ROLE_ENV)
     monkeypatch.delenv(schema.RUNTIME_ROLE_ENV)
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="without its storage"):
@@ -1424,17 +1427,19 @@ def test_imported_rows_without_storage_or_marker_refuse_migration(estate, monkey
 
 
 def _unsafe_definer_functions(conn):
-    """Functions that run as their owner without naming pg_temp last in search_path."""
+    """Functions that run as their owner with any but the one reviewed search_path.
+
+    An exact match, because pg_temp may also be listed twice, or hide inside a
+    single quoted name. Extend the match deliberately if a function needs more.
+    """
     unsafe = {}
     for row in conn.execute(
         "SELECT n.nspname||'.'||p.proname AS name,p.proconfig FROM pg_proc p "
         "JOIN pg_namespace n ON n.oid=p.pronamespace "
         "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')"
     ):
-        paths = [
-            v.partition("=")[2] for v in row["proconfig"] or () if v.startswith("search_path=")
-        ]
-        if not paths or paths[0].split(",")[-1].strip().strip('"') != "pg_temp":
+        paths = [v for v in row["proconfig"] or () if v.startswith("search_path=")]
+        if paths != ["search_path=pg_catalog, pg_temp"]:
             unsafe[row["name"]] = paths
     return unsafe
 
@@ -1450,11 +1455,36 @@ def test_no_definer_function_in_any_schema_has_an_unsafe_search_path(estate):
         ).fetchone()["n"]
         assert definers and _unsafe_definer_functions(conn) == {}
         for name, path in (("none", ""), ("bare", "SET search_path=pg_catalog"),
-                           ("early", "SET search_path=pg_temp,pg_catalog")):
+                           ("early", "SET search_path=pg_temp,pg_catalog"),
+                           ("twice", "SET search_path=pg_temp,pg_catalog,pg_temp"),
+                           ("quoted", "SET search_path='pg_catalog, pg_temp'")):
             conn.execute(
                 f"CREATE FUNCTION work.{name}() RETURNS integer LANGUAGE sql "
                 f"SECURITY DEFINER {path} AS 'SELECT 1'"
             )
         assert set(_unsafe_definer_functions(conn)) == {
-            "work.none", "work.bare", "work.early"
+            "work.none", "work.bare", "work.early", "work.twice", "work.quoted"
         }
+
+
+def test_rows_that_look_imported_stop_the_upgrade_before_schema_36(estate, monkeypatch):
+    """There is no downgrade, so the refusal must come before the ledger moves."""
+    _, connect, _ = estate
+    monkeypatch.delenv(schema.IMPORT_ROLE_ENV)
+    monkeypatch.delenv(schema.RUNTIME_ROLE_ENV)
+    with connect("migration") as conn:
+        conn.execute("DROP SCHEMA work_evidence")
+    migrate(estate, 35)
+    run = registered_run(estate)
+    with connect("runtime") as conn:
+        # Releases up to schema 35 accept any kind.
+        conn.execute(
+            "INSERT INTO work.evidence_item(repo_id,run_id,item_id,idempotency_key,"
+            "request_digest,chain_seq,kind,ref,digest,collector,validity) VALUES("
+            "'fixture-target',%s,'x','look-alike',repeat('a',64),0,'historical-source/v1',"
+            "'r','sha256:'||repeat('a',64),'historical-import','{}')", (run,)
+        )
+    before = work_rows(connect)
+    with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="without its storage"):
+        migrate(estate)
+    assert version(estate) == 35 and work_rows(connect) == before
