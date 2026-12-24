@@ -1421,3 +1421,40 @@ def test_imported_rows_without_storage_or_marker_refuse_migration(estate, monkey
     monkeypatch.delenv(schema.RUNTIME_ROLE_ENV)
     with pytest.raises(pg_migrations.RemoteSchemaMigrationError, match="without its storage"):
         migrate(estate)
+
+
+def _unsafe_definer_functions(conn):
+    """Functions that run as their owner without naming pg_temp last in search_path."""
+    unsafe = {}
+    for row in conn.execute(
+        "SELECT p.oid::regprocedure::text AS name,p.proconfig FROM pg_proc p "
+        "JOIN pg_namespace n ON n.oid=p.pronamespace "
+        "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema')"
+    ):
+        paths = [
+            v.partition("=")[2] for v in row["proconfig"] or () if v.startswith("search_path=")
+        ]
+        if not paths or paths[0].split(",")[-1].strip().strip('"') != "pg_temp":
+            unsafe[row["name"]] = paths
+    return unsafe
+
+
+def test_no_definer_function_in_any_schema_has_an_unsafe_search_path(estate):
+    """Covers later migrations: this looks at the whole migrated database."""
+    _, connect, _ = estate
+    migrate(estate)
+    with connect("migration") as conn:
+        definers = conn.execute(
+            "SELECT count(*) AS n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+            "WHERE p.prosecdef AND n.nspname LIKE 'work%'"
+        ).fetchone()["n"]
+        assert definers and _unsafe_definer_functions(conn) == {}
+        for name, path in (("none", ""), ("bare", "SET search_path=pg_catalog"),
+                           ("early", "SET search_path=pg_temp,pg_catalog")):
+            conn.execute(
+                f"CREATE FUNCTION work.{name}() RETURNS integer LANGUAGE sql "
+                f"SECURITY DEFINER {path} AS 'SELECT 1'"
+            )
+        assert set(_unsafe_definer_functions(conn)) == {
+            "work.none()", "work.bare()", "work.early()"
+        }
