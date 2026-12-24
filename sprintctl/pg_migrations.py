@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 
 WORK_API_VERSION = "sprintctl-work/v1"
-CURRENT_SCHEMA_VERSION = 36
+CURRENT_SCHEMA_VERSION = 37
 # Oldest schema a deployment may stage explicitly instead of the latest.
 MINIMUM_MIGRATION_TARGET = 35
 # The v0.3 release is a coordinated schema/runtime cutover, so the runtime
@@ -74,6 +74,8 @@ MINIMUM_MIGRATION_TARGET = 35
 # 36 adds isolated historical material and manifest receipts. The storage is
 # installed only where the deployment provisioned it; elsewhere the ledger
 # advances without it, so later migrations never depend on an importer role.
+# 37 adds dependency edges between repositories. A 36 runtime would report and
+# start work such an edge still blocks, so it refuses a 37 authority.
 MINIMUM_SCHEMA_VERSION = 32
 MAXIMUM_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION
 STARTUP_MODE_ENV = "SPRINTCTL_REMOTE_SCHEMA_MODE"
@@ -310,6 +312,8 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
                 ) AS historical_namespace_populated""")
                 if _value(cur.fetchone(), "historical_namespace_populated"):
                     historical_storage = {"available": True, "complete": False, "catalog_fingerprint": None}
+            from . import project_dep_schema
+            project_deps_available = project_dep_schema.inspect(cur)["available"]
     finally:
         if was_idle:
             store.conn.rollback()
@@ -340,6 +344,7 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
         and (state.version is None or state.version < 34 or agent_capabilities["available"])
         and (state.version is None or state.version < 35 or archive_restore_available)
         and (historical_storage is None or historical_storage["complete"])
+        and (state.version is None or state.version < project_dep_schema.SCHEMA_VERSION or project_deps_available)
         and continuation_receipts["complete"]
         and (state.version is None or state.version < 30 or continuation_receipts["available"])
     )
@@ -405,6 +410,8 @@ def compatibility_handshake(store: Any) -> dict[str, Any]:
             if historical_storage["available"]
             else "historical-import-storage-missing"
         )
+    elif state.version >= project_dep_schema.SCHEMA_VERSION and not project_deps_available:
+        reason = "project-dependency-storage-missing"
     else:
         reason = None
     return {
@@ -757,6 +764,11 @@ def migrate_schema(store: Any, *, target_version: int | None = None) -> dict[str
                     raise RemoteSchemaMigrationError(
                         "historical import storage failed the complete owner compatibility check"
                     )
+            if target >= 37 and state.version < 37:
+                from .project_dep_schema import install
+                install(cur)
+                cur.execute("UPDATE schema_version SET version = %s", (37,))
+                applied.append(37)
         store.conn.commit()
     except Exception:
         store.conn.rollback()

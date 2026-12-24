@@ -16,9 +16,9 @@ create, alter, or repair schema objects.
 work API as `sprintctl-work/v1`, reports the actual remote schema version, and
 reports the minimum and maximum versions this runtime supports.
 
-The current source accepts remote schema versions 32 through 36, subject to the
+The current source accepts remote schema versions 32 through 37, subject to the
 corresponding storage catalog checks. `MINIMUM_SCHEMA_VERSION` is 32,
-`MAXIMUM_SCHEMA_VERSION` and `remote-schema-version` are 36. Versions outside
+`MAXIMUM_SCHEMA_VERSION` and `remote-schema-version` are 37. Versions outside
 that range and incomplete required catalogs fail closed before a runtime command
 is served.
 
@@ -42,6 +42,20 @@ package without taking schema 36 yet.
 
 Schema 32 adds recipient routing-consent binding storage. It requires an explicit
 deployment-owned migration; this source contract does not activate delivery.
+
+Schema 37 adds `project_dep`, the dependencies between repositories behind
+`work.project.dep.add-v1`, `remove-v1` and `list-v1`. On schemas 32 through 36
+those three operations are not offered and everything else works as before. A
+schema-37 ledger without the table reports `project-dependency-storage-missing`,
+and a pre-existing relation with one of its names refuses the migration. The
+runtime role needs `SELECT, INSERT, UPDATE` on `project_dep`.
+
+Upgrade the runtime before migrating: an older runtime refuses schema 37,
+because it would hand out work that such a dependency still holds. To go back
+from schema 37 to 36, stop the service, keep the rows if they are wanted, and run
+`DROP TABLE project_dep; UPDATE schema_version SET version = 36;` in one
+transaction as the migration role. This releases every item held only by a
+dependency on another repository.
 
 Schema 26 adds `work_approval`, the immutable structured transition
 approvals behind `work.approval.record-v1` and `work.approval.get-v1`. Rows

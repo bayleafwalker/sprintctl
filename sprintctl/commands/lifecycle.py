@@ -523,7 +523,7 @@ def _dependency_waiting_items(conn, sprint_id: int, *, m=None) -> list[dict]:
     m = m or _db
     return _depcore.waiting_items(
         m.list_work_items(conn, sprint_id=sprint_id, status="pending"),
-        lambda ident: m.list_deps_blocking(conn, ident),
+        lambda ident: m.list_blockers(conn, ident),
     )
 
 
@@ -703,7 +703,10 @@ def _render_next_work_explained_text(payload: dict) -> str:
     if waiting_items:
         rows = []
         for item in waiting_items:
-            blocker_ids = ",".join(f"#{bid}" for bid in item["unresolved_blocker_ids"])
+            blocker_ids = ",".join(
+                [f"#{bid}" for bid in item["unresolved_blocker_ids"]]
+                + [b["ref"] or "(not visible)" for b in item.get("unresolved_remote_blockers", ())]
+            )
             rows.append(
                 [
                     f"#{item['id']}",
@@ -946,13 +949,6 @@ def _derive_conflicts(
 
     dependency_waiting_items = _depcore.resumable(dependency_waiting_items)
     if dependency_waiting_items:
-        blocker_ids = sorted(
-            {
-                blocker_id
-                for item in dependency_waiting_items
-                for blocker_id in item["unresolved_blocker_ids"]
-            }
-        )
         conflicts.append(
             {
                 "kind": "dependency-blocked",
@@ -961,7 +957,7 @@ def _derive_conflicts(
                     f"{len(dependency_waiting_items)} pending item(s) are waiting on unresolved blockers."
                 ),
                 "item_ids": [item["id"] for item in dependency_waiting_items],
-                "blocker_ids": blocker_ids,
+                **_depcore.blocker_fields(dependency_waiting_items),
             }
         )
 
@@ -1017,17 +1013,7 @@ def _derive_next_action(
                 "reason": first["summary"],
             }
         if first["kind"] == "dependency-blocked":
-            waiting = _depcore.resumable(dependency_waiting_items)[0]
-            return {
-                "kind": "unblock-dependent-work",
-                "summary": (
-                    f"Resolve blocker #{waiting['unresolved_blocker_ids'][0]} "
-                    f"to unblock item #{waiting['id']}."
-                ),
-                "item_id": waiting["id"],
-                "blocker_item_id": waiting["unresolved_blocker_ids"][0],
-                "reason": first["summary"],
-            }
+            return _depcore.unblock_action(dependency_waiting_items, first["summary"])
         if first["kind"] == "blocked-work":
             item = blocked_items[0]
             return {

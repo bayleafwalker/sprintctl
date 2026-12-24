@@ -24,6 +24,8 @@ class CarryoverParticipant:
     list_blocking: Callable[[int], list[dict]]
     list_blocked_by: Callable[[int], list[dict]]
     add_dep: Callable[[int, int], int]
+    #: Copies the edges to other repositories and returns how many; SQLite has none.
+    copy_remote_edges: Callable[[int, int], int] = lambda source, copy: 0
 
 
 def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: int) -> dict | None:
@@ -59,6 +61,7 @@ def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: i
         p.add_dep(blocker_id, new_id)
     for blocked_id in blocks:
         p.add_dep(new_id, blocked_id)
+    remote_edges = p.copy_remote_edges(item_id, new_id)
 
     def generic_event(sprint_id, kind, *, work_item_id, payload):
         contracts.require_generic_event_write_allowed(kind)
@@ -68,7 +71,8 @@ def carryover_item(p: CarryoverParticipant, source: int, target: int, item_id: i
     generic_event(target, "carryover", work_item_id=new_id,
                   payload={"from_sprint_id": source, "original_item_id": item_id,
                            "original_status": item["status"],
-                           "waits_on_item_ids": waits_on, "blocks_item_ids": blocks})
+                           "waits_on_item_ids": waits_on, "blocks_item_ids": blocks,
+                           **({"remote_edges_copied": remote_edges} if remote_edges else {})})
     decision = decisions.normalize_decision(
         "supersede", actor="maintain-carryover",
         rationale=f"carried over to sprint #{target} as item #{new_id}",

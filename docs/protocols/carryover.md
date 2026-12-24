@@ -20,7 +20,8 @@ dependent's original, which the next carry drops. An edge between two carried
 items therefore ends up between their copies, whichever is carried first. The
 source's own edges stay as history; superseding it resolves the ones it blocks.
 The `carryover` event lists both sets as `waits_on_item_ids` and
-`blocks_item_ids`. Edges cannot cross repositories, so none are moved there.
+`blocks_item_ids`. Dependencies on or from other repositories are copied by the
+same rule and counted as `remote_edges_copied` when there are any.
 Refs are not copied.
 
 The transaction contains a newly needed target track, the copy, the copied

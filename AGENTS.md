@@ -292,6 +292,9 @@ sprintctl item dep list --id <item-id> [--json]
 sprintctl item dep remove --id <item-id> --dep-id <dep-id>
 ```
 
+For an item of another project repository, name both as `repo#id` and add
+`--project` (served mode only).
+
 Items with unresolved blockers are excluded from `next-work` output.
 
 ---

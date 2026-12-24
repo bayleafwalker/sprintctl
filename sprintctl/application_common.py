@@ -323,7 +323,7 @@ def _parse_utc_timestamp(value: str | None) -> datetime | None:
 def _dependency_waiting_items(backend: Any, store: Any, sprint_id: int) -> list[dict]:
     return _depcore.waiting_items(
         backend.list_work_items(store, sprint_id=sprint_id, status="pending"),
-        lambda ident: backend.list_deps_blocking(store, ident),
+        lambda ident: backend.list_blockers(store, ident),
     )
 
 
@@ -338,7 +338,7 @@ def _derive_next_work_conflicts(
         conflicts.append({"kind": "unreserved-active-work", "severity": "warning", "summary": f"{len(active_unreserved)} active item(s) have no reservation.", "item_ids": [item["id"] for item in active_unreserved]})
     waiting = _depcore.resumable(waiting)
     if waiting:
-        conflicts.append({"kind": "dependency-blocked", "severity": "warning", "summary": f"{len(waiting)} pending item(s) are waiting on unresolved blockers.", "item_ids": [item["id"] for item in waiting], "blocker_ids": sorted({blocker for item in waiting for blocker in item["unresolved_blocker_ids"]})})
+        conflicts.append({"kind": "dependency-blocked", "severity": "warning", "summary": f"{len(waiting)} pending item(s) are waiting on unresolved blockers.", "item_ids": [item["id"] for item in waiting], **_depcore.blocker_fields(waiting)})
     return conflicts
 
 
@@ -350,8 +350,7 @@ def _next_work_action(active_reservations: list[dict], active_unreserved: list[d
         if first["kind"] == "unreserved-active-work":
             item = active_unreserved[0]
             return {"kind": "triage-unreserved-active-item", "summary": f"Triage active item #{item['id']} with no reservation.", "item_id": item["id"], "reason": first["summary"]}
-        waiting_item = _depcore.resumable(waiting)[0]
-        return {"kind": "unblock-dependent-work", "summary": f"Resolve blocker #{waiting_item['unresolved_blocker_ids'][0]} to unblock item #{waiting_item['id']}.", "item_id": waiting_item["id"], "blocker_item_id": waiting_item["unresolved_blocker_ids"][0], "reason": first["summary"]}
+        return _depcore.unblock_action(waiting, first["summary"])
     if active_reservations:
         row = active_reservations[0]
         return {"kind": "inspect-active-reservation", "summary": f"Inspect reserved item #{row['work_item_id']} before starting new work.", "reservation_id": row["id"], "item_id": row["work_item_id"], "reason": "Active reserved work already exists in this sprint."}
@@ -371,7 +370,8 @@ def _next_work_commands(sprint_id: int, action: dict, repo_id: str | None) -> li
     kind, item_id, reservation_id, blocker_id = (action.get(key) for key in ("kind", "item_id", "reservation_id", "blocker_item_id"))
     item_ref = lambda value: _scoped_ref(repo_id, value)
     if kind in {"unblock-dependent-work", "resolve-blocker"}:
-        commands = ([f"sprintctl item show --id {item_ref(blocker_id)}"] if blocker_id is not None else []) + ([f"sprintctl item show --id {item_ref(item_id)}"] if item_id is not None else [])
+        blocker_ref = action.get("blocker_ref") or (item_ref(blocker_id) if blocker_id is not None else None)
+        commands = ([f"sprintctl item show --id {blocker_ref}"] if blocker_ref else []) + ([f"sprintctl item show --id {item_ref(item_id)}"] if item_id is not None else [])
         return [*commands, f"sprintctl next-work --sprint-id {_scoped_ref(repo_id, sprint_id)} --json --explain"]
     if kind == "inspect-active-reservation":
         return ([f"sprintctl item show --id {item_ref(item_id)}"] if item_id is not None else []) + ([] if reservation_id is None else [f"sprintctl reservation show --id {reservation_id} --json"])
