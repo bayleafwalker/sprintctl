@@ -21,6 +21,8 @@ SESSION_CAPSULE_RECORDED_EVENT_TYPE = "session-capsule.recorded"
 ITEM_DECIDED_EVENT_TYPE = _decisions.ITEM_DECIDED_EVENT_TYPE
 ITEM_DECIDED_IMPORTED_EVENT_TYPE = "item-decided-imported"
 ITEM_EDITED_IMPORTED_EVENT_TYPE = "item-edited-imported"
+# A source item's whole result packet, kept as history on the copied item.
+ACCEPTED_RESULT_IMPORTED_EVENT_TYPE = "accepted-result-imported"
 #: The owner's record of a refused redemption of an expired authorization.
 ATTEMPT_EXPIRED_EVENT_TYPE = "effect-attempt-redeem-expired"
 ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE = "effect-attempt-redeem-expired-imported"
@@ -37,6 +39,7 @@ _IMPORT_ONLY_EVENT_TYPES = {
     SPRINT_CLOSE_BOUNDARY_IMPORTED_EVENT_TYPE,
     ITEM_DECIDED_IMPORTED_EVENT_TYPE,
     ITEM_EDITED_IMPORTED_EVENT_TYPE,
+    ACCEPTED_RESULT_IMPORTED_EVENT_TYPE,
     ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE,
 }
 
@@ -813,6 +816,7 @@ def requires_archive_import_handling(event_type: str, *, demote_item_edits: bool
         ITEM_DECIDED_EVENT_TYPE,
         ITEM_DECIDED_IMPORTED_EVENT_TYPE,
         ITEM_EDITED_IMPORTED_EVENT_TYPE,
+        ACCEPTED_RESULT_IMPORTED_EVENT_TYPE,
         ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE,
     }
     if demote_item_edits:

@@ -60,9 +60,9 @@ def _depth(value, depth=0):
         raise PacketError('nonfinite JSON numbers are not supported')
 
 
-def decode(raw: bytes) -> Any:
-    if len(raw) > MAX_BYTES:
-        raise PacketError('JSON input exceeds 2 MiB')
+def decode(raw: bytes, limit: int = MAX_BYTES) -> Any:
+    if len(raw) > limit:
+        raise PacketError(f'JSON input exceeds {limit // (1024 * 1024)} MiB')
     def nonfinite(_value):
         raise PacketError('nonfinite JSON numbers are not supported')
     try:

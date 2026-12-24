@@ -1313,6 +1313,32 @@ class _SprintSqlite:
         return cur.lastrowid
 
 
+class _HeldTransaction:
+    """A connection whose ``commit`` waits for the owner of the transaction."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+    def commit(self) -> None:
+        pass
+
+
+@contextmanager
+def one_transaction(conn: sqlite3.Connection):
+    """Run writers that commit for themselves as one all-or-nothing write."""
+    _require_idle_connection(conn, operation="a combined write")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield _HeldTransaction(conn)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def create_sprint(
     conn: sqlite3.Connection,
     name: str,

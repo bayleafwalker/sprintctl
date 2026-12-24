@@ -20,7 +20,7 @@ from tests.pg._shared import pg_test_scope
 import jsonschema
 import pytest
 
-from sprintctl import pg, pg_migrations, work_archive, work_archive_restore, work_archive_validation
+from sprintctl import accepted_result, pg, pg_migrations, work_archive, work_archive_restore, work_archive_validation
 from sprintctl.application import ApplicationRejection, WorkApplication
 from sprintctl.maintenance_capability import (
     MaintenanceCapabilityError,
@@ -712,6 +712,31 @@ class TestTakeoverAndStaleCompletion:
             assert _invoke(restored, "work.archive.restored-source-v1", {}, restorer)["history"][
                 "source_archive"
             ]["acceptance_receipts"] == [receipt]
+            # The accepted result reads the same from the restored store's retained source.
+            packets = [
+                accepted_result.create(repo, *read)
+                for repo, *read in (
+                    accepted_result.read_archive(value, item) for value in (
+                        source, _invoke(restored, "work.archive.restored-source-v1", {}, restorer))
+                )
+            ]
+            for part in ("subject", "source", "records", "links", "coverage", "closure"):
+                assert packets[0][part] == packets[1][part]
+            assert packets[0]["closure"]["missing"] == 0
+            assert {row["type"] for row in packets[0]["links"] if row["state"] == "present"} >= {
+                "decision-evidence", "decision-release", "decision-review-receipt", "report-decision",
+                "receipt-decision", "receipt-report", "receipt-release", "item-terminal-decision",
+            }
+            assert {row["evidence_class"] for row in packets[0]["records"]} >= {
+                "worker-report", "human-review-receipt", "owner-decision",
+            }
+            # An archive that lost its receipt still validates; the packet says what is missing.
+            lost = {**source, "acceptance_receipts": []}
+            repo, *read = accepted_result.read_archive(lost, item)
+            partial = accepted_result.create(repo, *read)
+            assert [row["type"] for row in partial["links"] if row["state"] == "missing"] == [
+                "decision-review-receipt"
+            ]
             edited = deepcopy(source)
             edited["workspace_id"] = "changed"
             with pytest.raises(work_archive_restore.RestoreConflict):
