@@ -108,7 +108,7 @@ def test_enable_disable_round_trip_is_atomic_private_write(tmp_path):
     [
         ("[]", "expected an object"),
         ('{"version": 1}', "missing enabled"),
-        ('{"version": 1, "enabled": true, "extra": 1}', "unknown extra"),
+        ('{"version": 1, "enabled": true, "extra": 1}', "1 unknown field"),
         ('{"version": 2, "enabled": true}', "unsupported projection reads config version"),
     ],
 )

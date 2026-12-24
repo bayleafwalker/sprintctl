@@ -545,7 +545,9 @@ applies nothing. The operations are served only by the PostgreSQL authority.
   canonical_intent_digest, acceptor_principal, acceptor_policy_version,
   accepted_at}`. The acceptor is the authenticated principal, never a wire
   argument: naming `acceptor_principal` or any other field the operation does
-  not define is `invalid-arguments` (422). `acceptor_policy_version` is null
+  not define is `invalid-arguments` (422). An acceptor with the proposer's
+  issuer and subject is refused under any epoch
+  (`effect-self-acceptance-refused`, 409). `acceptor_policy_version` is null
   until a policy acceptor exists. `mark-applied` keeps the record unchanged.
 - **Immutable once accepted (INV-E1).** Storage refuses, by trigger, any update
   that changes an intent's content or an accepted intent's acceptance record,
@@ -617,8 +619,10 @@ one authorized repository like every other read. An identity without
 per-repository authorization is refused, and the result gives no count or hint
 of repositories left out.
 
-`work.identity.current` returns only the authenticated work actor and
-repository scope. Served lifecycle clients use it before minting a durable
+`work.identity.current` returns the authenticated work actor, the repository
+scope and, when the service knows them, the caller's own `authorities`. Without
+that list they are unknown, not none; a delegated run credential never gets it.
+Served lifecycle clients use it before minting a durable
 command so a local OS username or operator-supplied label cannot create a
 permanently unflushable actor-mismatch record; credentials and token material
 are never returned. Served `reservation reserve`, `reassign` and `release` use
@@ -743,7 +747,7 @@ descriptor is byte-frozen, while an approval names a run and expires.
   (`run-not-found`, 404, for unknown and foreign alike) and must not already
   have a registered successor (`run-superseded`, 409). The approver may not
   be the run's own principal (`self-approval-refused`, 403), whatever its
-  client or grant.
+  epoch, client or grant.
 - Recording locks the run `FOR NO KEY UPDATE`, the lock successor
   registration takes on its predecessor, so an approval and a successor of
   the same run serialize: an approval never commits for a run whose

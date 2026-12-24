@@ -43,7 +43,7 @@ def test_shadow_enforce_and_off_rollback_are_atomic_private_writes(tmp_path: Pat
     [
         ("[]", "expected an object"),
         ('{"version": 1}', "missing mode"),
-        ('{"version": 1, "mode": "shadow", "path": "/tmp/outbox"}', "unknown path"),
+        ('{"version": 1, "mode": "shadow", "path": "/tmp/outbox"}', "1 unknown field"),
         ('{"version": 2, "mode": "off"}', "unsupported authority command config version"),
         ('{"version": 1, "mode": "unsafe"}', "mode must be off, shadow, or enforce"),
     ],

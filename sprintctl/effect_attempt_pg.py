@@ -49,6 +49,36 @@ def _intent_locked(cur: Any, store: Any, intent_id: str, workspace_id: str) -> d
     return row
 
 
+def _expired(cur: Any, attempt: dict) -> bool:
+    """Whether the owner's clock has reached the digested expiry.
+
+    Authorizations opened before 0.36.0 carry none and stay redeemable.
+    """
+    expires_at = attempt["authorization_body"].get("expires_at")
+    if expires_at is None:
+        return False
+    cur.execute("SELECT clock_timestamp() >= %s::timestamptz AS expired", (expires_at,))
+    return bool(cur.fetchone()["expired"])
+
+
+def _record_expired(cur: Any, store: Any, attempt: dict, binding: Mapping[str, Any]) -> dict:
+    """Keep the refusal as an item event; the authorization stays unchanged."""
+    from . import pg
+    refusal = {"code": "effect-attempt-expired",
+               "message": "attempt authorization expired; it can still be read and sealed"}
+    cur.execute("SELECT sprint_id FROM work_item WHERE repo_id=%s AND id=%s",
+                (store.repo_id, int(attempt["work_item_id"])))
+    pg._insert_event(
+        store, cur.fetchone()["sprint_id"], binding["principal_id"],
+        contract.EXPIRED_EVENT_TYPE, source_type="system",
+        work_item_id=int(attempt["work_item_id"]),
+        payload={"attempt_id": attempt["attempt_id"], "intent_id": attempt["intent_id"],
+                 "authorization_digest": attempt["authorization_digest"],
+                 "expires_at": attempt["authorization_body"]["expires_at"], "refusal": refusal["code"]},
+    )
+    return {"refusal": refusal}
+
+
 def _permission_guard(cur: Any, store: Any, intent: dict, revision: int,
                       intent_digest: str, expected_revision: str, release_digest: str) -> None:
     from . import pg
@@ -106,6 +136,9 @@ def open_in_transaction(cur: Any, store: Any, arguments: dict,
     if cur.fetchone() is not None:
         _refuse("effect-attempt-already-authorized", "this intent revision and provider operation already has an authorization")
     attempt_id = pg._mint_prefixed_id("attempt_")
+    cur.execute("SELECT clock_timestamp() + make_interval(secs => %s) AS expires_at",
+                (arguments.get("ttl_seconds", contract.MAX_TTL_SECONDS),))
+    expires_at = pg._iso(cur.fetchone()["expires_at"])
     authorization = {"repo_id": store.repo_id, "attempt_id": attempt_id, **binding,
         "intent_id": intent["intent_id"], "intent_revision": int(intent["revision"]),
         "canonical_intent_digest": intent["canonical_intent_digest"],
@@ -113,7 +146,7 @@ def open_in_transaction(cur: Any, store: Any, arguments: dict,
         "release_digest": arguments["release_digest"], "target": target,
         "target_digest": contract.canonical_target_digest(target),
         "acceptance": pg._effect_row(intent)["acceptance"],
-        "verification_binding": intent.get("verification_binding")}
+        "verification_binding": intent.get("verification_binding"), "expires_at": expires_at}
     authorization_digest = digest(AUTHORIZATION_SCHEMA, authorization)
     cur.execute("INSERT INTO work_effect_attempt(repo_id,attempt_id,intent_id,intent_revision,"
         "canonical_intent_digest,work_item_id,expected_revision,release_digest,workspace_id,"
@@ -146,15 +179,26 @@ def _authorization_guard(attempt: dict, expected_digest: str) -> None:
 
 def consume_in_transaction(cur: Any, store: Any, arguments: dict,
                            binding: Mapping[str, Any], *, redeem: bool) -> dict:
+    """Redeem or seal. An expired redemption returns ``{"refusal": ...}``.
+
+    The caller commits that record before it reports the refusal; every other
+    refusal raises and leaves nothing behind.
+    """
     observed = _owned(cur, store, arguments["attempt_id"], binding)
     intent = _intent_locked(cur, store, observed["intent_id"], binding["workspace_id"])
-    if redeem:
+    # An expired authorization is refused as expired even if its basis changed too.
+    expired = redeem and _expired(cur, observed)
+    if redeem and not expired:
         _permission_guard(cur, store, intent, int(observed["intent_revision"]), observed["canonical_intent_digest"],
                           observed["expected_revision"], observed["release_digest"])
     attempt = _owned(cur, store, arguments["attempt_id"], binding, lock=True)
     _authorization_guard(attempt, arguments["authorization_digest"])
     if attempt["state"] != "accepted":
         _refuse("effect-attempt-already-consumed", "attempt authorization was already redeemed or sealed")
+    # Read the clock again: the locks above may have been waited for. The first
+    # answer stands if the clock went back, because the basis was not checked.
+    if expired or (redeem and _expired(cur, attempt)):
+        return _record_expired(cur, store, attempt, binding)
     state, column, kind = ("redeemed", "redeemed_at", "invocation_authorization_redeemed") if redeem else (
         "sealed_unused", "sealed_at", "attempt_closed_without_redemption")
     cur.execute(f"UPDATE work_effect_attempt SET state=%s,{column}=clock_timestamp() "

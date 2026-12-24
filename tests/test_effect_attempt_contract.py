@@ -121,7 +121,9 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
     # Schema 29 adds the captured basis to lease acquire, heartbeat, and read
     # results; #2596 also tightens these two existing payload schemas. Every
     # other descriptor remains byte-identical to the attested release.
+    # #2096 adds the optional authorities to the identity read.
     budgeted = {
+        "work.identity.current",
         "work.run.predecessor-context-v1", "work.session-note.write-v1",
         "work.lease.acquire-v1", "work.lease.heartbeat-v1", "work.lease.read-v1",
         "work.read.next-work",  # optional waiting_on_other_repositories (#2215)
@@ -141,3 +143,24 @@ def test_catalog_attempt_capability_and_outer_idempotency_are_exact():
         assert descriptor.required_authority == "work.effect.mark-applied"
         assert descriptor.idempotency == "not-allowed"
         assert descriptor.execution_semantics == ("read" if name == contract.OPERATION_GET else "write")
+
+
+@pytest.mark.parametrize("ttl", [0, -1, contract.MAX_TTL_SECONDS + 1, True, 1.0, "60", None])
+def test_a_lifetime_outside_the_owner_bound_is_refused_not_shortened(ttl):
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        contract.validate_arguments(contract.OPERATION_OPEN, {**OPEN, "ttl_seconds": ttl})
+
+
+@pytest.mark.parametrize("ttl", [1, contract.MAX_TTL_SECONDS])
+def test_a_lifetime_within_the_owner_bound_is_kept(ttl):
+    assert contract.validate_arguments(contract.OPERATION_OPEN, {**OPEN, "ttl_seconds": ttl})["ttl_seconds"] == ttl
+
+
+def test_only_open_takes_a_lifetime_and_its_maximum_is_published():
+    from sprintctl.vuoro_adapter import WORK_OPERATION_CONTRACTS
+    for operation, args in CALLS[1:]:
+        with pytest.raises(ValueError):
+            contract.validate_arguments(operation, {**args, "ttl_seconds": 60})
+    schema = next(c for c in WORK_OPERATION_CONTRACTS if c.name == contract.OPERATION_OPEN).input_schema
+    assert schema["properties"]["ttl_seconds"]["maximum"] == contract.MAX_TTL_SECONDS
+    assert "ttl_seconds" not in schema["required"]

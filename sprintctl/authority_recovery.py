@@ -14,13 +14,26 @@ import shlex
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 
-from . import authority_config, contracts, outbox
+from . import authority_config, contracts, outbox, pg
 from .application_common import SUPPORTED_BATCH_TYPES
 
 ACKNOWLEDGE_FLAG = "--acknowledge-undelivered"
 RECONCILE = "sprintctl authority reconcile --json"
 SYNC = "sprintctl authority sync --json"
 DOCTOR = "sprintctl authority doctor --served --check-sequence --json"
+
+# Our own words: the validator's message can repeat the damaged value.
+DAMAGE = "a field is not valid or the record does not match its digests"
+ROLLOVER = "sprintctl authority rollover --reason '<why>'"
+
+
+def served_damage_step(ingest_offset: int) -> str:
+    """Say what to do about a served record that fails its own digest."""
+    return (
+        f"Only the server's operator can repair this. Report the record at ingest offset {ingest_offset}. "
+        "Until then, do not quarantine the stream or issue the command again."
+    )
+
 
 # Sequences are bounded so that a malformed message cannot reach int()'s digit
 # limit.  The authority names the stream; a gap in another stream is not ours.
@@ -64,9 +77,34 @@ def type_status(record: outbox.OutboxRecord) -> str:
     return "current" if record.event_type in SUPPORTED_BATCH_TYPES else "unsupported"
 
 
-def read_receipts(paths, records: Sequence[outbox.OutboxRecord]) -> dict[str, str]:
-    """Return the local terminal outcome of every settled command."""
-    receipts = {}
+class Receipts(dict[str, str]):
+    """Local terminal outcomes by event id, and which local records are damaged."""
+
+    damaged: frozenset[str] = frozenset()
+
+
+def _is_valid(record: outbox.OutboxRecord) -> bool:
+    try:
+        pg._prepare_ingest_record(
+            record, allowed_classes=frozenset({outbox.OBSERVATION, outbox.AUTHORITY_COMMAND})
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def read_receipts(
+    paths, records: Sequence[outbox.OutboxRecord], damaged_rows: Collection[str] = (),
+) -> Receipts:
+    """Return the local terminal outcome of every settled command.
+
+    A record is damaged if its row is in ``damaged_rows``, or if the server
+    would refuse its content whatever its position.
+    """
+    receipts = Receipts()
+    receipts.damaged = frozenset(damaged_rows) | {
+        r.event_id for r in records if type_status(r) in {"current", "unsupported"} and not _is_valid(r)
+    }
     for record in records:
         if record.record_class == outbox.AUTHORITY_COMMAND:
             outcome = authority_config.terminal_authority_outcome(paths, event_id=record.event_id)
@@ -76,7 +114,7 @@ def read_receipts(paths, records: Sequence[outbox.OutboxRecord]) -> dict[str, st
 
 
 def record_state(
-    record: outbox.OutboxRecord, receipts: dict[str, str], actor: str | None = None,
+    record: outbox.OutboxRecord, receipts: Receipts, actor: str | None = None,
 ) -> str:
     """Return ``sendable``, ``settled``, ``quarantined`` or why it cannot be sent.
 
@@ -89,13 +127,31 @@ def record_state(
     status = type_status(record)
     if status != "current":
         return status
+    if record.event_id in receipts.damaged:
+        return "damaged"
     if actor is not None and record.record_class == outbox.OBSERVATION and record.actor != actor:
         return "foreign-actor"
     return "sendable"
 
 
+def damaged_request(
+    records: Sequence[outbox.OutboxRecord], receipts: Receipts,
+) -> outbox.OutboxRecord | None:
+    """Return a damaged record that may be a request with an unknown outcome.
+
+    The server may have decided it although its reply was lost, and the damage
+    may hide which request it was.  Only a record that still has the type of an
+    observation is known not to be one.
+    """
+    return next((
+        r for r in records
+        if r.event_id in receipts.damaged and r.event_id not in receipts
+        and not (r.record_class == outbox.OBSERVATION and type_status(r) in {"current", "retired"})
+    ), None)
+
+
 def stream_blocker(
-    records: Sequence[outbox.OutboxRecord], receipts: dict[str, str],
+    records: Sequence[outbox.OutboxRecord], receipts: Receipts,
     stream_id: str, high_water: int, actor: str | None = None,
 ) -> dict[str, object] | None:
     """Describe the record the served cursor needs next, or ``None`` if there is none.
@@ -134,7 +190,7 @@ def stream_blocker(
 
 
 def _describe(
-    record: outbox.OutboxRecord, receipts: dict[str, str], actor: str | None
+    record: outbox.OutboxRecord, receipts: Receipts, actor: str | None
 ) -> str:
     kind = "observation" if record.record_class == outbox.OBSERVATION else "request"
     state = record_state(record, receipts, actor)
@@ -156,7 +212,7 @@ def _next_commands(stream, receipts, state: str, stream_id: str) -> list[str]:
         commands.append(
             f"sprintctl authority quarantine --stream-id {stream_id} --reason '<why>'"
         )
-    return [*commands, "sprintctl authority rollover --reason '<why>'"]
+    return [*commands, ROLLOVER]
 
 
 def needs_recovery(blocker: dict[str, object] | None) -> bool:
@@ -165,7 +221,7 @@ def needs_recovery(blocker: dict[str, object] | None) -> bool:
 
 
 def undelivered_rows(
-    records: Sequence[outbox.OutboxRecord], receipts: dict[str, str], stream_id: str,
+    records: Sequence[outbox.OutboxRecord], receipts: Receipts, stream_id: str,
     *, high_water: int | None = None, ledger: Collection[str] = (),
     outcomes: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
@@ -173,9 +229,10 @@ def undelivered_rows(
 
     With a served ``high_water``, ``ledger`` holds the served event ids and
     ``outcomes`` the served decisions that have no local receipt yet.  Without
-    one, only local receipts are known: the authority admits a stream in order,
-    so a command it decided proves the observations before it were sent, and any
-    command without a receipt may have been accepted with its reply lost.
+    one, only local proof is known: ``ledger`` holds the observations an earlier
+    reconciliation found, the authority admits a stream in order, so a command it
+    decided proves the observations before it were sent, and any command without
+    a receipt may have been accepted with its reply lost.
     """
     outcomes = outcomes or {}
     stream = [r for r in records if r.origin_stream_id == stream_id]
@@ -187,7 +244,7 @@ def undelivered_rows(
     for record in stream:
         if record.record_class == outbox.OBSERVATION:
             if high_water is None:
-                delivery = "sent" if record.origin_seq <= decided else "unknown"
+                delivery = "sent" if record.origin_seq <= decided or record.event_id in ledger else "unknown"
             elif record.origin_seq > high_water:
                 delivery = "not-sent"
             else:
@@ -201,31 +258,32 @@ def undelivered_rows(
                 "not-sent" if high_water is not None and record.origin_seq > high_water
                 else "unknown"
             )
-        rows.append(_undelivered_row(record, delivery))
+        rows.append(_undelivered_row(record, delivery, record.event_id in receipts.damaged))
     return rows
 
 
 def missing_observations(
     records: Sequence[outbox.OutboxRecord], high_waters: Mapping[str, int],
-    ledger: Collection[str],
+    ledger: Collection[str], receipts: Receipts,
 ) -> list[dict[str, object]]:
     """List observations the served cursor passed that its ledger does not hold."""
     return [
-        _undelivered_row(record, "missing-from-ledger") for record in records
+        _undelivered_row(record, "missing-from-ledger", record.event_id in receipts.damaged)
+        for record in records
         if record.record_class == outbox.OBSERVATION
         and record.origin_seq <= high_waters.get(record.origin_stream_id, 0)
         and record.event_id not in ledger
     ]
 
 
-def _undelivered_row(record: outbox.OutboxRecord, delivery: str) -> dict[str, object]:
+def _undelivered_row(record: outbox.OutboxRecord, delivery: str, damaged: bool) -> dict[str, object]:
     status = type_status(record)
     return {
         "origin_seq": record.origin_seq, "event_id": record.event_id,
         "event_type": record.event_type, "target": _target(record),
         "created_at": record.created_at, "age_seconds": _age_seconds(record.created_at),
         "delivery": delivery, "valid": status in {"current", "unsupported"},
-        "reissue": _reissue(record, status, delivery),
+        "damaged": damaged, "reissue": _reissue(record, status, delivery, damaged),
     }
 
 
@@ -236,12 +294,12 @@ def acknowledgement(operation: str, stream_id: str, rows: Sequence[dict[str, obj
 
 
 def _refs(record: outbox.OutboxRecord) -> dict:
-    refs = record.payload.get("refs")
+    refs = record.payload.get("refs") if isinstance(record.payload, dict) else None
     return refs if isinstance(refs, dict) else {}
 
 
 def _body(record: outbox.OutboxRecord) -> dict:
-    body = record.payload.get("payload")
+    body = record.payload.get("payload") if isinstance(record.payload, dict) else None
     return body if isinstance(body, dict) else {}
 
 
@@ -251,7 +309,7 @@ def _target(record: outbox.OutboxRecord) -> str | None:
         target = f"{refs.get('aggregate_type', 'aggregate')} #{refs['aggregate_id']}"
         to_status = _body(record).get("to_status")
         return f"{target} -> {to_status}" if to_status else target
-    for source in (refs, record.payload):
+    for source in (refs, record.payload if isinstance(record.payload, dict) else {}):
         for field, label in (("work_item_id", "item"), ("sprint_id", "sprint")):
             if source.get(field) is not None:
                 return f"{label} #{source[field]}"
@@ -266,12 +324,21 @@ def _age_seconds(created_at: str) -> int | None:
         return None
 
 
-def _reissue(record: outbox.OutboxRecord, status: str, delivery: str) -> str:
+def _reissue(record: outbox.OutboxRecord, status: str, delivery: str, damaged: bool) -> str:
     if delivery in {"accepted", "rejected"}:
         return f"the server already {delivery} it: do not reissue it"
     if status not in {"current", "unsupported"}:
         return f"cannot be reissued: its type is {status}"
-    if record.record_class == outbox.OBSERVATION:
+    observation = record.record_class == outbox.OBSERVATION
+    if observation and delivery == "unknown":
+        return ("it may already be on the server: 'sprintctl authority reconcile --apply' lists it under "
+                "`delivered_observations` if it is, and it then leaves this list. Otherwise record it "
+                "again after rollover")
+    if damaged:
+        check = "check that the server does not have it, then " if delivery == "unknown" else ""
+        return (f"its local copy is damaged, so what is shown here may be wrong: if still wanted, {check}"
+                f"{'record it' if observation else 'issue it'} again after rollover from another source")
+    if observation:
         return ("record the observation again after rollover, as the served identity; "
                 "its payload stays in the archived outbox")
     target = shlex.quote(str(_refs(record).get("aggregate_id")))
@@ -291,7 +358,7 @@ def _reissue(record: outbox.OutboxRecord, status: str, delivery: str) -> str:
     if delivery == "unknown":
         kind = "sprint" if record.event_type.startswith("sprint.") else "item"
         return (f"it may already have been accepted: check 'sprintctl {kind} show --id {target}' "
-                f"first; only if it was not: {command}")
+                "before you issue it again")
     return f"after rollover, if still wanted: {command}"
 
 
@@ -310,8 +377,8 @@ def render_undelivered(rows: Sequence[dict[str, object]]) -> list[str]:
     lines = [f"{len(rows)} record(s) have no proof of delivery and will not be sent "
              "once this stream is closed:", *_render_rows(rows)]
     if any(row["delivery"] == "unknown" for row in rows):
-        lines.append(f"  '{RECONCILE}' lists the ones the server already accepted under "
-                     "`confirmed`. Check it before closing the stream.")
+        lines.append(f"  '{RECONCILE}' lists the ones the server already has under `confirmed` "
+                     "and `delivered_observations`. Check it before closing the stream.")
     return lines
 
 

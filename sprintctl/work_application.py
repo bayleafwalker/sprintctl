@@ -974,8 +974,19 @@ class WorkApplication:
     def _identity_current(
         self, _arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
-        """Return the authenticated work actor without exposing credentials."""
-        return {"repo_id": self.repo_id, "actor": context.identity.actor}
+        """Return the authenticated work actor without exposing credentials.
+
+        ``authorities`` is what the service compares with an operation's
+        ``required_authority`` for this same identity.  It is left out when it
+        would not settle that: a delegated run credential is also limited to
+        named operations, and an identity may carry no authority set at all.
+        """
+        identity = context.identity
+        result: dict[str, Any] = {"repo_id": self.repo_id, "actor": identity.actor}
+        authorities = getattr(identity, "authorities", None)
+        if authorities is not None and getattr(identity, "delegation", None) is None:
+            result["authorities"] = sorted(authorities)
+        return result
 
     def _read_sprints(
         self, arguments: dict[str, Any], _context: InvocationContext
@@ -3567,6 +3578,9 @@ class WorkApplication:
             )
         except pg.IdempotencyConflict as exc:
             raise ApplicationRejection(exc.code, str(exc), 409) from exc
+        # A recorded refusal is committed first; a retry of its key gets it again.
+        if "refusal" in result:
+            raise ApplicationRejection(result["refusal"]["code"], result["refusal"]["message"], 409)
         # The committed ledger contains only immutable historical facts.
         # Delivery permission is computed here, after commit, on every reply.
         response = {**result, "delivery": "replay" if replayed else "fresh"}
