@@ -2,37 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
-from urllib.parse import unquote
 
+from . import connection_errors as _connection_errors
 from . import reservation as _reservation
-
-
-def _url_passwords(url: str) -> list[str]:
-    """Every form in which a connection string's password could be repeated."""
-    found = re.findall(r"://[^/?#@]*?:([^/?#]*)@", url)
-    found += re.findall(r"[?&](?:ssl)?password=([^&#]*)", url)
-    found += [a or b for a, b in re.findall(r"(?:^|\s)password\s*=\s*(?:'((?:[^'\\]|\\.)*)'|(\S+))", url)]
-    forms = {form for raw in found for form in (raw, unquote(raw)) if form}
-    return sorted(forms, key=len, reverse=True)
 
 
 def _redacted_postgres_error(exc: Exception, url: str | None) -> str:
     """Return a connection error without exposing PostgreSQL credentials."""
-    message = str(exc)
-    if url:
-        message = message.replace(url, "<redacted SPRINTCTL_URL>")
-        # libpq can quote the password on its own, for example when it rejects a
-        # malformed percent escape.
-        for secret in _url_passwords(url):
-            message = message.replace(secret, "<redacted>")
-    return re.sub(
-        r"(postgres(?:ql)?://)[^\s@]+@",
-        r"\1<redacted>@",
-        message,
-        flags=re.IGNORECASE,
-    )
+    return _connection_errors.describe(exc, url)
 
 
 def note_reservation_activity(store: Any, backend: Any, item_id: int | None) -> None:

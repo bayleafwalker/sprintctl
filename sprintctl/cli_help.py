@@ -8,10 +8,13 @@ command needs an entry in ``SHORT_HELP`` and ``GROUPS`` (tests enforce it).
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import textwrap
 
 import click
+
+from . import connection_errors
 
 PURPOSE = "Advisory sprint coordination for agent sessions and operators."
 
@@ -87,6 +90,12 @@ def apply_short_help(group: click.Group, *, top: bool = True) -> None:
 
 class RootGroup(click.Group):
     """Root group: grouped help, did-you-mean, and bare invocation prints help."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        misplaced = connection_errors.misplaced_connection_string(args, os.environ)
+        if misplaced:
+            raise click.ClickException(misplaced)
+        return super().parse_args(ctx, args)
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         formatter.write_text(PURPOSE)

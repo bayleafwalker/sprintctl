@@ -54,7 +54,7 @@ def test_invalid_backend_value_errors(tmp_path):
             environ={"SPRINTCTL_BACKEND": "other"},
         )
     except backend.BackendConfigError as exc:
-        assert "invalid SPRINTCTL_BACKEND='other'" in str(exc)
+        assert str(exc) == "Error: invalid SPRINTCTL_BACKEND. Expected 'local' or 'served'."
     else:
         raise AssertionError("expected backend config error")
 

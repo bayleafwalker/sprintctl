@@ -114,6 +114,8 @@ def _probe_path_executable() -> dict[str, Any]:
 
 def _backend_facts(cwd: Path, environ: Mapping[str, str]) -> dict[str, Any]:
     mode = environ.get("SPRINTCTL_BACKEND") or "local"
+    if mode not in {"local", "remote", "served"}:
+        mode = "unrecognized"
     facts: dict[str, Any] = {
         "environment_mode": mode,
         "url_configured": bool(environ.get("SPRINTCTL_URL")),

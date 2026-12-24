@@ -41,6 +41,7 @@ _logger = logging.getLogger(__name__)
 from . import reservationcore as _reservationcore
 from . import reservation as _reservation
 from . import reservation_policy as _policy
+from . import connection_errors as _connection_errors
 from . import contracts as _contracts
 from . import backlogcore as _backlogcore
 from . import maintaincore as _maintaincore
@@ -601,7 +602,7 @@ def repeatable_read_snapshot(store: PgStore):
         snapshot_conn = (
             store.connection_factory()
             if store.connection_factory is not None
-            else psycopg.connect(store.conn.info.dsn, row_factory=dict_row)
+            else _connect(store.conn.info.dsn)
         )
         snapshot_store = PgStore(
             conn=snapshot_conn,
@@ -1174,16 +1175,29 @@ def _connection_liveness_options(url: str) -> dict[str, str]:
     }
 
 
+def _connect(url: str) -> Any:
+    """Open a connection; the only place that hands the driver a connection string.
+
+    The driver's own exception never leaves this function, because its text and
+    any traceback of it can hold part of a password.
+    """
+    try:
+        return psycopg.connect(url, row_factory=dict_row, **_connection_liveness_options(url))
+    except Exception as exc:  # noqa: BLE001 - re-raised below without the driver's text
+        kind = type(exc) if isinstance(exc, psycopg.Error) else psycopg.OperationalError
+        failure = kind(_connection_errors.describe(exc, url))
+    raise failure
+
+
 def get_connection(url: str) -> PgStore:
     if not _PSYCOPG_AVAILABLE:  # pragma: no cover
         raise RuntimeError("psycopg is not installed. Install sprintctl[remote].")
     repo_id = _repo_id_from_cwd()
-    options = _connection_liveness_options(url)
-    conn = psycopg.connect(url, row_factory=dict_row, **options)
+    conn = _connect(url)
     return PgStore(
         conn=conn,
         repo_id=repo_id,
-        connection_factory=lambda: psycopg.connect(url, row_factory=dict_row, **options),
+        connection_factory=lambda: _connect(url),
     )
 
 

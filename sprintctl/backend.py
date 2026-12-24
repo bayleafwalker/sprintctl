@@ -195,8 +195,9 @@ def _load_served_profile(path: Path) -> ServedProfile:
         raw_text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ServedProfileError(
-            f"Error: cannot read SPRINTCTL_VUORO_PROFILE at {path}: {exc}"
-        ) from exc
+            f"Error: cannot read SPRINTCTL_VUORO_PROFILE ({type(exc).__name__}). "
+            "Expected the path of a readable profile file."
+        ) from None
     try:
         raw = json.loads(raw_text)
     except json.JSONDecodeError as exc:
@@ -313,7 +314,7 @@ def load_backend_config(
     explicit_mode = env.get("SPRINTCTL_BACKEND")
     if explicit_mode is not None and explicit_mode not in {"local", "remote", "served"}:
         raise BackendConfigError(
-            f"Error: invalid SPRINTCTL_BACKEND='{explicit_mode}'. Expected 'local' or 'served'."
+            "Error: invalid SPRINTCTL_BACKEND. Expected 'local' or 'served'."
         )
     # Remote was a transitional workstation client.  It is deliberately
     # rejected before identity resolution, driver import, or connection setup
