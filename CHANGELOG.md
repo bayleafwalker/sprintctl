@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.35.0
 
+**Upgrade order.** This release adds PostgreSQL schemas 36, 37 and 38.
+
+1. Back up the database.
+2. Upgrade every service and CLI that uses it. This release still runs on schemas 32 to 35.
+3. If your deployment grants tables to the runtime role one by one, let it use the new `project_dep` table before you migrate, as the migration role: `ALTER DEFAULT PRIVILEGES IN SCHEMA <schema> GRANT SELECT, INSERT, UPDATE ON TABLES TO <runtime role>`. Without the grant, ready work and status changes fail with "permission denied for table project_dep", and `remote-schema check` does not notice.
+4. Run `remote-schema migrate` with the migration role, then `remote-schema check` as the runtime role, and `next-work` through the upgraded service (served mode). Only `next-work` shows a missing grant.
+
+Releases up to 0.34.0 refuse schema 36 and later, and there is no downgrade. To roll back, restore the backup and reinstall the earlier release. Work written after the backup is lost.
+
+- Security: error messages could include part of a malformed connection string; upgrade. Affected releases: 0.2.21 to 0.34.0, in `remote-schema`, `migrate-to-remote`, `remote-backfill` and `db recover-from-remote`. A failed connection is now described by a fixed reason and the error type, never by the driver's text.
 - Add PostgreSQL schema 36: private, append-only storage for imported historical evidence, written only by a dedicated importer role against an approved manifest. Imported records never count as decisions, execution facts or authority.
 - The storage is installed only where a deployment provisions the `work_evidence` namespace and importer role. Other deployments run `remote-schema migrate` as before and need no new role. See `docs/reference/postgres-schema-compatibility.md`.
 - Runtimes accept schemas 32–38. Releases up to 0.34.0 refuse schema 36, so upgrade every service that shares a database before migrating it.
@@ -9,11 +19,28 @@
 - Add `remote-schema migrate --target-version` to stage an older supported schema (35 or later).
 - **Upgrade effect:** PostgreSQL schema 37 stores dependencies between repositories. A runtime without it refuses the schema, so upgrade every service before migrating.
 - Items can depend on items of another repository in the project: `item dep add|list|remove --project` with `repo#id`, served by `work.project.dep.add-v1`, `list-v1` and `remove-v1` from schema 37. The waiting item leaves ready work and cannot be claimed, started or settled until the blocker is accepted or superseded. `next-work`, `item show`, `item dep list` and `item impact` name the blocker, or say that it is in a repository you cannot read.
+- In the `work.public` reads, an item held only by another repository has `blocked: true` with an empty `blocked_by`.
 - `item dep add` refuses a dependency that would close a cycle through another repository. Cycles inside one repository are accepted as before.
 - `maintain carryover` copies dependencies on and from other repositories.
 - Recovery, backfill and work archives report how many dependencies between repositories they leave out, and `--replace` is refused while an active one names an item of the repository.
 - New maintenance capability receipts record `decided_at`, the exact database instant that decided admissibility. Earlier receipts have none and read as unknown; `created_at` stays the audit time. Served result contracts are unchanged.
 - PostgreSQL schema 38 and SQLite schema 26 add the column. Runtimes record no instant below schema 38. To roll back, restore the backup taken before the migration. The maintenance catalog fingerprint changes at schema 38.
+- `next-work`, with or without `--project` and `--explain`, states for each item whether the store holds a reason not to start it: `graph_ready`, `dispatch_admissible` (`false` or `"unknown"`, never `true`) and `reasons`. An item with neither a doc ref nor a `No doc:` decision is reported as `false`. Each reason lists the operations it `blocks`: a claim refused by active maintenance, a report awaiting its verifier or an unenforced verification profile is reported, and the item is `false` when every operation you may use is refused. See `docs/guides/project-scope.md`.
+- Add dispatch holds: `event add --type dispatch-hold` sets or clears a gate that no dependency can express. The payload is checked, a clear names the hold it ends, and `maintain carryover` copies active holds. `next-work --explain`, `usage --context`, `handoff` and `session resume` now give one next action by one rule, and text output prints its reason. It skips held and refused items, and the new kind `document-ready-item` names an item that lacks only a document. Holds do not refuse reservations, leases or status changes.
+- `next-work --project --explain` works in served mode. `work.project.next-work-explain` now returns each repository's explanation under `next_work` and project counts under `summary`. Upgrade the server first; no migration is needed.
+- **Changed output:** an open item without a doc ref or a `No doc:` note is now suggested as `document-ready-item`, not `start-ready-item`. The served kind `triage-unreserved-active-item` is now `resume-unreserved-active-item`. `status` suggests a reservation only for the next action.
+- `reservation reserve --write-scope PATTERN` records which repository paths the work expects to change, in the Release's acceptance contract. It is a declaration only: nothing is blocked, and a Release without one has an unknown scope. See `docs/reference/write-scope.md`.
+- `reservation reserve --expected-revision` refuses the reservation if the item has changed since it was read.
+- Releases without a write scope keep the same digest.
+- `work.effect.export-proposal-v4` and `work.effect.basis-v2` carry a Release's declared write scope. The earlier versions are unchanged and refuse such a Release. **Upgrade order:** upgrade the server and every consumer of proposal exports or effect bases before declaring a scope on work that proposes effects.
+- A `write_scope` stored by an older version that is not a valid scope reads as no declared scope, with a warning in text and JSON. It no longer blocks effect acceptance or the offline reserve journal. Stored bytes and digests are unchanged.
+- Write scopes of active reservations are not compared yet.
+- Remove the unreachable direct PostgreSQL client from the CLI. `SPRINTCTL_BACKEND=remote` and `remote` repository markers are still refused with the same migration guidance, and `remote-schema`, `migrate-to-remote`, `remote-backfill` and `db recover-from-remote` are unchanged.
+- `sync` and `repo list`, which only that client could run, still exit 1 but no longer advise `SPRINTCTL_BACKEND=remote`. Use `authority sync` in served mode.
+- A connection string in a setting or argument that expects something else, such as `SPRINTCTL_DB` or `--repo-id`, is refused by name and not repeated. Errors for a rejected backend, repository name, profile, threshold, timeout or mode name the setting and what it expects, without the value.
+- **Changed output:** when a served command fails, a refusal keeps its code and message. Any other failure is reported as a fixed reason and the error type, for example `the server did not answer in time (ReadTimeout)`.
+- `doctor` no longer shows `SPRINTCTL_REPO_ID` when the backend configuration is refused.
+- Current documentation describes advisory reservations. The retired claim, heartbeat and proof instructions are gone.
 
 ## 0.34.0
 
