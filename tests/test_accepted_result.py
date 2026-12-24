@@ -1425,6 +1425,7 @@ def test_a_plain_import_reports_no_retained_history(runner, conn, sprint, tmp_pa
     written["claim_history"] = [{"id": 1, "work_item_id": 99}]
     (tmp_path / "plain.json").write_text(json.dumps(written))
     assert "Retained" not in run(runner, "import", "--file", tmp_path / "plain.json")
+    assert conn.execute("SELECT count(*) FROM claim_history").fetchone()[0] == 0
     assert run(runner, "export", "--sprint-id", 999, code=1) == "Sprint #999 not found.\n"
 
 
@@ -1467,3 +1468,12 @@ def test_a_claim_of_an_older_export_may_lack_a_column(runner, conn, sprint, tmp_
     path.write_text(json.dumps(written))
     run(runner, "import", "--file", path)
     assert [row["claim_type"] for row in conn.execute("SELECT claim_type FROM claim_history ORDER BY rowid")] == ["execute", None]
+
+
+def test_an_edit_of_the_source_item_is_history_on_the_copy(runner, conn, sprint, tmp_path):
+    item = db.create_work_item(conn, sprint, db.get_or_create_track(conn, sprint, "main"), "Plain")
+    run(runner, "item", "edit", "--id", item, "--description", "Exact", "--actor", "a")
+    path = tmp_path / "x.json"
+    run(runner, "export", "--sprint-id", sprint, "--output", path)
+    assert "Retained 1 reserved" in run(runner, "import", "--file", path)
+    assert [row["event_type"] for row in db.list_events(conn, sprint + 1)].count("item-edited-imported") == 1

@@ -10,8 +10,9 @@ import pytest
 from sprintctl import accepted_result, db, effect_attempt as contract, pg
 from tests.pg._shared import PG_MARKS
 from tests.pg.test_effect_attempt import APPLIER, _app, attempts_store, current, opened  # noqa: F401
-from tests.pg.test_effect_intent import _get
+from tests.pg.test_effect_intent import _app as _owner_app, _get
 from tests.pg.test_project_deps import migrated, project  # noqa: F401
+from tests.pg.test_protected_artifact_acceptance import CHECKER, accept, receipt, setup
 from tests.pg.test_served_decisions import env  # noqa: F401
 from tests.test_accepted_result_served import ServedExportContract
 
@@ -41,6 +42,8 @@ def source(tmp_path, store):
                             expected_revision=db.item_status_revision(db.get_work_item(conn, item)))
     db.create_event(conn, sprint, actor="worker", event_type="finding", work_item_id=item, payload={"summary": "Checked"})
     db.record_decision(conn, item, "accept", actor="owner", rationale="ok", evidence_digests=["a" * 64])
+    conn.execute("INSERT INTO release_commit (release_digest, commit_sha) SELECT release_digest, ? FROM work_release", ("b" * 40,))
+    conn.commit()
     yield conn, item
     conn.close()
 
@@ -62,8 +65,10 @@ def test_a_sqlite_result_keeps_its_records_joins_and_classes_in_postgresql(sourc
     assert after["closure"]["missing"] == 0
     assert {row["type"] for row in after["links"]} >= {
         "item-terminal-decision", "decision-release", "decision-evidence", "attempt-release", "event-decision",
-        "event-attempt", "release-item",
+        "event-attempt", "release-item", "commit-release",
     }
+    with pytest.raises(accepted_result.PacketError, match="was not found"):
+        _packet(store.repo_id, pg, store, 1)
 
 
 @pytest.mark.parametrize("table,shows", [
@@ -99,6 +104,24 @@ def test_real_protected_effect_records_join_the_item_they_name(attempts_store): 
     assert [row["type"] for row in partial["links"] if row["state"] == "missing"] == ["attempt-history"]
     with pytest.raises(accepted_result.PacketError, match="different repository"):
         accepted_result.create("other", *base, effects=reads)
+
+
+def test_a_real_protected_receipt_joins_its_intent_and_run_evidence(store):
+    item, reservation, intent = setup(store)
+    ref, _, body = receipt(store, intent, pg.get_release(store, reservation["release_digest"]))
+    accept(_owner_app(store), intent, ref)
+    entry = _owner_app(store).invoke("work.evidence.entry-v1", {"run_id": ref["run_id"], "chain_seq": 0}, CHECKER)
+    base = accepted_result.read_store(pg, store, item)
+    supplied = [{"repo_id": store.repo_id, "intent": _get(store, intent["intent_id"])}, entry]
+    packet = accepted_result.create(store.repo_id, *base, effects=supplied)
+    store.conn.rollback()
+    assert accepted_result.inspect(packet)["integrity"]["problems"] == []
+    held = {row["type"]: row["content"] for row in packet["records"]}
+    assert held["protected_receipt"]["receipt"] == body and held["evidence"]["item_id"] == ref["item_id"]
+    states = {(row["type"], row["state"]) for row in packet["links"]}
+    assert states >= {("intent-receipt", "present"), ("receipt-intent", "present"), ("receipt-evidence", "present")}
+    past = _owner_app(store).invoke("work.evidence.entry-v1", {"run_id": ref["run_id"], "chain_seq": 1}, CHECKER)
+    assert accepted_result.read_effect(past, store.repo_id) == []
 
 
 class TestServedExport(ServedExportContract):
