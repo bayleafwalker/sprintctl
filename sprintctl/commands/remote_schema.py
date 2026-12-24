@@ -38,6 +38,14 @@ def _remote_schema_store(pg_url: str | None):
         ) from exc
 
 
+def _historical_storage_text(handshake) -> str:
+    """Optional storage must be visibly present or absent, never assumed."""
+    from ..historical_import_schema import storage_state
+
+    state = storage_state(handshake.get("capabilities", {}).get("historical_import_storage"))
+    return "" if state is None else f" historical_import_storage={state}"
+
+
 @remote_schema.command("check")
 @click.option("--url", "pg_url", default=None, help="Postgres URL (default: $SPRINTCTL_URL)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the compatibility handshake as JSON")
@@ -59,6 +67,7 @@ def remote_schema_check_cmd(pg_url: str | None, as_json: bool) -> None:
             f"work_api={handshake['work_api_version']} "
             f"remote_schema={actual if actual is not None else 'missing'} "
             f"compatible={'yes' if handshake['compatible'] else 'no'}"
+            f"{_historical_storage_text(handshake)}"
         )
     if not handshake["compatible"]:
         raise click.exceptions.Exit(1)
@@ -67,13 +76,14 @@ def remote_schema_check_cmd(pg_url: str | None, as_json: bool) -> None:
 @remote_schema.command("migrate")
 @click.option("--url", "pg_url", default=None, help="Migration-role Postgres URL (default: $SPRINTCTL_URL)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the migration result as JSON")
-def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool) -> None:
+@click.option("--target-version", type=int, default=None, help="Stage an older supported schema version (35 or later) instead of the latest")
+def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool, target_version: int | None) -> None:
     """Apply serialized idempotent migrations with a migration-role credential."""
     from .. import pg_migrations as _pg_migrations
 
     store = _remote_schema_store(pg_url)
     try:
-        result = _pg_migrations.migrate_schema(store)
+        result = _pg_migrations.migrate_schema(store, target_version=target_version)
     finally:
         store.conn.close()
     if as_json:
@@ -83,6 +93,7 @@ def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool) -> None:
         click.echo(
             f"remote schema {result['from_version']} -> {result['to_version']}; "
             f"applied={versions or 'none'}"
+            f"{_historical_storage_text(result['compatibility'])}"
         )
         refolded = result.get("capability_receipts_refolded")
         if refolded is not None:

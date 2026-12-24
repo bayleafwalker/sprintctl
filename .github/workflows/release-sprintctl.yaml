@@ -45,9 +45,15 @@ jobs:
     permissions:
       contents: read
 
+  historical-import-integration:
+    name: Historical Import Integration
+    uses: ./.github/workflows/historical-import-integration.yml
+    permissions:
+      contents: read
+
   publish:
     name: Build, attest, and publish the Sprintctl wheel
-    needs: [tests, gateway-admission]
+    needs: [tests, gateway-admission, historical-import-integration]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Sprintctl at the release tag

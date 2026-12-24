@@ -6,7 +6,7 @@ import pytest
 
 from sprintctl import pg, pg_migrations, run_invocation_schema, effect_verification_export_index
 from sprintctl import (
-    agent_inbox_schema, approval_schema, delegation_schema, lease_basis_schema,
+    agent_inbox_schema, approval_schema, historical_import_schema, delegation_schema, lease_basis_schema,
     operator_request_schema, continuation_receipt_schema, work_currentness_schema, recipient_binding_schema,
     recipient_delivery_schema, agent_capability_schema,
 )
@@ -83,6 +83,17 @@ class _SchemaCursor:
     rowcount = 0
 
     def fetchall(self):
+        # Historical import is not provisioned in this fake.
+        if "obj_description(to_regclass('evidence_item')" in self._query:
+            return [(None,)]
+        if "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname='work_evidence')" in self._query:
+            return [(False,)]
+        if "FROM evidence_item WHERE kind='historical-source/v1'" in self._query:
+            return [(False,)]
+        if "has_table_privilege(to_regclass('evidence_item')" in self._query:
+            return [(True,)]
+        if "FROM pg_namespace WHERE nspname='work_evidence'" in self._query:
+            return []
         # Schema 14 folds retired capability receipts; this fake holds none.
         if "FROM authority_decision ad" in self._query or "FROM event e" in self._query:
             return []
@@ -96,6 +107,8 @@ class _SchemaCursor:
         raise AssertionError(f"unexpected fetchall for query: {self._query}")
 
     def fetchone(self):
+        if "AS historical_namespace_populated" in self._query:
+            return {"historical_namespace_populated": False}
         if "WITH names(name) AS (VALUES ('work_run_invocation_binding')" in self._query:
             # This fake models schemas before migration 23, so none of the
             # append-only invocation binding/attempt objects exist yet.
@@ -235,7 +248,7 @@ def _stub_invocation_catalog_for_schema_state_fakes(monkeypatch):
 
     monkeypatch.setattr(agent_inbox_schema, "inspect_catalog", inspect_agent_inbox)
 
-    def inspect_approval(cur):
+    def inspect_approval(cur, *, historical_guard=False):
         available = cur._conn.approval_installed
         return {
             "table_count": 1 if available else 0,
@@ -246,6 +259,13 @@ def _stub_invocation_catalog_for_schema_state_fakes(monkeypatch):
         }
 
     monkeypatch.setattr(approval_schema, "inspect_catalog", inspect_approval)
+
+    def historical_rows(cur, query, params=None):
+        # The real helper needs psycopg's row factory, absent without the remote extra.
+        cur.execute(query, params)
+        return [list(row) for row in cur.fetchall()]
+
+    monkeypatch.setattr(historical_import_schema, "_rows", historical_rows)
 
     def inspect_delegation(cur):
         available = cur._conn.delegation_installed
@@ -428,6 +448,11 @@ def test_runtime_compatibility_probe_is_read_only_and_publishes_work_api():
                 "expected_catalog_fingerprint": agent_capability_schema.EXPECTED_CATALOG_FINGERPRINT,
                 "available": True,
                 "complete": True,
+            },
+            "historical_import_storage": {
+                "available": False,
+                "complete": True,
+                "catalog_fingerprint": None,
             },
             "work_lease_basis_storage": {
                 "schema_version": "sprintctl-work-lease-basis/v1",
