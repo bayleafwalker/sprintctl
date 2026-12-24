@@ -433,9 +433,16 @@ def test_deep_payload_is_a_named_damaged_record(producer):
     paths, _ = producer
     with sqlite3.connect(paths.outbox_path) as conn:
         conn.execute("DROP TRIGGER outbox_record_is_immutable_update")
-        conn.execute("UPDATE outbox_record SET payload=?", ("[" * 2000 + "0" + "]" * 2000,))
+        payload = "[" * 2000 + "0" + "]" * 2000
+        conn.execute("UPDATE outbox_record SET payload=?", (payload,))
+    # Python 3.11 cannot decode this depth, so there no command can read the record.
+    try:
+        json.loads(payload, object_pairs_hook=dict)
+        reason = "local-record-invalid"
+    except RecursionError:
+        reason = "local-record-unreadable"
     check = doctor.local_snapshot(paths.outbox_path)
-    assert (check["status"], check["reason"], check["origin_seq"]) == ("fail", "local-record-invalid", 1)
+    assert (check["status"], check["reason"], check["origin_seq"]) == ("fail", reason, 1)
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
