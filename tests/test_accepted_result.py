@@ -1495,10 +1495,12 @@ PLAIN = {
     **dict.fromkeys(["Claim_Token", "CLAIM-TOKEN", "claimToken", "claimtoken", "claim token"], "claim_token"),
     **dict.fromkeys(["hostName", "host_name", "HOSTNAME"], "hostname"), "worktreehost": "worktree_host",
     **dict.fromkeys(["sessionId", "sessionid", "sessionID", "session", "SESSION", "hunter2_session", "hunter2sessionid",
-                     "ownerSession", "OWNERSession", "OWNERSESSIONID", "session_ids", "super_session_id", "my_sessionid"], "session_id"),
+                     "ownerSession", "OWNERSession", "OWNERSESSIONID", "session_ids", "super_session_id", "my_sessionid",
+                     "jobsessionid", "JOBSESSIONID", "jobsession_id", "usersession", "session_uuid"], "session_id"),
 }
 PRIVATE_NAMES = list(PLAIN)
-NOT_PRIVATE = dict.fromkeys(["possession", "possession_id", "supersession_id", "supersessionId", "possessionid", "obsession_id", "host"], 1)
+NOT_PRIVATE = dict.fromkeys(["possession", "possession_id", "supersession_id", "supersessionId", "possessionid", "obsession_id", "item_possession_id",
+                             "itemPossessionId", "repossession", "host"], 1)
 
 
 @pytest.mark.parametrize("name", PRIVATE_NAMES)

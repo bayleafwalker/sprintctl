@@ -129,11 +129,11 @@ _KNOWN = {_plain(name): name for name in _PRIVATE}
 
 
 def _session_field(name: str) -> bool:
-    # "session" is a whole word where the name has words: a possession or supersession is not one.
-    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
-    if re.search(r"(^|[\W_])session([\W_]*ids?)?[\W_]*$", words):
-        return True
-    return re.search(r"(?<!pos)(?<!super)(?<!ob)sessionids?$", _plain(name)) is not None
+    if re.search(r"session((uu)?ids?)?$", _plain(name)) is None:
+        return False
+    # Not a session: the whole words possession, supersession and obsession.
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
+    return re.search(r"(^|[\W_])((re|dis|pre)?pos|super|ob)session([\W_]*(uu)?ids?)?[\W_]*$", words) is None
 
 
 def _private_field(name: str) -> bool:
