@@ -1379,6 +1379,17 @@ class WorkApplication:
         }
         return {"repo_id": self.repo_id, "capability": capability}
 
+    def _maintenance_effect_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Project a lifecycle effect onto its published, closed result schema.
+
+        The receipt's database decision instant stays owner-side evidence:
+        the published result contracts do not declare it.
+        """
+        return {
+            "repo_id": self.repo_id,
+            **{key: value for key, value in result.items() if key != "decided_at"},
+        }
+
     def _maintenance_prepare(
         self, arguments: dict[str, Any], context: InvocationContext
     ) -> dict[str, Any]:
@@ -1402,7 +1413,7 @@ class WorkApplication:
             actor=context.identity.actor,
             at=self._maintenance_now(),
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def _maintenance_transition(
         self, arguments: dict[str, Any], context: InvocationContext
@@ -1421,7 +1432,7 @@ class WorkApplication:
             effect_ref=arguments.get("effect_ref"),
             reconciliation=arguments.get("reconciliation"),
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def _maintenance_resource_prepare(
         self, arguments: dict[str, Any], context: InvocationContext
@@ -1438,7 +1449,7 @@ class WorkApplication:
             envelope=envelope, actor=context.identity.actor,
             at=self._maintenance_now(), resource=True,
         )
-        return {"repo_id": self.repo_id, **result}
+        return self._maintenance_effect_result(result)
 
     def maintenance_resource_reference(self, result: dict[str, Any]) -> dict[str, Any]:
         """Owner decoder registered at Vuoro's service composition boundary."""

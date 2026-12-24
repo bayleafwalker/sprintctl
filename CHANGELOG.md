@@ -4,7 +4,7 @@
 
 - Add PostgreSQL schema 36: private, append-only storage for imported historical evidence, written only by a dedicated importer role against an approved manifest. Imported records never count as decisions, execution facts or authority.
 - The storage is installed only where a deployment provisions the `work_evidence` namespace and importer role. Other deployments run `remote-schema migrate` as before and need no new role. See `docs/reference/postgres-schema-compatibility.md`.
-- Runtimes accept schemas 32–37. Releases up to 0.34.0 refuse schema 36, so upgrade every service that shares a database before migrating it.
+- Runtimes accept schemas 32–38. Releases up to 0.34.0 refuse schema 36, so upgrade every service that shares a database before migrating it.
 - Evidence kind `historical-source/v1` and references starting `historical-material:` are reserved for the importer.
 - Add `remote-schema migrate --target-version` to stage an older supported schema (35 or later).
 - **Upgrade effect:** PostgreSQL schema 37 stores dependencies between repositories. A runtime without it refuses the schema, so upgrade every service before migrating.
@@ -12,6 +12,8 @@
 - `item dep add` refuses a dependency that would close a cycle through another repository. Cycles inside one repository are accepted as before.
 - `maintain carryover` copies dependencies on and from other repositories.
 - Recovery, backfill and work archives report how many dependencies between repositories they leave out, and `--replace` is refused while an active one names an item of the repository.
+- New maintenance capability receipts record `decided_at`, the exact database instant that decided admissibility. Earlier receipts have none and read as unknown; `created_at` stays the audit time. Served result contracts are unchanged.
+- PostgreSQL schema 38 and SQLite schema 26 add the column. Runtimes record no instant below schema 38. To roll back, restore the backup taken before the migration. The maintenance catalog fingerprint changes at schema 38.
 
 ## 0.34.0
 

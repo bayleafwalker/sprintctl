@@ -99,15 +99,15 @@ never silently substituted.
 Only observation-classified events (see `contracts.SPRINTCTL_RECORD_TYPE_CLASSES`)
 are appended to the normal durable outbox and, from there, into the
 cached projection -- authority commands (item status/title/assignee changes,
-claim mutations, sprint transitions) are never mirrored. This bounds what a
+reservation changes, sprint transitions) are never mirrored. This bounds what a
 guarded read can honestly reconstruct:
 
 | Read surface | Projection-backed content | Always backend-sourced |
 |---|---|---|
-| `item show` | The item's event/notes history (`events`), reconstructed from cached observation records filtered by `refs.work_item_id` | Item core fields (status, title, assignee, sprint), refs, claims, deps |
+| `item show` | The item's event/notes history (`events`), reconstructed from cached observation records filtered by `refs.work_item_id` | Item core fields (status, title, assignee, sprint), refs, reservations, deps |
 | `item list` | none | The full listing (requires materialized item-table state the cache does not have) |
 | `next-work` | none | Ready-item suggestions (requires item/dependency state) |
-| `usage --context` | none | Sprint summary, claims, ready/blocked/stale items, recent decisions |
+| `usage --context` | none | Sprint summary, reservations, ready/blocked/stale items, recent decisions |
 
 `item show` is therefore the one surface where `source` can read
 `"projection"`; the other three surfaces always disclose freshness (when the
@@ -118,7 +118,7 @@ backend-mode behavior. `item list --json` and `next-work --json` (without
 the `"projection"` key entirely; use `sprintctl projection-reads status --json`
 to check freshness for those two commands.
 
-Extending materialized coverage to item/sprint/claim state would require
+Extending materialized coverage to item/sprint/reservation state would require
 either mirroring authority-command effects into the cache (a write-path
 change explicitly out of this item's scope) or a separate read-model
 materializer outside `sprintctl/projection.py`'s existing ingest-envelope

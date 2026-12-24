@@ -341,6 +341,21 @@ def revision(capability_id: str, state: str, number: int) -> str:
     return f"maintenance-capability:{capability_id}@{state}:{number}"
 
 
+def _instant(value: Any) -> str | None:
+    """Render a stored decision instant in one form; ``None`` means unknown.
+
+    Receipts written before the ``decided_at`` column existed have no recorded
+    instant.  It stays unknown: ``created_at`` is audit time, not a substitute.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = _time(value, "decided_at")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def _request_id(value: str) -> str:
     try:
         return str(UUID(value))
@@ -441,12 +456,12 @@ class SQLiteMaintenanceCapabilityStore:
             next_revision = current["revision"] + 1
             self.conn.execute("UPDATE maintenance_capability SET state = ?, revision = ?, next_sequence = ?, updated_at = ? WHERE capability_id = ? AND revision = ?", (target, next_revision, next_sequence, at, capability_id, current["revision"]))
             result_revision = revision(capability_id, target, next_revision)
-            self._receipt(capability_id, request_id, action, outcome, current["state"], target, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, at)
+            recorded = self._receipt(capability_id, request_id, action, outcome, current["state"], target, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, at, decided_at)
             from .maintenance_resource import MaintenanceResourceStore
             if MaintenanceResourceStore.schema_exists(self):
                 MaintenanceResourceStore(self).record_if_registered(capability_id, commit=False)
             self.conn.commit()
-            return {"capability_id": capability_id, "request_id": request_id, "action": action, "outcome": outcome, "state": target, "revision": result_revision, "duplicate": False}
+            return {"capability_id": capability_id, "request_id": request_id, "action": action, "outcome": outcome, "state": target, "revision": result_revision, "decided_at": recorded, "duplicate": False}
         except Exception:
             self.conn.rollback()
             raise
@@ -503,18 +518,19 @@ class SQLiteMaintenanceCapabilityStore:
             # Audit time cannot admit a stale window or refuse a valid one.
             # Observe the database after acquiring the writer transaction and
             # checking exact replay, just as transitions do.
-            if self._decision_time() >= frozen.expires_at:
+            decided_at = self._decision_time()
+            if decided_at >= frozen.expires_at:
                 raise MaintenanceCapabilityError("expired envelopes cannot be prepared")
             if self.conn.execute("SELECT 1 FROM maintenance_capability WHERE capability_id = ?", (capability_id,)).fetchone():
                 raise MaintenanceCapabilityError("capability_id already exists; capabilities cannot be renewed or replaced")
             self.conn.execute("INSERT INTO maintenance_capability (capability_id, envelope_id, envelope_digest, envelope_json, plan_ref, operator_identity, not_before, expires_at, state, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 1, ?, ?)", (capability_id, frozen.envelope_id, frozen.digest, envelope_json, frozen.plan_ref, frozen.operator, frozen.not_before.isoformat(), frozen.expires_at.isoformat(), at, at))
             result_revision = revision(capability_id, "prepared", 1)
-            self._receipt(capability_id, request_id, "prepare", "accepted", None, "prepared", result_revision, None, None, None, None, digest, actor, at)
+            recorded = self._receipt(capability_id, request_id, "prepare", "accepted", None, "prepared", result_revision, None, None, None, None, digest, actor, at, decided_at)
             if resource:
                 from .maintenance_resource import MaintenanceResourceStore
                 MaintenanceResourceStore(self).record_current_in_transaction(capability_id)
             self.conn.commit()
-            return {"capability_id": capability_id, "request_id": request_id, "action": "prepare", "outcome": "accepted", "state": "prepared", "revision": result_revision, "duplicate": False}
+            return {"capability_id": capability_id, "request_id": request_id, "action": "prepare", "outcome": "accepted", "state": "prepared", "revision": result_revision, "decided_at": recorded, "duplicate": False}
         except Exception:
             self.conn.rollback()
             raise
@@ -526,10 +542,11 @@ class SQLiteMaintenanceCapabilityStore:
         row = dict(row)
         if row["request_digest"] != digest:
             raise MaintenanceCapabilityError("request_id replay changed immutable request content")
-        return {"capability_id": capability_id, "request_id": request_id, "action": row["action"], "outcome": row["outcome"], "state": row["to_state"], "revision": row["result_revision"], "duplicate": True}
+        return {"capability_id": capability_id, "request_id": request_id, "action": row["action"], "outcome": row["outcome"], "state": row["to_state"], "revision": row["result_revision"], "decided_at": _instant(row["decided_at"]), "duplicate": True}
 
-    def _receipt(self, capability_id: str, request_id: str, action: str, outcome: str, from_state: str | None, to_state: str, result_revision: str, step_id: str | None, command_ref: str | None, effect_ref: str | None, audit_bundle_json: str | None, digest: str, actor: str, at: str) -> None:
-        self.conn.execute("INSERT INTO maintenance_capability_receipt (capability_id, request_id, action, outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, request_digest, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (capability_id, request_id, action, outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, at))
+    def _receipt(self, capability_id: str, request_id: str, action: str, outcome: str, from_state: str | None, to_state: str, result_revision: str, step_id: str | None, command_ref: str | None, effect_ref: str | None, audit_bundle_json: str | None, digest: str, actor: str, at: str, decided_at: datetime) -> str | None:
+        self.conn.execute("INSERT INTO maintenance_capability_receipt (capability_id, request_id, action, outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, request_digest, actor, created_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (capability_id, request_id, action, outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, at, _instant(decided_at)))
+        return _instant(decided_at)
 
     def _require_zero_active_reservations(self, now: datetime) -> None:
         row = self.conn.execute("SELECT COUNT(*) AS count FROM reservation WHERE state = 'active'", ()).fetchone()
@@ -607,19 +624,20 @@ class PostgresMaintenanceCapabilityStore:
                         MaintenanceResourceStore(self).record_current_in_transaction(capability_id)
                     self.conn.commit()
                     return duplicate
-                if self._decision_time(cur) >= frozen.expires_at:
+                decided_at = self._decision_time(cur)
+                if decided_at >= frozen.expires_at:
                     raise MaintenanceCapabilityError("expired envelopes cannot be prepared")
                 cur.execute("SELECT 1 FROM maintenance_capability WHERE repo_id = %s AND capability_id = %s FOR UPDATE", (self.repo_id, capability_id))
                 if cur.fetchone():
                     raise MaintenanceCapabilityError("capability_id already exists; capabilities cannot be renewed or replaced")
                 cur.execute("INSERT INTO maintenance_capability (repo_id, capability_id, envelope_id, envelope_digest, envelope_json, plan_ref, operator_identity, not_before, expires_at, state, revision, created_at, updated_at) VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,'prepared',1,%s,%s)", (self.repo_id, capability_id, frozen.envelope_id, frozen.digest, _canonical(envelope).decode(), frozen.plan_ref, frozen.operator, frozen.not_before, frozen.expires_at, now, now))
                 result_revision = revision(capability_id, "prepared", 1)
-                self._receipt(cur, capability_id, request_id, "prepare", "accepted", None, "prepared", result_revision, None, None, None, None, digest, actor, now)
+                recorded = self._receipt(cur, capability_id, request_id, "prepare", "accepted", None, "prepared", result_revision, None, None, None, None, digest, actor, now, decided_at)
                 if resource:
                     from .maintenance_resource import MaintenanceResourceStore
                     MaintenanceResourceStore(self).record_current_in_transaction(capability_id)
             self.conn.commit()
-            return {"capability_id": capability_id, "request_id": request_id, "action": "prepare", "outcome": "accepted", "state": "prepared", "revision": result_revision, "duplicate": False}
+            return {"capability_id": capability_id, "request_id": request_id, "action": "prepare", "outcome": "accepted", "state": "prepared", "revision": result_revision, "decided_at": recorded, "duplicate": False}
         except Exception:
             self.conn.rollback()
             raise
@@ -703,12 +721,12 @@ class PostgresMaintenanceCapabilityStore:
                 next_revision = current["revision"] + 1
                 cur.execute("UPDATE maintenance_capability SET state=%s, revision=%s, next_sequence=%s, updated_at=%s WHERE repo_id=%s AND capability_id=%s AND revision=%s", (target, next_revision, next_sequence, now, self.repo_id, capability_id, current["revision"]))
                 result_revision = revision(capability_id, target, next_revision)
-                self._receipt(cur, capability_id, request_id, action, outcome, current["state"], target, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, now)
+                recorded = self._receipt(cur, capability_id, request_id, action, outcome, current["state"], target, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, now, decided_at)
                 from .maintenance_resource import MaintenanceResourceStore
                 if MaintenanceResourceStore.schema_exists(self):
                     MaintenanceResourceStore(self).record_if_registered(capability_id, commit=False)
             self.conn.commit()
-            return {"capability_id": capability_id, "request_id": request_id, "action": action, "outcome": outcome, "state": target, "revision": result_revision, "duplicate": False}
+            return {"capability_id": capability_id, "request_id": request_id, "action": action, "outcome": outcome, "state": target, "revision": result_revision, "decided_at": recorded, "duplicate": False}
         except Exception:
             self.conn.rollback()
             raise
@@ -758,14 +776,16 @@ class PostgresMaintenanceCapabilityStore:
         return dict(row) if row else None
 
     def _duplicate(self, cur: Any, capability_id: str, request_id: str, digest: str) -> dict[str, Any] | None:
-        cur.execute("SELECT * FROM maintenance_capability_receipt WHERE repo_id=%s AND capability_id=%s AND request_id=%s", (self.repo_id, capability_id, request_id))
+        # Through to_jsonb the column reads as NULL on a schema that predates it,
+        # and a prepared statement survives the migration that adds it.
+        cur.execute("SELECT action,outcome,to_state,result_revision,request_digest,to_jsonb(r)->>'decided_at' AS decided_at FROM maintenance_capability_receipt r WHERE repo_id=%s AND capability_id=%s AND request_id=%s", (self.repo_id, capability_id, request_id))
         row = cur.fetchone()
         if row is None:
             return None
         row = dict(row)
         if row["request_digest"] != digest:
             raise MaintenanceCapabilityError("request_id replay changed immutable request content")
-        return {"capability_id": capability_id, "request_id": request_id, "action": row["action"], "outcome": row["outcome"], "state": row["to_state"], "revision": row["result_revision"], "duplicate": True}
+        return {"capability_id": capability_id, "request_id": request_id, "action": row["action"], "outcome": row["outcome"], "state": row["to_state"], "revision": row["result_revision"], "decided_at": _instant(row["decided_at"]), "duplicate": True}
 
     def _decision_time(self, cur: Any) -> datetime:
         """Database-observed instant that authorizes this transition.
@@ -783,5 +803,12 @@ class PostgresMaintenanceCapabilityStore:
             value = value.replace(tzinfo=timezone.utc)
         return value
 
-    def _receipt(self, cur: Any, capability_id: str, request_id: str, action: str, outcome: str, from_state: str | None, to_state: str, result_revision: str, step_id: str | None, command_ref: str | None, effect_ref: str | None, audit_bundle_json: str | None, digest: str, actor: str, at: datetime) -> None:
-        cur.execute("INSERT INTO maintenance_capability_receipt (repo_id,capability_id,request_id,action,outcome,from_state,to_state,result_revision,step_id,command_ref,effect_ref,audit_bundle_json,request_digest,actor,created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)", (self.repo_id, capability_id, request_id, action, outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, at))
+    def _receipt(self, cur: Any, capability_id: str, request_id: str, action: str, outcome: str, from_state: str | None, to_state: str, result_revision: str, step_id: str | None, command_ref: str | None, effect_ref: str | None, audit_bundle_json: str | None, digest: str, actor: str, at: datetime, decided_at: datetime) -> str | None:
+        """Append the receipt; return the decision instant it recorded, if any."""
+        # A supported schema may predate the column.  _duplicate has already
+        # read this table in the same transaction, so its lock keeps a
+        # migration from adding the column between this check and the INSERT.
+        cur.execute("SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'maintenance_capability_receipt'::regclass AND attname = 'decided_at' AND NOT attisdropped) AS present")
+        column, placeholder, instant = (",decided_at", ",%s", (decided_at,)) if cur.fetchone()["present"] else ("", "", ())
+        cur.execute("INSERT INTO maintenance_capability_receipt (repo_id,capability_id,request_id,action,outcome,from_state,to_state,result_revision,step_id,command_ref,effect_ref,audit_bundle_json,request_digest,actor,created_at" + column + ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s" + placeholder + ")", (self.repo_id, capability_id, request_id, action, outcome, from_state, to_state, result_revision, step_id, command_ref, effect_ref, audit_bundle_json, digest, actor, at, *instant))
+        return _instant(decided_at) if instant else None

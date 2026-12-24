@@ -82,7 +82,7 @@ SPRINT_KINDS = ("active_sprint", "backlog", "archive")
 
 # Single source of truth for the local schema version; init_db() must end by
 # migrating to exactly this version, and doctor compares databases against it.
-CURRENT_SCHEMA_VERSION = 25
+CURRENT_SCHEMA_VERSION = 26
 RESERVATION_ROLES = _reservation.ROLES
 DEFAULT_RESERVATION_ROLE = _reservation.DEFAULT_ROLE
 ReservationConflict = _reservation.ReservationConflict
@@ -1207,6 +1207,16 @@ def _migration_25(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_26(conn: sqlite3.Connection) -> None:
+    """Record the database decision instant on maintenance receipts.
+
+    Existing receipts keep NULL, which reads as unknown.
+    """
+    columns = conn.execute("PRAGMA table_info(maintenance_capability_receipt)").fetchall()
+    if "decided_at" not in {column[1] for column in columns}:
+        conn.execute("ALTER TABLE maintenance_capability_receipt ADD COLUMN decided_at text")
+
+
 def _run_migration(
     conn: sqlite3.Connection,
     target_version: int,
@@ -1261,7 +1271,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     _run_migration(conn, 22, _migration_22, foreign_keys_off=True)
     _run_migration(conn, 23, _migration_23)
     _run_migration(conn, 24, _migration_24)
-    _run_migration(conn, CURRENT_SCHEMA_VERSION, _migration_25)
+    _run_migration(conn, 25, _migration_25)
+    _run_migration(conn, CURRENT_SCHEMA_VERSION, _migration_26)
 
 
 # --- Sprint ---

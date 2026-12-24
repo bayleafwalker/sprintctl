@@ -4,24 +4,25 @@
 
 | Subject | State owner | Default depth | Primary anchors |
 |---|---|---:|---|
-| Claim ownership and handoff | SQLite or repository-scoped PostgreSQL claim rows | 2 | `sprintctl/db.py:create_claim`, `handoff_claim`; `sprintctl/pg.py` parity |
+| Reservation coordination (advisory) | SQLite or repository-scoped PostgreSQL `reservation` rows | 2 | `reserve`, `touch_reservation`, `reassign_reservation`, `release_reservation` in `sprintctl/db.py` and `sprintctl/pg.py`; [protocol](../../docs/protocols/reservation-model.md) |
+| Command arbitration and idempotency | PostgreSQL request and decision ledger | 2 | `sprintctl/authority.py:arbitrate_command`; `idempotent_write` in `sprintctl/pg.py` |
+| Hosted work lease | PostgreSQL `work_lease` rows | 2 | `acquire_lease`, `heartbeat_lease`, `complete_lease` in `sprintctl/pg.py` |
 | Item status and dependencies | Backend work-item and dependency rows | 1 | status/dependency functions in `sprintctl/db.py` and `sprintctl/pg.py` |
 | Event/history projections | Append-only event rows plus read surfaces | 1 | context, next-work, handoff, render builders |
 | Sprint close boundary | Atomic sprint status/event write | 2 | `sprintctl/db.py`, `sprintctl/pg.py`: `close_sprint_with_boundary_event` |
 | Work decisions and terminal status | Append-only `work_decision` rows plus the item's `terminal_decision_id`/`resolution` | 2 | `sprintctl/decisions.py`; `record_decision`/`_decide_locked` in `sprintctl/db.py` and `sprintctl/pg.py`; `sprintctl/authority.py:_handle_decision` |
-| Local recovery tokens | Local filesystem projection of claim proof | 1 | claim recovery helpers and CLI commands |
 | Document-linked work | sprintctl refs plus immutable repository documents | 1 | ref CRUD, item/resume surfaces, `docs/reference/doc-refs.md` |
 | Backend parity | SQLite and PostgreSQL implementations | 2 | `sprintctl/db.py`, `sprintctl/pg.py`, PostgreSQL integration tests |
 
-Escalate to Depth 3 for lease/fencing redesign, irreversible multi-object transitions, remote worker delegation, or semantics that cannot be covered by bounded independent-connection histories.
+Escalate to Depth 3 for changes to revision compare-and-swap or command idempotency, hosted lease/fencing redesign, irreversible multi-object transitions, remote worker delegation, or semantics that cannot be covered by bounded independent-connection histories.
 
 ## Required scenarios
 
-- Two independent actors create exclusive claims for one item concurrently on each backend.
-- Coordinator delegation competes with an unrelated exclusive claim.
-- Handoff rotates proof while the old owner attempts heartbeat, release, and status mutation.
-- Response loss occurs after claim create or handoff commit.
-- Expiry and reassignment occur at the boundary of backend time.
+- Two independent sessions change one item from the same revision: one write is accepted and the other is refused as stale, with no second row or event effect, on each backend.
+- Two independent sessions reserve one item concurrently on each backend: both commit and each later read reports the conflict.
+- `--interrupt-existing` displaces execution reservations only, records who did it, and the displaced session's touch is refused.
+- Response loss occurs after a command commits: an identical retry returns the first decision; changed content under the same identity is refused.
+- Response loss occurs after an advisory reserve: the caller lists reservations first, because a blind retry adds a second row; `work.reservation.reserve-v1` replays instead.
 - SQLite and PostgreSQL return equivalent accepted/rejected histories and public contract shapes.
 - A shaped item resolves to one immutable governing document revision or an explicit `no-doc:` decision.
 - Resume and close reconciliation detect missing, mutable, superseded, or revision-mismatched doc refs.
@@ -33,15 +34,14 @@ Escalate to Depth 3 for lease/fencing redesign, irreversible multi-object transi
 
 ## Current limitation to preserve in reports
 
-SQLite serializes claim creation with `BEGIN IMMEDIATE`. PostgreSQL serializes
-claim admission per repository-scoped item by locking the authoritative
-`work_item` row before checking and inserting claims. Independent-connection
-histories establish the bounded invariant that two overlapping unrelated
-exclusive claim attempts produce one acceptance and one rejection. Report this
-as `concurrency-tested` application-invariant evidence, not as a general
-cross-operation linearizability or fencing guarantee.
+Reservations are advisory: overlap is recorded and reported, never refused, so
+no report may describe one as ownership, a lease or a fence. SQLite serializes
+reservation creation with `BEGIN IMMEDIATE`; PostgreSQL takes a repository
+advisory lock. That serialization exists for the maintenance activation count,
+not to exclude a second session. Report overlap histories as
+`concurrency-tested` visibility evidence, not as general linearizability.
 
-Document linkage is a workflow convention in this rollout, not an enforced claim gate. Do not claim the CLI blocks an undocumented or draft-governed item.
+Document linkage is a workflow convention in this rollout, not an enforced gate. Do not claim the CLI blocks an undocumented or draft-governed item.
 
 Sprintctl performs no LLM inference, ratification, or publication. A decision
 records digests of its evidence and, once Releases exist, of its Release; the

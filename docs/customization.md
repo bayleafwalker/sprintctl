@@ -30,7 +30,7 @@ For most repos, start with this small set:
 
 - one startup script (`usage --context --json`, `next-work --json`, `git-context --json`)
 - one snapshot task (`render > docs/sprint-snapshots/...`)
-- one AGENTS.md section describing claim/startup/shutdown expectations
+- one AGENTS.md section describing reservation/startup/shutdown expectations
 - one example task-runner file (`Makefile` or `Justfile`)
 
 This yields most of the UX gain without increasing CLI surface area.
