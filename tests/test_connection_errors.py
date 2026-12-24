@@ -59,7 +59,7 @@ def _entry_points(source: Path, url: str) -> dict[str, tuple[list[str], str | No
         "remote-schema check": (["remote-schema", "check", "--json", "--url", url], None),
         "remote-schema migrate": (["remote-schema", "migrate", "--url", url], None),
         "migrate-to-remote": (["migrate-to-remote", "--db", str(source), "--repo-id", source.parent.name, "--yes", "--url", url], None),
-        "remote-backfill source": (["remote-backfill", "--source-url", url, "--url", url, "--repo-id", "r", "--yes"], None),
+        "remote-backfill source": (["remote-backfill", "--repo-id", "r", "--source-url", url, "--url", url, "--repo-id", "r", "--yes"], None),
         "environment": (["remote-schema", "check"], url),
         "doctor": (["doctor", "--json"], url),
         "status": (["status"], url),
@@ -199,7 +199,9 @@ MISPLACED = [
 #: Forms in which no password can be recognised for certain are refused as well.
 UNCLEAR = [
     "postgresql://u:Qx7Lk2Wv", "postgresql://u:Qx7Lk2Wv/Rt9Jm4Hs", "postgresql://u/x:Qx7Lk2Wv@h/w",
-    "postgresql://h/w?pass%77ord=Qx7Lk2Wv", "PGPASSWORD=Qx7Lk2Wv", "https://user:Qx7Lk2Wv@db.invalid/work",
+    "postgresql://h/w?pass%77ord=Qx7Lk2Wv", "PGPASSWORD=Qx7Lk2Wv", "postgresql+psycopg://u:Qx7Lk2Wv/Rt9Jm4Hs@h/w",
+    "postgresql+psycopg://u:Qx7Lk2Wv Rt9Jm4Hs@h/w", "postgresql+psycopg://u:Qx7Lk2Wv",
+    "postgresql:/u:Qx7Lk2Wv@h/w", "postgresql//u:Qx7Lk2Wv@h/w", "https://user:Qx7Lk2Wv@db.invalid/work",
 ]
 
 
@@ -243,6 +245,8 @@ def test_a_connection_string_in_another_setting_is_refused_by_name(args, setting
         ["item", "ref", "add", "--id", "1", "--type", "command", "--label", "migrate-to-remote", "--url", URL],
         ["--repo-id", "remote-schema", "session", "resume", "--url", URL],
         ["item", "status", "--id", "1", "--status", "active", "--reason", URL],
+        ["result", "packet", "create", "--acceptance", URL],
+        ["result", "packet", "create", f"--acceptance={URL}"],
     ],
 )
 def test_a_connection_string_in_another_argument_is_refused(args, workspace, runner):
@@ -250,6 +254,26 @@ def test_a_connection_string_in_another_argument_is_refused(args, workspace, run
     assert result.exit_code == 1
     assert "connection string" in result.output
     _assert_no_fragment(result.output)
+
+
+@pytest.mark.parametrize("args", [
+    ["remote-schema", "check", "--url", "postgresql://u:Qx7Lk2Wv", "Rt9Jm4Hs@h/w"],
+    ["remote-schema", "check", "--url=host=h password=Qx7Lk2Wv", "Rt9Jm4Hs"],
+    ["remote-schema", "check", "--url", "postgresql://u:Qx7Lk2Wv", "--Rt9Jm4Hs@h/w"],
+    ["migrate-to-remote", "--url", "postgresql://u:Qx7Lk2Wv", "Rt9Jm4Hs@h/w"],
+    ["remote-backfill", "--repo-id", "r", "--source-url", "postgresql://u:Qx7Lk2Wv", "Rt9Jm4Hs@h/w"],
+    ["remote-schema", "--url", "postgresql://u:Qx7Lk2Wv", "Rt9Jm4Hs@h/w"],
+])
+def test_the_rest_of_an_unquoted_connection_string_is_not_repeated(args, workspace, runner):
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 2
+    assert "put quotes around the connection string" in result.output
+    _assert_no_fragment(result.output)
+
+
+def test_other_usage_errors_still_name_the_word(workspace, runner):
+    assert "'extra'" in runner.invoke(cli, ["remote-schema", "check", "extra"]).output.replace("(extra)", "'extra'")
+    assert "itme" in runner.invoke(cli, ["itme"]).output
 
 
 BARE_SETTINGS = [
@@ -321,7 +345,8 @@ def test_ordinary_values_and_prose_are_left_alone():
         assert check(["item", "add", f"--title={text}"], {}) is None
     assert check(["--repo-id", "here", "remote-schema", "check", "--url", URL], {}) is None
     assert check(["takeup", "take", "--context", "the password = b field is unlabeled"], {}) is None
-    for link in ("https://h:443/a@b", "http://localhost:3000/@fs/x", "https://o.invalid/x?password=reset"):
+    for link in ("https://h:443/a@b", "http://localhost:3000/@fs/x", "https://o.invalid/x?password=reset",
+                 "https://www.postgresql.org/docs/", "https://h/postgresql/x"):
         assert check(["item", "ref", "add", "--id", "1", "--type", "doc", "--url", link], {"SPRINTCTL_NOTE": link}) is None
     for value in ("/tmp/a@b:c.db", "https://example.invalid/a?b=c@d", "ssh://git@example.invalid/x", "a-b", "--password-file"):
         assert check(["--db", value], {"SPRINTCTL_DB": value, "SPRINTCTL_REPO_ID": "a-b"}) is None

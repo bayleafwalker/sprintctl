@@ -95,7 +95,18 @@ class RootGroup(click.Group):
         misplaced = connection_errors.misplaced_connection_string(args, os.environ)
         if misplaced:
             raise click.ClickException(misplaced)
+        ctx.meta["sprintctl.split_connection_string"] = connection_errors.split_connection_string(args)
         return super().parse_args(ctx, args)
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except click.UsageError as exc:
+            split = ctx.meta.get("sprintctl.split_connection_string")
+            unexpected = isinstance(exc, click.NoSuchOption) or "extra argument" in exc.message
+            if split and unexpected:
+                raise click.UsageError(split, exc.ctx) from None
+            raise
 
     def format_help(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         formatter.write_text(PURPOSE)

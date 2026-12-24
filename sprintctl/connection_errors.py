@@ -88,8 +88,8 @@ def driver_missing() -> RuntimeError:
     return RuntimeError(_Described("psycopg is not installed. Install sprintctl[remote]."))
 
 
-#: A PostgreSQL URI anywhere in the value, with or without a password that can be recognised.
-_POSTGRES_URI = re.compile(r"postgres(?:ql)?://", re.IGNORECASE)
+#: A PostgreSQL URI anywhere in the value, also mistyped or naming a driver, with or without a password that can be recognised.
+_POSTGRES_URI = re.compile(r"postgres(?:ql)?(?:\+[a-z0-9_]+)?(?::/|//)", re.IGNORECASE)
 #: Another URI with a user name and password before its path.
 _PASSWORD_URI = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/?#]*:[^\s/?#]*@", re.IGNORECASE)
 _PASSWORD_FIELD = re.compile(r"(?:^|[\s?&;'\"])(?:ssl|pg)?password\s*=", re.IGNORECASE)
@@ -102,8 +102,8 @@ _TEXT_OPTIONS = frozenset({
     "--acceptance", "--assumption", "--context", "--description", "--detail", "--goal", "--label", "--name",
     "--note", "--payload", "--query", "--rationale", "--reason", "--summary", "--tags", "--title",
 })
-#: Here --reason is one of a fixed list, and a refused value is repeated.
-_REASON_IS_A_CHOICE = ("item", "status")
+#: Commands where such an option takes a fixed choice or a file, and a refused value is repeated.
+_NOT_TEXT = {("item", "status"): "--reason", ("result", "packet"): "--acceptance"}
 
 
 def is_connection_string(value: str) -> bool:
@@ -128,6 +128,18 @@ def _command(args: Sequence[str]) -> tuple[str, ...]:
     return tuple(names[:2])
 
 
+def split_connection_string(args: Sequence[str]) -> str | None:
+    """What to say about a word that a connecting command did not expect.
+
+    An unquoted connection string with a space in it arrives as two arguments,
+    and the second one can be the rest of the password.
+    """
+    options = {argument.partition("=")[0] for argument in args}
+    if _command(args)[:1] and _command(args)[0] in _CONNECTING_COMMANDS and options & _CONNECTION_OPTIONS:
+        return "unexpected extra argument; put quotes around the connection string"
+    return None
+
+
 def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str]) -> str | None:
     """Name the setting or argument that wrongly holds a connection string.
 
@@ -140,7 +152,7 @@ def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str])
             return f"{name} holds a connection string, but expects another kind of value; only SPRINTCTL_URL takes one"
     command = _command(args)
     connecting = command[:1] and command[0] in _CONNECTING_COMMANDS
-    prose = _TEXT_OPTIONS - {"--reason"} if command == _REASON_IS_A_CHOICE else _TEXT_OPTIONS
+    prose = _TEXT_OPTIONS - {_NOT_TEXT.get(command)}
     previous = ""
     for argument in args:
         head, separator, tail = argument.partition("=")
