@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- `reservation reserve --write-scope PATTERN` records which repository paths the work expects to change, in the Release's acceptance contract. It is a declaration only: nothing is blocked, and a Release without one has an unknown scope. See `docs/reference/write-scope.md`.
-- `reservation reserve --expected-revision` refuses the reservation if the item has changed since it was read.
-- No migration. Releases without a write scope keep the same digest.
-
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.
