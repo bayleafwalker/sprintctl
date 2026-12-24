@@ -1,11 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Add `handoff --mode review --sprint-id N`: completed items with their decision, release, refs, decision notes and reported results, and what the records do not show. It writes nothing to the store, prints to stdout unless `--output` names a file, and works on the local and served backends. The default `handoff` is unchanged.
-- Add `repo list --json`, and serve `repo list`: the repositories you are authorized to read, through the new operation `work.read.repositories`. The server must run this release first; it is not part of the `doctor` catalog check. No other operation changes and there is no migration.
-- `SPRINTCTL_DEBUG=1` also shows each local SQL statement with its timing, never its bound values, and on the served backend each operation's duration, status, request id and catalog revision, then the local outbox against the served cursor. That last line costs one extra read when an outbox exists.
-
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.
