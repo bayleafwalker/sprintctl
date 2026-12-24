@@ -67,8 +67,10 @@ Limits:
 - A failed read shows the owner's refusal, or a fixed reason and the error type. The
   text of a connection error can hold a credential, so it is not repeated.
 - A served export makes several reads, not one snapshot. The packet says so.
-- Fields that hold a session id, replay key, correlation reference, claim token or host
-  detail are taken out, and the record lists them under `removed`. Free text that quotes
+- Fields that sprintctl uses for a session id, replay key, correlation reference, claim
+  token, host name, worktree, instance or process id are taken out, and the record lists
+  them under `removed`. They are known by name, whatever the case and separators
+  (`hostName`, `HOST-NAME`). A value under another name, such as `host`, stays. Free text that quotes
   a session id of the same item gets `[session handle removed]`, if the id has at least
   16 characters and a digit. Free text can still hold a shorter id, one from another
   item, or a replay key or host name.

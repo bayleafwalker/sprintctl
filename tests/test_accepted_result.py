@@ -1489,10 +1489,15 @@ def test_an_import_does_not_repeat_the_database_error(runner, envelope, tmp_path
 
 # -- review of f9ccf04: private fields, refusal text, coverage ------------------------------
 
-PRIVATE_NAMES = ["idempotency_key", "correlation_ref", "correlation_id", "instance_id", "hostname", "worktree_host",
-                 "git_worktree", "pid", "claim_token", "Claim_Token", "CLAIM-TOKEN", "claimToken", "sessionId"]
-PLAIN = {**{name: name for name in PRIVATE_NAMES}, "Claim_Token": "claim_token", "CLAIM-TOKEN": "claim_token",
-         "claimToken": "claim_token", "sessionId": "session_id"}
+PLAIN = {
+    **{name: name for name in ("idempotency_key", "correlation_ref", "correlation_id", "instance_id", "hostname",
+                               "worktree_host", "git_worktree", "pid", "claim_token")},
+    **dict.fromkeys(["Claim_Token", "CLAIM-TOKEN", "claimToken", "claimtoken", "claim token"], "claim_token"),
+    **dict.fromkeys(["hostName", "host_name", "HOSTNAME"], "hostname"), "worktreehost": "worktree_host",
+    **dict.fromkeys(["sessionId", "sessionid", "sessionID", "session", "SESSION", "hunter2_session", "hunter2sessionid",
+                     "ownerSession"], "session_id"),
+}
+PRIVATE_NAMES = list(PLAIN)
 
 
 @pytest.mark.parametrize("name", PRIVATE_NAMES)
@@ -1512,6 +1517,21 @@ def test_a_foreign_packet_with_a_private_field_is_refused(name):
     with pytest.raises(PacketError, match=r"^packet record \d+ \(evidence\) .*provenance") as refusal:
         packets.inspect(reseal(packet))
     assert "hunter2" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("name", PRIVATE_NAMES)
+def test_an_event_loses_a_private_field(name):
+    rows = chain()
+    next(row for kind, row in rows if kind == "event")["payload"] = {name: "x", "possession": 1, "host": 2}
+    held = record(build(rows), "event:10")
+    assert held["content"]["payload"] == {"possession": 1, "host": 2} and held["removed"] == [f"payload.{name}"]
+
+
+def test_an_import_failure_repeats_no_exception_text():
+    from sprintctl.commands import transfer
+    with pytest.raises(transfer._Refused) as refusal, transfer._reading("items record 1"):
+        int("hunter2")
+    assert str(refusal.value) == "items record 1 has an unsupported value"
 
 
 def test_an_event_loses_a_private_field_in_any_spelling():

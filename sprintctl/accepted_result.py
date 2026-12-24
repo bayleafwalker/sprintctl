@@ -26,8 +26,9 @@ LIMITATIONS = [
     "Source authenticity is unverified; no authority, acceptance or permission is conferred.",
     "Dropping a record that no other record names is visible only against an independently held packet digest.",
     "Evidence digests on a Decision identify bytes; the bytes are not held here.",
-    "Session, replay key, correlation, claim token and host fields are not held; a record lists the ones taken out under "
-    "`removed`. Free text can still name a value of such a field.",
+    "Session, replay key, correlation, claim token, host name, worktree, instance and process id fields are not held; "
+    "a record lists the ones taken out under `removed`. Fields are known by name: a foreign field under another name, "
+    "or free text, can still hold such a value.",
     "Application by a target is only what an attempt or intent record reports; it is not observed here.",
 ]
 
@@ -120,17 +121,21 @@ def _instant(value: Any) -> Any:
 
 
 def _plain(name: str) -> str:
-    """One spelling per field name: ``claimToken`` and ``CLAIM-TOKEN`` are ``claim_token``."""
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace("-", "_")
+    """One spelling per field name: ``hostName``, ``HOST-NAME`` and ``host_name`` are ``hostname``."""
+    return re.sub(r"[\W_]", "", name).lower()
+
+
+_KNOWN = {_plain(name): name for name in _PRIVATE}
 
 
 def _session_field(name: str) -> bool:
-    name = _plain(name)
-    return name in ("session", "session_id") or name.endswith(("_session", "_session_id"))
+    # A bare "session" counts only as a whole word: "possession" is not one.
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
+    return _plain(name).endswith("sessionid") or re.search(r"(^|[\W_])session[\W_]*$", words) is not None
 
 
 def _private_field(name: str) -> bool:
-    return _session_field(name) or _plain(name) in _PRIVATE
+    return _session_field(name) or _plain(name) in _KNOWN
 
 
 def _session_values(value: Any) -> Iterable[Any]:
@@ -183,8 +188,8 @@ def _places(paths: Iterable[str]) -> str:
     """Known field names only: the names between them come from the content."""
     places = set()
     for path in paths:
-        field, name = re.split(r"[.\[]", path)[0], _plain(path.rpartition(".")[2])
-        places.add(f"{field} ({name if name in _PRIVATE else 'session_id'})" if _private_field(name) else field)
+        field, name = re.split(r"[.\[]", path)[0], path.rpartition(".")[2]
+        places.add(f"{field} ({_KNOWN.get(_plain(name), 'session_id')})" if _private_field(name) else field)
     return ", ".join(sorted(places))
 
 

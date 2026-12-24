@@ -5,18 +5,16 @@
 from __future__ import annotations
 
 import json
-import sys
 
 import pytest
 
 import sprintctl.cli as cli_module
-from sprintctl import accepted_result, db, served
+from sprintctl import accepted_result, backend, db, served
 from sprintctl.application import ApplicationRejection
 from sprintctl.cli import cli
 from tests.test_served_decisions import Env, _application, _context
 from tests.test_served_routes import _configure_served_repo
 
-pytestmark = pytest.mark.skipif(sys.version_info < (3, 12), reason="served mode requires Python 3.12+")
 EVIDENCE = "ab" * 32
 
 
@@ -32,6 +30,8 @@ class ServedExportContract:
     @pytest.fixture
     def export(self, env, runner, tmp_path, monkeypatch):
         """Export one item, answering each served call from ``env``; ``fail`` maps an operation to an error."""
+        # No client runs here, so its minimum Python does not apply (the PostgreSQL job uses 3.11).
+        monkeypatch.setattr(backend, "SERVED_MIN_PYTHON", (3, 11))
         _configure_served_repo(tmp_path, monkeypatch)
         monkeypatch.setattr(cli_module, "_get_store", lambda _obj: pytest.fail("a served export opened a store"))
         output = tmp_path / "packet.json"
