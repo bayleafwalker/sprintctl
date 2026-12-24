@@ -9240,7 +9240,7 @@ def _effect_release_locked(
         if release is None:
             return False, None
         try:
-            contract = _releases.normalize_acceptance_contract(release["acceptance_contract"])
+            contract = _releases.read_acceptance_contract(release["acceptance_contract"])
         except (TypeError, ValueError) as exc:
             raise EffectRefused("effect-verification-refused", "invalid frozen verification requirement") from exc
         value = contract.get("effect_verification_required", False)

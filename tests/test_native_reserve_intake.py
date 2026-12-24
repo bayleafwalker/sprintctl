@@ -209,3 +209,91 @@ def test_reserve_transport_pins_one_credential_snapshot_for_pass(monkeypatch):
         call(operation, {}, key)
     assert resolved == ["test-reference"] and tokens == ["identity-A"] * 3
     assert len({id(c) for c in clients}) == 3
+
+
+def capture_as_before(path, request, binding):
+    """Capture as a version that did not look at ``write_scope``."""
+    from sprintctl import write_scope
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(write_scope, "normalize", lambda patterns: patterns)
+        return capture(path, request, binding)
+
+
+def rows(path):
+    conn = outbox.open_outbox(path)
+    try:
+        return [tuple(row) for row in conn.execute("SELECT * FROM native_reserve_request ORDER BY rowid")]
+    finally:
+        conn.close()
+
+
+def test_one_old_invalid_scope_does_not_hide_or_hold_back_the_journal(tmp_path):
+    path = tmp_path / "producer.db"
+    request, binding = payload()
+    old = {**request, "arguments": {**request["arguments"], "acceptance_contract": {"write_scope": ["../up"]}}}
+    first = capture_as_before(path, old, binding)
+    before = rows(path)
+    other = {**request, "idempotency_key": "unrelated-key"}
+    second = capture(path, other, binding)
+    state = intake.status(path)
+    assert state["pending_reserve_request_ids"] == [first["request_id"], second["request_id"]]
+    assert [w["request_id"] for w in state["reserve_warnings"]] == [first["request_id"]]
+    # The same bytes are still a duplicate; new content is checked strictly.
+    assert capture(path, old, binding)["request_id"] == first["request_id"]
+    with pytest.raises(ValueError, match="write_scope"):
+        capture(path, {**old, "idempotency_key": "third-key"}, binding)
+
+    class Refused(Exception):
+        code, status_code = "invalid-arguments", 422
+
+    def refuse(operation, *_args):
+        if operation == intake.RESOLVE:
+            return binding
+        raise Refused
+
+    result = intake.synchronize(path, repo_id="repo", invoke=refuse, rejection_type=Refused)
+    assert [a["request_id"] for a in result["reserve_attempts"]] == [first["request_id"], second["request_id"]]
+    assert result["reserve_warnings"] == state["reserve_warnings"]
+    assert rows(path)[:1] == before
+
+
+def test_old_valid_scope_in_another_spelling_stays_readable(tmp_path):
+    path = tmp_path / "producer.db"
+    request, binding = payload()
+    request["arguments"]["acceptance_contract"] = {"write_scope": ["src/", "docs"]}
+    first = capture_as_before(path, request, binding)
+    assert intake.status(path)["pending_reserve_request_ids"] == [first["request_id"]]
+    assert "reserve_warnings" not in intake.status(path)
+    new = {**request, "idempotency_key": "canonical-key"}
+    second = capture(path, new, binding)
+    assert intake.status(path)["pending_reserve_request_ids"] == [first["request_id"], second["request_id"]]
+    assert json.loads(rows(path)[1][5])["arguments"]["acceptance_contract"] == {"write_scope": ["docs", "src"]}
+
+
+def test_damaged_old_request_is_still_refused(tmp_path):
+    path = tmp_path / "producer.db"
+    request, binding = payload()
+    request["arguments"]["acceptance_contract"] = {"write_scope": "src"}
+    capture_as_before(path, request, binding)
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TRIGGER native_reserve_request_update")
+    conn.execute("UPDATE native_reserve_request SET request_json=replace(request_json, '\"src\"', '\"lib\"')")
+    conn.commit(); conn.close()
+    with pytest.raises(ValueError, match="integrity"):
+        intake.status(path)
+
+
+@_requires_312
+def test_cli_shows_the_warning_for_an_old_invalid_scope(runner, tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    request, binding = payload(tmp_path.name)
+    request["arguments"]["acceptance_contract"] = {"write_scope": "src"}
+    path = _rollout_paths(tmp_path).outbox_path
+    identity = capture_as_before(path, request, binding)["request_id"]
+    result = runner.invoke(cli, ["authority", "reserve-status"])
+    assert result.exit_code == 0 and json.loads(result.stdout)["reserve_warnings"][0]["request_id"] == identity
+    assert f"Warning: reserve request {identity}" in result.stderr
+    result = runner.invoke(cli, ["authority", "sync", "--json"])
+    assert json.loads(result.stdout)["reserve_warnings"][0]["request_id"] == identity
+    assert f"Warning: reserve request {identity}" in runner.invoke(cli, ["authority", "sync"]).stderr
