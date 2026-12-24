@@ -1,10 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Remove the unreachable direct PostgreSQL client from the CLI. `SPRINTCTL_BACKEND=remote` and `remote` repository markers are still refused with the same migration guidance, and `remote-schema`, `migrate-to-remote`, `remote-backfill` and `db recover-from-remote` are unchanged.
-- `sync` and `repo list`, which only that client could run, still exit 1 but no longer advise `SPRINTCTL_BACKEND=remote`. Use `authority sync` in served mode.
-
 ## 0.34.0
 
 - **Upgrade effect:** a dependency on a withdrawn or rejected item no longer counts as resolved. Open items that depend on one leave ready work, and can no longer be claimed, started or settled by an outcome report. This applies to existing data as soon as the server or local install is upgraded. To continue such an item, remove the dependency with the command the refusal prints. Accepted, superseded and legacy done blockers are unchanged.
