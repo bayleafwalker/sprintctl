@@ -11,6 +11,8 @@ from sprintctl import accepted_result, db, effect_attempt as contract, pg
 from tests.pg._shared import PG_MARKS
 from tests.pg.test_effect_attempt import APPLIER, _app, attempts_store, current, opened  # noqa: F401
 from tests.pg.test_effect_intent import _get
+from tests.pg.test_served_decisions import env  # noqa: F401
+from tests.test_accepted_result_served import ServedExportContract
 
 pytestmark = PG_MARKS
 
@@ -96,3 +98,22 @@ def test_real_protected_effect_records_join_the_item_they_name(attempts_store): 
     assert [row["type"] for row in partial["links"] if row["state"] == "missing"] == ["attempt-history"]
     with pytest.raises(accepted_result.PacketError, match="different repository"):
         accepted_result.create("other", *base, effects=reads)
+
+
+class TestServedExport(ServedExportContract):
+    pass
+
+
+def test_a_takeover_leaves_no_session_handle_in_a_postgresql_packet(store):
+    sprint = pg.create_sprint(store, "S", status="active")
+    item = pg.create_work_item(store, sprint, pg.get_or_create_track(store, sprint, "main"), "Ship")
+    pg.reserve(store, item, session_id="s1", actor="a", role="execution")
+    taken = pg.reserve(store, item, session_id="0199bbbb-session-second", actor="b", role="execution",
+                       interrupt_existing=True)
+    pg.reassign_reservation(store, taken["id"], actor="c", session_id="0199cccc-session-third")
+    packet = _packet(store.repo_id, pg, store, item)
+    assert "-session-" not in json.dumps(packet) and "(s1)" not in json.dumps(packet)
+    removed = {(row["type"], name) for row in packet["records"] for name in row["removed"]}
+    assert removed == {("reservation", "interruption_reason"), ("reservation", "session_id"),
+                       ("event", "payload.session_id"), ("event", "payload.previous_session_id"),
+                       ("event", "payload.correlation_ref")}

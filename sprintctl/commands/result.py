@@ -119,13 +119,11 @@ def export(obj, item_id, archive, effects, imported, output):
         else:
             repo_id, read = _read_backend(obj, item_id)
         if imported:
-            retained = [row for kind, row in read[0]
-                        if kind == 'event' and row['event_type'] == accepted_result.IMPORTED_EVENT_TYPE]
-            if not retained:
+            kept = [row for kind, row in read[0]
+                    if kind == 'event' and row['event_type'] == accepted_result.IMPORTED_EVENT_TYPE]
+            if not kept:
                 raise PacketError(f'item {item_id} retains no imported result packet')
-            payload = retained[-1]['payload']
-            value = (json.loads(payload) if isinstance(payload, str) else payload)['packet']
-            accepted_result.validate(value)
+            value = accepted_result.retained(kept[-1]['payload'])
         else:
             value = accepted_result.create(repo_id or 'local', *read, effects=[_read(stream) for stream in effects])
         _publish(value, output)

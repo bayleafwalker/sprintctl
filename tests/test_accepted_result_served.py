@@ -1,0 +1,112 @@
+"""``result packet export`` in served mode, through the real facade and application.
+
+``tests/pg/test_accepted_result.py`` runs the same contract on PostgreSQL.
+"""
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+import sprintctl.cli as cli_module
+from sprintctl import accepted_result, db, served
+from sprintctl.cli import cli
+from tests.test_served_decisions import Env, _application, _context
+from tests.test_served_routes import _configure_served_repo
+
+pytestmark = pytest.mark.skipif(sys.version_info < (3, 12), reason="served mode requires Python 3.12+")
+EVIDENCE = "ab" * 32
+
+
+class NotFound(Exception):
+    code = "release-not-found"
+
+
+class ServedExportContract:
+    @pytest.fixture
+    def export(self, env, runner, tmp_path, monkeypatch):
+        """Export one item, answering each served call from ``env``; ``fail`` maps an operation to an error."""
+        _configure_served_repo(tmp_path, monkeypatch)
+        monkeypatch.setattr(cli_module, "_get_store", lambda _obj: pytest.fail("a served export opened a store"))
+        output = tmp_path / "packet.json"
+
+        def go(item, *, fail=None):
+            calls = []
+
+            async def invoke(_profile, operation, arguments, *, repo_id, **_kwargs):
+                calls.append((operation, arguments))
+                assert repo_id == "served-guard-test"
+                if operation in (fail or {}):
+                    raise fail[operation]
+                return json.loads(json.dumps(env.app.invoke(operation, arguments, _context("alice")), default=str))
+
+            monkeypatch.setattr(served, "_invoke_operation", invoke)
+            result = runner.invoke(cli, ["result", "packet", "export", "--item-id", str(item), "--output", str(output)])
+            packet = json.loads(output.read_text()) if output.exists() else None
+            return result, packet, calls
+
+        return go
+
+    @pytest.fixture
+    def accepted(self, env):
+        item, blocker = env.new_item(), env.new_item()
+        first = env.backend.reserve(env.store, item, session_id="0199aaaa-session-first", actor="a", role="execution")
+        env.backend.release_reservation(env.store, first["id"], actor="a")
+        env.backend.reserve(env.store, item, session_id="0199bbbb-session-second", actor="b", role="execution")
+        env.backend.add_dep(env.store, blocker, item)
+        env.backend.add_ref(env.store, item, "pr", "https://example.invalid/1", "")
+        env.decide(blocker)
+        env.decide(item)
+        return item, blocker
+
+    def test_it_holds_the_same_records_and_joins_as_the_store(self, env, export, accepted):
+        item, blocker = accepted
+        result, packet, calls = export(item)
+        assert result.exit_code == 0, result.output
+        rows, carried, source = accepted_result.read_store(env.backend, env.store, item)
+        direct = accepted_result.create("served-guard-test", rows, carried, source)
+        for part in ("subject", "records", "links"):
+            assert packet[part] == direct[part], part
+        assert packet["source"]["kind"] == "served-reads"
+        assert packet["source"]["reads"] == "separate-calls"
+        assert packet["source"]["status_revision"] == source["status_revision"]
+        assert packet["source"]["item_revision"] == source["item_revision"]
+        kinds = [row["type"] for row in packet["records"]]
+        assert kinds.count("reservation") == 2  # the released one too
+        assert {"decision", "dependency", "event", "item", "reference", "release"} <= set(kinds)
+        (dependency,) = [row["content"] for row in packet["records"] if row["type"] == "dependency"]
+        assert (dependency["item_id"], dependency["blocker_status"], dependency["blocker_resolution"]) == (
+            blocker, "done", "accepted")
+        assert "session-first" not in json.dumps(packet) and packet["closure"]["missing"] == 0
+        digests = {row["content"]["release_digest"] for row in packet["records"] if row["type"] == "release"}
+        assert calls == [
+            ("work.read.item", {"item_id": item}), ("work.read.item-decisions", {"item_id": item}),
+            ("work.read.reservations", {"item_id": item, "active_only": False}),
+            *[("work.read.release", {"release_digest": digest}) for digest in sorted(digests)],
+        ]
+        assert accepted_result.inspect(packet)["integrity"]["problems"] == []
+
+    def test_a_release_the_owner_does_not_have_is_missing(self, export, accepted):
+        result, packet, _ = export(accepted[0], fail={"work.read.release": NotFound()})
+        assert result.exit_code == 0, result.output
+        missing = {row["type"]: row["reason"] for row in packet["links"] if row["state"] == "missing"}
+        assert missing == {"decision-release": "named-record-absent", "attempt-release": "named-record-absent"}
+
+    @pytest.mark.parametrize("operation", [
+        "work.read.item", "work.read.item-decisions", "work.read.reservations", "work.read.release"])
+    def test_any_other_failure_writes_no_packet(self, export, accepted, operation):
+        result, packet, _ = export(accepted[0], fail={operation: RuntimeError("connection lost")})
+        assert result.exit_code == 1 and isinstance(result.exception, SystemExit) and packet is None
+        assert "connection lost" in result.output
+
+
+class TestSqlite(ServedExportContract):
+    @pytest.fixture
+    def env(self, conn):
+        def new_item(status="active"):
+            sprint = db.create_sprint(conn, "S", status="active")
+            item = db.create_work_item(conn, sprint, db.get_or_create_track(conn, sprint, "main"), "Ship")
+            db.set_work_item_status(conn, item, status)
+            return item
+        return Env(app=_application(store=conn, backend=db), backend=db, store=conn, new_item=new_item, legacy_item=None)

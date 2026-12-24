@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 from typing import Any, Callable, Iterable, Mapping
 
 from . import effect_attempt_pg, effect_intent, effect_verification, releases
@@ -24,11 +25,11 @@ LIMITATIONS = [
     "Source authenticity is unverified; no authority, acceptance or permission is conferred.",
     "Dropping a record that no other record names is visible only against an independently held packet digest.",
     "Evidence digests on a Decision identify bytes; the bytes are not held here.",
+    "Session handles, replay keys and host details are removed; each record lists what it lost under `removed`.",
     "Application by a target is only what an attempt or intent record reports; it is not observed here.",
 ]
 
-# type -> (role, evidence class, projected fields). Session handles, replay keys
-# and activity clocks are deliberately not projected.
+# type -> (role, evidence class, projected fields).
 _TYPES: dict[str, tuple[str, str, str]] = {
     "item": ("request", "owner-record",
              "id title description status resolution priority terminal_decision_id aggregate_uuid created_at updated_at"),
@@ -64,8 +65,14 @@ _TYPES: dict[str, tuple[str, str, str]] = {
 }
 _KEYS = {"release": "release_digest", "report": "report_id", "effect_intent": "intent_id",
          "review_receipt": "decision_id"}
+_EFFECT_TYPES = ("effect_attempt", "effect_intent", "protected_receipt", "evidence", "attempt_event")
+# Records whose bytes an owner digest or a Release covers: private content there
+# cannot be removed without breaking that digest, so it refuses the packet.
+_DIGESTED = ("item", "release", "report", "review_receipt", *_EFFECT_TYPES)
+_PRIVATE = {"idempotency_key", "correlation_ref", "correlation_id", "instance_id", "hostname", "worktree_host",
+            "git_worktree", "pid", "claim_token"}
+REMOVED = "[session handle removed]"
 ROLES = ("request", "attempt", "artifact", "receipt", "observation", "decision", "reference")
-_CARRIED = ("complete", "referenced-only", "supplied-only", "not-carried")
 _STORE_CARRIED = {
     **{kind: "complete" for kind in ("item", "release", "reservation", "release_commit", "event", "decision", "dependency",
                                       "reference")},
@@ -74,6 +81,16 @@ _STORE_CARRIED = {
 }
 _ARCHIVE = {"items": "item", "releases": "release", "release_commits": "release_commit", "decisions": "decision",
             "reports": "report", "acceptance_receipts": "review_receipt", "references": "reference", "dependencies": "dependency"}
+
+
+# What each kind of source holds. A packet cannot claim less, so a lost class
+# never reads as one the source does not carry.
+SOURCES = {
+    "store": _STORE_CARRIED,
+    # The owner has no per-item release listing: only releases another record names are read.
+    "served-reads": {**_STORE_CARRIED, "release": "referenced-only", "release_commit": "referenced-only"},
+    "work-archive": {kind: "complete" if kind in _ARCHIVE.values() else "not-carried" for kind in _TYPES},
+}
 
 
 def _key(kind: str, content: Mapping[str, Any]) -> str:
@@ -100,7 +117,54 @@ def _instant(value: Any) -> Any:
     return value
 
 
-def _record(kind: str, row: Mapping[str, Any]) -> dict:
+def _session_field(name: str) -> bool:
+    return name in ("session", "session_id") or name.endswith(("_session", "_session_id"))
+
+
+def _session_values(value: Any) -> Iterable[Any]:
+    """Every value held by a session field, at any depth."""
+    if isinstance(value, dict):
+        for name, child in value.items():
+            if _session_field(name):
+                yield child
+            else:
+                yield from _session_values(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _session_values(child)
+
+
+def _handles(values: Iterable[Any]) -> list[str]:
+    """The values specific enough to look for in free text; ``main`` or ``agent-1`` is not."""
+    found = {value for value in values
+             if isinstance(value, str) and len(value) >= 16 and any(letter.isdigit() for letter in value)}
+    return sorted(found, key=len, reverse=True)
+
+
+def _scrub(value: Any, handles: list[str], path: str, removed: set[str], *, fields: bool = True) -> Any:
+    """Copy ``value`` without private fields or known handles, naming each place in ``removed``."""
+    if isinstance(value, str):
+        for handle in handles:
+            if handle in value:
+                value = value.replace(handle, REMOVED)
+                removed.add(path)
+        return value
+    if isinstance(value, list):
+        return [_scrub(child, handles, f"{path}[{index}]", removed, fields=fields) for index, child in enumerate(value)]
+    if not isinstance(value, dict):
+        return value
+    kept = {}
+    for name, child in value.items():
+        name = _scrub(name, handles, path, removed)
+        here = f"{path}.{name}" if path else name
+        if _session_field(name) and child is not None or fields and (_session_field(name) or name in _PRIVATE):
+            removed.add(here)
+        else:
+            kept[name] = _scrub(child, handles, here, removed, fields=fields)
+    return kept
+
+
+def _record(kind: str, row: Mapping[str, Any], handles: list[str]) -> dict:
     role, evidence_class, fields = _TYPES[kind]
     # An attempt event's own digest covers its exact timestamp spelling.
     content = {
@@ -109,13 +173,29 @@ def _record(kind: str, row: Mapping[str, Any]) -> dict:
     }
     if kind == "event":
         payload = content.get("payload")
-        payload = json.loads(payload) if isinstance(payload, str) else dict(payload or {})
-        for private in ("idempotency_key", "session_id"):
-            payload.pop(private, None)
-        content["payload"] = payload
+        content["payload"] = json.loads(payload) if isinstance(payload, str) else dict(payload or {})
     content = decode(canonical(content))
+    removed: set[str] = set()
+    scrubbed = _scrub(content, handles, "", removed, fields=kind == "event")
+    if kind in _DIGESTED:
+        if removed:
+            raise PacketError(f"{_key(kind, content)}: a session handle cannot be removed from content that a digest "
+                              f"covers: {', '.join(sorted(removed))}")
+    else:
+        content = scrubbed
+    reason = content.get("interruption_reason") if kind == "reservation" else None
+    taken_over = re.fullmatch(r"(interrupted by .*?) \(.*\)", reason or "", re.DOTALL)
+    if taken_over:  # the takeover writes "interrupted by ACTOR (SESSION)", however short the session name
+        content["interruption_reason"] = f"{taken_over[1]} {REMOVED}"
+        removed.add("interruption_reason")
+    removed |= {name for name, value in row.items()
+                if value is not None and name not in content and (_session_field(name) or name in _PRIVATE)}
     return {"key": _key(kind, content), "type": kind, "role": role, "evidence_class": evidence_class,
-            "content": content, "content_sha256": _digest(content)}
+            "removed": sorted(removed), "content": content, "content_sha256": _digest(content)}
+
+
+def record_set_digest(records: Iterable[Mapping[str, Any]]) -> str:
+    return _digest([[row["content_sha256"], row["removed"]] for row in records])
 
 
 # -- sources ------------------------------------------------------------------
@@ -159,9 +239,7 @@ def read_served(read_item: Callable[[], dict], read_decisions: Callable[[], dict
     rows += [("event", row) for row in shown["events"]]
     rows += [("reference", row) for row in shown["refs"]]
     rows += [("dependency", row) for row in shown["deps"]["blocked_by"]]
-    # The owner has no per-item release listing: only releases another record names are read.
-    carried = {**_STORE_CARRIED, "release": "referenced-only", "release_commit": "referenced-only"}
-    return rows, carried, {
+    return rows, dict(SOURCES["served-reads"]), {
         "kind": "served-reads", "reads": "separate-calls", "observed_at": None,
         "item_revision": item.get("edit_revision"), "status_revision": item.get("status_revision")}
 
@@ -170,14 +248,16 @@ def read_archive(value: dict, item_id: int) -> tuple[str, list[tuple[str, dict]]
     """Select one item from a customer work archive or a restored source read."""
     from .work_archive_validation import validate_archive
 
-    if set(value) == {"history"}:
-        value = (value["history"] or {}).get("source_archive")
+    if isinstance(value, dict) and set(value) == {"history"}:
+        value = value["history"].get("source_archive") if isinstance(value["history"], dict) else None
     if not isinstance(value, dict) or not isinstance(value.get("repo_id"), str):
         raise PacketError("a work archive or a restored-source response is required")
     try:
         validate_archive(value, expected_repo_id=value["repo_id"])
     except ValueError as exc:
         raise PacketError(str(exc)) from exc
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise PacketError("the work archive is incomplete or malformed") from exc
     digests = {row["release_digest"] for row in value["releases"] if row["work_item_id"] == item_id}
     rows = []
     for section, kind in _ARCHIVE.items():
@@ -191,8 +271,7 @@ def read_archive(value: dict, item_id: int) -> tuple[str, list[tuple[str, dict]]
                 rows.append((kind, row))
     if not any(kind == "item" for kind, _ in rows):
         raise PacketError(f"item #{item_id} is not in the archive")
-    carried = {kind: "complete" if kind in _ARCHIVE.values() else "not-carried" for kind in _TYPES}
-    return value["repo_id"], rows, carried, {
+    return value["repo_id"], rows, dict(SOURCES["work-archive"]), {
         "kind": "work-archive", "reads": "one-snapshot", "observed_at": _instant(value["observed_at"]),
         "item_revision": None, "status_revision": None}
 
@@ -402,6 +481,8 @@ def _owner_digest_problems(records: list[dict]) -> list[str]:
 
     item = by_type["item"][0]
     terminal = decisions.get(item.get("terminal_decision_id"))
+    check("item", item, item.get("terminal_decision_id") is None or item["status"] == "done",
+          "names a terminal Decision but is not done")
     if terminal is not None:
         resolution = {"accept": "accepted", "reject": "rejected", "withdraw": "withdrawn", "supersede": "superseded"}
         check("item", item, resolution.get(terminal["kind"]) == item["resolution"],
@@ -486,11 +567,16 @@ def create(repo_id: str, rows: Iterable[tuple[str, Mapping[str, Any]]], carried:
         for kind, _ in supplied:
             if carried[kind] == "not-carried":
                 carried[kind] = "supplied-only"
+    # The packet of another store is read with ``--imported``, not nested here.
+    rows = [(kind, row) for kind, row in rows if kind != "event" or row["event_type"] != IMPORTED_EVENT_TYPE]
+    sessions = []
+    for kind, row in rows:
+        payload = row.get("payload") if kind == "event" else None
+        sessions += _session_values({**row, "payload": json.loads(payload) if isinstance(payload, str) else payload})
+    handles = _handles(sessions)
     records: dict[str, dict] = {}
     for kind, row in rows:
-        if kind == "event" and row["event_type"] == IMPORTED_EVENT_TYPE:
-            continue  # history of another store; read it with ``--imported``
-        record = _record(kind, row)
+        record = _record(kind, row, handles)
         if records.setdefault(record["key"], record) != record:
             raise PacketError(f"{record['key']} was supplied twice with different content")
     ordered = sorted(records.values(), key=lambda record: record["key"])
@@ -499,7 +585,7 @@ def create(repo_id: str, rows: Iterable[tuple[str, Mapping[str, Any]]], carried:
         "schema": SCHEMA, "serializer_version": 1,
         "packaged_at": packaged_at or datetime.now(timezone.utc).isoformat(),
         "subject": {"repo_id": repo_id, "item_id": item["id"], "aggregate_uuid": item["aggregate_uuid"]},
-        "source": {**source, "carried": carried, "records_sha256": _digest([row["content_sha256"] for row in ordered])},
+        "source": {**source, "carried": carried, "records_sha256": record_set_digest(ordered)},
         "records": ordered, **_derive(ordered, carried), "limitations": list(LIMITATIONS),
     }
     packet = {**body, "packet_sha256": _digest(body)}
@@ -523,13 +609,19 @@ def validate(packet: Any) -> None:
     _fields(packet["source"], {"kind", "reads", "observed_at", "item_revision", "status_revision", "carried",
                                "records_sha256"})
     _fields(packet["source"]["carried"], set(_TYPES))
-    if any(value not in _CARRIED for value in packet["source"]["carried"].values()):
-        raise PacketError("unsupported source coverage")
+    source, carried = packet["source"], packet["source"]["carried"]
+    if not isinstance(source["kind"], str) or source["kind"] not in SOURCES or source["reads"] != (
+            "separate-calls" if source["kind"] == "served-reads" else "one-snapshot"):
+        raise PacketError("unsupported packet source")
+    for kind, usual in SOURCES[source["kind"]].items():
+        supplied = kind in _EFFECT_TYPES and usual == "not-carried" and carried[kind] == "supplied-only"
+        if carried[kind] != usual and not supplied:
+            raise PacketError(f"{kind} records are {usual}, not {carried[kind]!r}, in a {source['kind']} source")
     if not isinstance(packet["records"], list):
         raise PacketError("packet records must be an array")
-    keys = set()
+    keys = []
     for record in packet["records"]:
-        _fields(record, {"key", "type", "role", "evidence_class", "content", "content_sha256"})
+        _fields(record, {"key", "type", "role", "evidence_class", "removed", "content", "content_sha256"})
         if not isinstance(record["type"], str) or record["type"] not in _TYPES or not isinstance(record["content"], dict):
             raise PacketError("unsupported packet record")
         role, evidence_class, fields = _TYPES[record["type"]]
@@ -541,7 +633,23 @@ def validate(packet: Any) -> None:
             raise PacketError(f"packet record {key} has a wrong or duplicate identity, role or evidence class")
         if not set(record["content"]) <= set(fields.split()):
             raise PacketError(f"packet record {key} has unsupported fields")
-        keys.add(key)
+        if record["type"] == "dependency" and set(record["content"]) != set(fields.split()):
+            raise PacketError(f"packet record {key} is incomplete")
+        removed = record["removed"]
+        if not isinstance(removed, list) or any(not isinstance(name, str) for name in removed) \
+                or removed != sorted(set(removed)):
+            raise PacketError(f"packet record {key} has a malformed list of removed content")
+        held: set[str] = set()
+        _scrub(record["content"], [], "", held, fields=record["type"] == "event")
+        if held:
+            raise PacketError(f"packet record {key} holds a session handle or replay key: {', '.join(sorted(held))}")
+        keys.append(key)
+    if keys != sorted(keys):
+        raise PacketError("packet records are not in canonical order")
+    for kind, claim in carried.items():
+        if any(record["type"] == kind for record in packet["records"]) == (claim == "not-carried") and claim in (
+                "not-carried", "supplied-only"):
+            raise PacketError(f"the packet's {kind} records do not match its claim that they are {claim}")
     if sum(record["type"] == "item" for record in packet["records"]) != 1:
         raise PacketError("a packet describes exactly one work item")
     try:
@@ -562,19 +670,25 @@ def inspect(packet: dict, *, expected_sha256: str | None = None, artifact_sha256
                 for row in records if _digest(row["content"]) != row["content_sha256"]]
     item = next(row["content"] for row in records if row["type"] == "item")
     try:
-        if packet["source"]["records_sha256"] != _digest([row["content_sha256"] for row in records]):
+        if packet["source"]["records_sha256"] != record_set_digest(records):
             problems.append("the record set does not have the recorded digest")
         if (packet["subject"]["item_id"], packet["subject"]["aggregate_uuid"]) != (item["id"], item["aggregate_uuid"]):
             problems.append("the packet subject is not its work item")
         derived = _derive(records, packet["source"]["carried"])
         problems += [f"recorded {name} differ from the records" for name in derived if packet[name] != derived[name]]
         problems += _owner_digest_problems(records)
+        # Only the Decision that closed the item accepts anything; an accept beside it does not.
+        accept = next((row for row in records if row["type"] == "decision" and row["content"]["kind"] == "accept"
+                       and row["content"]["id"] == item["terminal_decision_id"]
+                       and (item["status"], item["resolution"]) == ("done", "accepted")), None)
+        release = next((row["content"] for row in records if accept and row["type"] == "release"
+                        and row["content"]["release_digest"] == accept["content"].get("release_digest")), None)
+        described = hashlib.sha256((item.get("description") or "").encode()).hexdigest()
+        unchanged = release is not None and f"@sha256:{described}@" in release["item_revision"]
+        named_by = [accept["key"]] if accept and artifact_sha256 is not None and artifact_sha256.removeprefix(
+            "sha256:") in accept["content"]["evidence_digests"] else []
     except (KeyError, TypeError, AttributeError, ValueError) as exc:
         raise PacketError("a packet record is incomplete or malformed") from exc
-    accepts = [row for row in records if row["type"] == "decision" and row["content"]["kind"] == "accept"]
-    release = next((row["content"] for row in reversed(records) if accepts and row["type"] == "release"
-                    and row["content"]["release_digest"] == accepts[-1]["content"].get("release_digest")), None)
-    described = hashlib.sha256((item.get("description") or "").encode()).hexdigest()
     report = {
         "schema": "sprintctl-accepted-result-inspection/v1", "subject": packet["subject"],
         "integrity": {"self_consistent": computed == packet["packet_sha256"] and not problems,
@@ -585,14 +699,28 @@ def inspect(packet: dict, *, expected_sha256: str | None = None, artifact_sha256
                       "problems": problems},
         "source_authenticity": "unverified", "authorizes_action": False,
         "accepted_request": "unknown" if release is None else
-        "unchanged" if f"@sha256:{described}@" in release["item_revision"] else "changed-since-acceptance",
+        "unchanged" if unchanged else "changed-since-acceptance",
         **derived, "packet": packet,
     }
     if artifact_sha256 is not None:
-        named_by = [row["key"] for row in accepts
-                    if artifact_sha256.removeprefix("sha256:") in row["content"]["evidence_digests"]]
         report["artifact"] = {"sha256": artifact_sha256, "named_by_accept_decisions": named_by}
     return report
+
+
+def retained(payload: Any) -> dict:
+    """The packet an import kept in an event payload, or PacketError when it does not verify."""
+    if isinstance(payload, str):
+        payload = decode(payload.encode())
+    if not isinstance(payload, dict) or set(payload) != {"packet_sha256", "packet"}:
+        raise PacketError("a retained result packet needs exactly packet_sha256 and packet")
+    report = inspect(payload["packet"])
+    problems = report["integrity"]["problems"]
+    if payload["packet_sha256"] != report["integrity"]["computed_sha256"]:
+        problems = [*problems, "the recorded packet digest does not match"]
+    if problems or not report["integrity"]["self_consistent"]:
+        raise PacketError("the result packet does not verify: "
+                          + "; ".join(problems or ["the packet digest does not match"]))
+    return report["packet"]
 
 
 def failed(report: Mapping[str, Any]) -> bool:
@@ -620,7 +748,7 @@ def render(report: dict) -> str:
         named_by = report["artifact"]["named_by_accept_decisions"]
         lines.append(f"Supplied artifact {report['artifact']['sha256']}: "
                      + (f"named by {', '.join(named_by)}" if named_by
-                        else "NOT named by any accept Decision here; it inherits no acceptance"))
+                        else "NOT named by the accept Decision that closed this item, if any; it inherits no acceptance"))
     closure = report["closure"]
     lines.append(f"Joins: {closure['state']} ({closure['present']} present, {closure['missing']} missing, "
                  f"{closure['unknown']} unknown)")
@@ -634,6 +762,8 @@ def render(report: dict) -> str:
     for role, row in report["coverage"].items():
         absent = f"; not carried by this source: {', '.join(row['classes_not_carried'])}" if row["classes_not_carried"] else ""
         lines.append(f"  {role}: {row['state']}, {row['records']} record(s){absent}")
+    lost = [f"  {row['key']}: {quoted(', '.join(row['removed']), 400)[1:-1]}" for row in packet["records"] if row["removed"]]
+    lines += ["Removed from the source records:", *lost] if lost else []
     lines.append("Records:")
     for row in packet["records"]:
         lines.append(f"  {row['key']} [{row['evidence_class']}] {quoted(row['content'], 600)}")

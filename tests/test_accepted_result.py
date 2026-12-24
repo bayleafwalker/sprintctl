@@ -14,9 +14,17 @@ from sprintctl.result_packet import PacketError, canonical
 
 AT = "2026-10-18T12:00:00Z"
 UUID = "11111111-2222-4333-8444-555555555555"
-SOURCE = {"kind": "store", "reads": "one-snapshot", "observed_at": None, "item_revision": None, "status_revision": None}
+SOURCE = {"kind": "everything", "reads": "one-snapshot", "observed_at": None, "item_revision": None, "status_revision": None}
 COMPLETE = dict.fromkeys(packets._TYPES, "complete")
+STORE = {**SOURCE, "kind": "store"}
 RUN = "run_" + "0" * 26
+
+
+@pytest.fixture(autouse=True)
+def a_source_that_carries_every_class(monkeypatch):
+    """No real source holds every class, so the full synthetic chain needs its own."""
+    if hasattr(packets, "SOURCES"):
+        monkeypatch.setitem(packets.SOURCES, "everything", COMPLETE)
 
 
 def chain():
@@ -100,7 +108,7 @@ def reseal(packet):
     for row in packet["records"]:
         row["key"] = packets._key(row["type"], row["content"])
         row["content_sha256"] = packets._digest(row["content"])
-    packet["source"]["records_sha256"] = packets._digest([row["content_sha256"] for row in packet["records"]])
+    packet["source"]["records_sha256"] = packets.record_set_digest(packet["records"])
     packet.update(packets._derive(packet["records"], packet["source"]["carried"]))
     packet["packet_sha256"] = packets._digest({k: v for k, v in packet.items() if k != "packet_sha256"})
     return packet
@@ -248,14 +256,14 @@ def test_joins_to_records_outside_the_packet_are_listed_as_unknown():
 def test_missing_and_unknown_stay_distinct_and_no_join_is_invented():
     rows = [row for row in chain() if row[0] in ("item", "decision")]
     rows[1][1].update(release_digest=None, evidence_digests=[])
-    packet = packets.create("demo", rows, packets._STORE_CARRIED, SOURCE)
+    packet = packets.create("demo", rows, packets._STORE_CARRIED, STORE)
     states = {row["type"]: (row["to"], row["state"], row["reason"]) for row in packet["links"]}
     assert states["decision-release"] == (None, "missing", "decision-binds-no-release")
     assert states["decision-evidence"] == (None, "missing", "decision-names-no-evidence")
     assert packet["coverage"]["receipt"]["state"] == "unknown"
     assert packet["coverage"]["reference"]["state"] == "missing"
     rows[1][1]["evidence_digests"] = ["9" * 64]
-    packet = packets.create("demo", rows, packets._STORE_CARRIED, SOURCE)
+    packet = packets.create("demo", rows, packets._STORE_CARRIED, STORE)
     (evidence,) = [row for row in packet["links"] if row["type"] == "decision-evidence"]
     assert (evidence["state"], evidence["reason"]) == ("unknown", "no-held-record-has-this-digest")
     assert "actor" not in evidence and "NOT" not in packets.render(packets.inspect(packet))
@@ -399,3 +407,330 @@ def test_an_import_from_an_older_release_still_works(runner, accepted_item, spri
     run(runner, "import", "--file", exported)
     assert "retains no imported result packet" in run(
         runner, "result", "packet", "export", "--item-id", 1, "--imported", "--output", tmp_path / "x.json", code=1)
+
+
+# -- session handles --------------------------------------------------------------
+
+HANDLE, SECOND = "0199aaaa-session-first", "0199bbbb-session-second"
+
+
+@pytest.fixture
+def interrupted_item(conn, sprint):
+    """Reserved, taken over, reassigned and decided, with a note that quotes a handle."""
+    track = db.get_or_create_track(conn, sprint, "main")
+    item = db.create_work_item(conn, sprint, track, "Ship it", description="Exact request")
+    db.reserve(conn, item, session_id=HANDLE, actor="a", role="execution")
+    taken = db.reserve(conn, item, session_id=SECOND, actor="b (night)", role="execution", interrupt_existing=True,
+                       correlation_ref=f"thread {SECOND}")
+    db.reassign_reservation(conn, taken["id"], actor="c", session_id="0199cccc-session-third")
+    db.create_event(conn, sprint, actor="b", event_type="finding", work_item_id=item,
+                    payload={"summary": f"continued from {HANDLE}", "detail": {"runtime_session_id": HANDLE}})
+    db.set_work_item_status(conn, item, "active", actor="b",
+                            expected_revision=db.item_status_revision(db.get_work_item(conn, item)))
+    db.record_decision(conn, item, "accept", actor="owner", rationale=f"checked in {SECOND}", evidence_digests=["a" * 64])
+    return item
+
+
+def test_no_session_handle_is_exported_and_each_removal_is_named(runner, interrupted_item, tmp_path):
+    path = tmp_path / "packet.json"
+    run(runner, "result", "packet", "export", "--item-id", interrupted_item, "--output", path)
+    text = path.read_text()
+    for handle in (HANDLE, SECOND, "0199cccc-session-third"):
+        assert handle not in text
+    packet = json.loads(text)
+    rows = {}
+    for row in packet["records"]:
+        rows.setdefault(row["content"].get("event_type", row["type"]), []).append(row)
+    interrupted = next(row for row in rows["reservation"] if row["content"]["state"] == "interrupted")
+    assert interrupted["content"]["interruption_reason"] == "interrupted by b [session handle removed]"
+    assert interrupted["removed"] == ["interruption_reason", "session_id"]
+    assert rows["reservation.reassigned"][0]["removed"] == ["payload.previous_session_id"]
+    assert rows["reservation.reassigned"][0]["content"]["payload"]["previous_actor"] == "b (night)"
+    assert "payload.correlation_ref" in rows["reservation.reserved"][1]["removed"]
+    assert rows["finding"][0]["removed"] == ["payload.detail.runtime_session_id", "payload.summary"]
+    assert rows["finding"][0]["content"]["payload"]["summary"] == "continued from [session handle removed]"
+    assert rows["decision"][0]["removed"] == ["rationale"]
+    assert rows["item"][0]["removed"] == []
+    shown = run(runner, "result", "packet", "inspect", path)
+    assert "Removed from the source records:" in shown and "decision:1: rationale" in shown
+
+
+@pytest.mark.parametrize("change", [
+    lambda row: row["removed"].clear(), lambda row: row["removed"].append("title"),
+    lambda row: row.update(removed="payload.session_id"),
+])
+def test_a_changed_removal_notice_is_detected(change):
+    packet = build(chain())
+    expected = packet["packet_sha256"]
+    change(next(row for row in packet["records"] if row["removed"]))
+    try:
+        assert packets.failed(packets.inspect(packet, expected_sha256=expected))
+        packet["packet_sha256"] = packets._digest({k: v for k, v in packet.items() if k != "packet_sha256"})
+        assert packets.failed(packets.inspect(packet))
+    except PacketError as exc:
+        assert "removed" in str(exc)
+
+
+@pytest.mark.parametrize("kind,field", [("report", "summary"), ("release", "context_refs"), ("item", "description")])
+def test_a_handle_inside_content_an_owner_digest_covers_is_refused(kind, field):
+    rows = chain()
+    next(row for name, row in rows if name == "reservation")["session_id"] = HANDLE
+    row = next(row for name, row in rows if name == kind)
+    row[field] = [f"see {HANDLE}"] if field == "context_refs" else f"see {HANDLE}"
+    with pytest.raises(PacketError, match=f"^{kind}:.*session handle.*{field}"):
+        build(rows)
+
+
+def test_a_session_field_inside_evidence_is_refused():
+    rows = chain()
+    next(row for name, row in rows if name == "evidence")["provenance"] = {"session_id": HANDLE}
+    with pytest.raises(PacketError, match="session handle.*provenance.session_id"):
+        build(rows)
+
+
+def test_a_foreign_packet_that_still_holds_a_session_field_is_refused():
+    packet = build(chain())
+    next(row for row in packet["records"] if row["type"] == "event")["content"]["payload"]["session_id"] = HANDLE
+    with pytest.raises(PacketError, match="session handle"):
+        packets.inspect(reseal(packet))
+
+
+@pytest.mark.parametrize("name", [
+    "session_id", "runtime_session_id", "session", "predecessor_session", "idempotency_key", "correlation_ref",
+    "correlation_id", "instance_id", "hostname", "worktree_host", "git_worktree", "pid", "claim_token"])
+def test_every_private_event_field_is_removed_at_any_depth(name):
+    rows = chain()
+    event = next(row for kind, row in rows if kind == "event")
+    event["payload"] = {"notes": [{name: "s1", "kept": 1}], name: None, "kept": 2}
+    record = next(row for row in build(rows)["records"] if row["key"] == "event:10")
+    assert record["content"]["payload"] == {"notes": [{"kept": 1}], "kept": 2}
+    assert record["removed"] == sorted([f"payload.{name}", f"payload.notes[0].{name}"])
+
+
+def test_a_short_session_name_does_not_rewrite_ordinary_words():
+    rows = chain()
+    next(row for name, row in rows if name == "reservation")["session_id"] = "main"
+    next(row for name, row in rows if name == "decision")["rationale"] = "the main path works"
+    (decision,) = [row for row in build(rows)["records"] if row["type"] == "decision"]
+    assert decision["content"]["rationale"] == "the main path works" and decision["removed"] == []
+
+
+# -- misleading but resealed ------------------------------------------------------
+
+def store_packet(rows=None):
+    kept = [row for row in chain() if row[0] in packets.SOURCES["store"] and packets._STORE_CARRIED[row[0]] == "complete"]
+    return packets.create("demo", kept if rows is None else rows, packets._STORE_CARRIED, STORE, packaged_at=AT)
+
+
+def test_only_the_terminal_accept_decision_covers_an_artifact():
+    packet = store_packet()
+    digest = "sha256:" + next(row for row in packet["records"] if row["type"] == "decision")["content"]["evidence_digests"][0]
+    assert not packets.failed(packets.inspect(packet, artifact_sha256=digest))
+    rejected = deepcopy(packet)
+    decision = next(row for row in rejected["records"] if row["type"] == "decision")
+    extra = deepcopy(decision)
+    decision["content"].update(kind="reject", evidence_digests=[])
+    extra["content"]["id"] = 6
+    rejected["records"].append(extra)
+    for row in rejected["records"]:
+        if row["type"] == "item":
+            row["content"]["resolution"] = "rejected"
+        if row["content"].get("event_type") == "item-decided":
+            row["content"]["payload"]["kind"] = "reject"
+    for row in rejected["records"]:
+        row["key"] = packets._key(row["type"], row["content"])
+    rejected["records"].sort(key=lambda row: row["key"])
+    rejected = reseal(rejected)
+    report = packets.inspect(rejected, artifact_sha256=digest)
+    assert report["integrity"]["self_consistent"]
+    assert report["artifact"]["named_by_accept_decisions"] == [] and packets.failed(report)
+    assert report["accepted_request"] == "unknown"
+
+
+def test_an_open_item_with_a_terminal_decision_is_inconsistent():
+    packet = store_packet()
+    next(row for row in packet["records"] if row["type"] == "item")["content"]["status"] = "active"
+    report = packets.inspect(reseal(packet))
+    assert any("not done" in problem for problem in report["integrity"]["problems"])
+
+
+def test_a_dropped_class_cannot_be_relabelled_as_not_carried():
+    packet = store_packet([row for row in chain() if row[0] in ("item", "release", "reservation", "event")])
+    assert packet["closure"]["state"] == "open"
+    packet["source"]["carried"]["decision"] = "not-carried"
+    with pytest.raises(PacketError, match="decision.*store source"):
+        packets.inspect(reseal(packet))
+
+
+@pytest.mark.parametrize("kind,claim", [("evidence", "supplied-only"), ("report", "supplied-only")])
+def test_supplied_only_needs_a_supplied_record_of_an_effect_class(kind, claim):
+    packet = store_packet()
+    packet["source"]["carried"][kind] = claim
+    with pytest.raises(PacketError, match=kind):
+        packets.inspect(reseal(packet))
+
+
+def test_records_of_a_class_the_source_does_not_carry_are_refused():
+    report = next(row for row in chain() if row[0] == "report")
+    with pytest.raises(PacketError, match="report"):
+        store_packet([*(row for row in chain() if row[0] in ("item", "release", "decision")), report])
+
+
+@pytest.mark.parametrize("field,value", [("kind", "invented"), ("kind", ["store"]), ("reads", "separate-calls")])
+def test_an_unknown_source_is_refused(field, value):
+    packet = store_packet()
+    packet["source"][field] = value
+    with pytest.raises(PacketError, match="source"):
+        packets.inspect(reseal(packet))
+
+
+def test_records_out_of_canonical_order_are_refused():
+    packet = store_packet()
+    packet["records"].reverse()
+    with pytest.raises(PacketError, match="order"):
+        packets.inspect(reseal(packet))
+
+
+def test_a_class_the_source_does_not_carry_is_unknown_never_missing():
+    packet = store_packet()
+    states = {row["type"]: (row["state"], row["reason"]) for row in packet["links"]}
+    assert states["decision-review-receipt"] == ("unknown", "class-not-carried")
+    assert packet["coverage"]["artifact"]["classes_not_carried"] == ["report", "effect_intent"]
+
+
+@pytest.mark.parametrize("kind,field,value", [
+    ("item", "description", 7), ("release", "item_revision", None), ("dependency", "blocker_status", ...),
+    ("decision", "evidence_digests", None), ("event", "payload", []), ("reservation", "role", ...),
+])
+def test_a_malformed_record_is_a_clean_refusal(kind, field, value, runner, tmp_path):
+    packet = store_packet()
+    content = next(row for row in packet["records"] if row["type"] == kind)["content"]
+    if value is ...:
+        del content[field]
+    else:
+        content[field] = value
+    for row in packet["records"]:
+        row["content_sha256"] = packets._digest(row["content"])
+    path = tmp_path / "packet.json"
+    path.write_bytes(canonical(packet))
+    for output in ("text", "json"):
+        result = runner.invoke(cli, ["result", "packet", "inspect", str(path), "--format", output])
+        assert result.exit_code == 1 and result.output.startswith("Error: ") and isinstance(result.exception, SystemExit)
+
+
+@pytest.mark.parametrize("raw", ["[]", "7", "null", '"x"', '{"history": 7}', '{"history": []}', '{"history": null}'])
+def test_an_archive_that_is_not_an_archive_is_a_clean_refusal(raw, runner, conn, tmp_path):
+    source, output = tmp_path / "archive.json", tmp_path / "out.json"
+    source.write_text(raw)
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", "1", "--archive", str(source), "--output", str(output)])
+    assert result.exit_code == 1 and result.output.startswith("Error: ") and isinstance(result.exception, SystemExit)
+    assert not output.exists()
+
+
+# -- sprint import ------------------------------------------------------------------
+
+TABLES = ("sprint", "track", "work_item", "event", "ref", "reservation", "claim_history")
+
+
+@pytest.fixture
+def envelope(runner, accepted_item, conn, sprint, tmp_path, monkeypatch):
+    db.add_ref(conn, accepted_item, "pr", "https://example.invalid/1", "")
+    path = tmp_path / "sprint.json"
+    run(runner, "export", "--sprint-id", sprint, "--output", path)
+    monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "second.db"))
+    return json.loads(path.read_text())
+
+
+def refused(runner, tmp_path, envelope):
+    """Import must exit 1 with a message, no traceback and no row in any table."""
+    path = tmp_path / "changed.json"
+    path.write_text(json.dumps(envelope))
+    result = runner.invoke(cli, ["import", "--file", str(path)])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.output
+    assert "Import aborted" in result.output
+    target = db.get_connection(tmp_path / "second.db")
+    assert [target.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in TABLES] == [0] * len(TABLES)
+    target.close()
+    return result.output
+
+
+def imported_event(envelope, payload):
+    template = envelope["events"][-1]
+    return {**template, "id": 999, "event_type": packets.IMPORTED_EVENT_TYPE, "payload": json.dumps(payload)}
+
+
+def test_a_packet_hidden_among_the_events_is_verified_too(runner, envelope, tmp_path):
+    (packet,) = envelope["result_packets"].values()
+    payload = {"packet_sha256": packet["packet_sha256"], "packet": packet}
+    bad = deepcopy(payload)
+    next(r for r in bad["packet"]["records"] if r["type"] == "decision")["content"]["rationale"] = "forged"
+    for wrong in (bad, {"packet_sha256": packet["packet_sha256"]}, {"packet": packet}, {},
+                  {**payload, "packet_sha256": "sha256:" + "0" * 64}, {**payload, "note": "extra"}):
+        assert "result packet" in refused(runner, tmp_path, {**envelope, "events": [*envelope["events"], imported_event(envelope, wrong)]})
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({**envelope, "events": [*envelope["events"], imported_event(envelope, payload)]}))
+    run(runner, "import", "--file", good)
+
+
+@pytest.mark.parametrize("change", [
+    lambda payload: payload.pop("packet"), lambda payload: payload["packet"]["records"].pop(),
+    lambda payload: payload.update(packet=[]), lambda payload: payload.update(packet_sha256="sha256:" + "0" * 64),
+    lambda payload: payload["packet"]["records"][0]["content"].update(actor="forged"),
+])
+def test_a_retained_packet_that_does_not_verify_is_not_returned(change, runner, envelope, tmp_path):
+    path, output = tmp_path / "ok.json", tmp_path / "out.json"
+    path.write_text(json.dumps(envelope))
+    run(runner, "import", "--file", path)
+    target = db.get_connection(tmp_path / "second.db")
+    for trigger in target.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='event'").fetchall():
+        target.execute(f"DROP TRIGGER {trigger[0]}")
+    ident, payload = target.execute("SELECT id, payload FROM event WHERE event_type=?", (packets.IMPORTED_EVENT_TYPE,)).fetchone()
+    payload = json.loads(payload)
+    change(payload)
+    target.execute("UPDATE event SET payload=? WHERE id=?", (json.dumps(payload), ident))
+    target.commit()
+    target.close()
+    result = runner.invoke(cli, ["result", "packet", "export", "--item-id", "1", "--imported", "--output", str(output)])
+    assert result.exit_code == 1 and result.output.startswith("Error: ") and isinstance(result.exception, SystemExit)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("change", [
+    lambda e: e["items"][0].update(id="1"), lambda e: e["tracks"][0].update(id="1"), lambda e: e["items"].append(dict(e["items"][0])),
+    lambda e: e["items"][0].pop("title"), lambda e: e["items"][0].pop("track_id"), lambda e: e["items"][0].update(track_id=[]), lambda e: e["events"][0].pop("actor"),
+    lambda e: e["refs"].update(x=[]), lambda e: next(iter(e["refs"].values()))[0].update(ref_type="nonsense"),
+    lambda e: e["reservations"][0].pop("actor"), lambda e: e["reservations"][0].update(state="nonsense"),
+    lambda e: e["sprint"].pop("name"), lambda e: e.pop("sprint"), lambda e: e.update(items=7),
+    lambda e: e.update(result_packets=[]), lambda e: e.update(result_packets=None), lambda e: e.update(result_packets={"1": None}),
+    lambda e: e.update(result_packets={}), lambda e: e.update(result_packets={"9": next(iter(e["result_packets"].values()))}),
+    lambda e: e.update(result_packet_omissions=[]), lambda e: e.update(result_packet_omissions={"1": 7}),
+])
+def test_an_import_that_cannot_finish_writes_nothing(change, runner, envelope, tmp_path):
+    change(envelope)
+    refused(runner, tmp_path, envelope)
+
+
+def test_an_interrupted_import_writes_nothing(runner, envelope, tmp_path, monkeypatch):
+    def stop(*_args, **_kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(db, "add_ref", stop)
+    path = tmp_path / "ok.json"
+    path.write_text(json.dumps(envelope))
+    runner.invoke(cli, ["import", "--file", str(path)])
+    target = db.get_connection(tmp_path / "second.db")
+    assert [target.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in TABLES] == [0] * len(TABLES)
+    target.close()
+
+
+def test_a_packet_that_cannot_be_exported_is_recorded_in_the_file(runner, accepted_item, conn, sprint, tmp_path, monkeypatch):
+    for _ in range(3):
+        db.create_event(conn, sprint, actor="worker", event_type="finding", work_item_id=accepted_item,
+                        payload={"summary": "x" * 800_000})
+    path = tmp_path / "sprint.json"
+    assert "no result packet exported" in run(runner, "export", "--sprint-id", sprint, "--output", path)
+    envelope = json.loads(path.read_text())
+    assert envelope["result_packets"] == {}
+    assert envelope["result_packet_omissions"] == {str(accepted_item): "JSON input exceeds 2 MiB"}
+    monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "second.db"))
+    assert f"Source item {accepted_item} arrived without its result packet: JSON input exceeds 2 MiB" in run(
+        runner, "import", "--file", path)

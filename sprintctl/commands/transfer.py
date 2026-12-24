@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import uuid
 from collections.abc import Callable
@@ -69,7 +70,7 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
         if item_refs:
             refs_by_item[item["id"]] = item_refs
     repo_id = _backend.load_backend_config(explicit_repo_id=obj.get("explicit_repo_id")).repo_id or "local"
-    result_packets = {}
+    result_packets, omissions = {}, {}
     for item in items:
         # A copied item gets a new identity and no Release or Decision, so the
         # result it was closed with travels as one inspectable packet.
@@ -78,6 +79,7 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
             if any(kind in ("release", "decision") for kind, _ in rows):
                 result_packets[item["id"]] = _accepted_result.create(repo_id, rows, carried, source)
         except PacketError as exc:
+            omissions[item["id"]] = str(exc)
             click.echo(f"Item #{item['id']}: no result packet exported: {exc}", err=True)
     envelope = {
         "sprintctl_version": __version__,
@@ -88,6 +90,7 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
         "events": [dict(event) for event in events],
         "refs": refs_by_item,
         "result_packets": result_packets,
+        "result_packet_omissions": omissions,
         # Historical claims are archive evidence only; reservations retain
         # their advisory lifecycle state across a local backup/restore.
         "claim_history": claim_history,
@@ -97,6 +100,62 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
     with open(dest, "w") as file:
         json.dump(envelope, file, indent=2)
     click.echo(f"Exported sprint #{sprint_id} to {dest}")
+
+
+def _failure(exc: Exception) -> str:
+    return f"a record has no {exc} field" if isinstance(exc, KeyError) else str(exc)
+
+
+def _verified_packets(envelope: dict[str, Any]) -> tuple[dict, dict]:
+    """Every result packet in the file verifies and is about the item it is filed under."""
+    packets = envelope.get("result_packets", {})
+    omissions = envelope.get("result_packet_omissions", {})
+    if not isinstance(packets, dict) or not isinstance(omissions, dict):
+        raise PacketError("result_packets and result_packet_omissions must be objects")
+    if any(not isinstance(reason, str) for reason in omissions.values()):
+        raise PacketError("a result packet omission needs a reason")
+    sources = {str(item["id"]): item for item in envelope["items"]}
+    for source_id, packet in packets.items():
+        try:
+            _accepted_result.retained({
+                "packet_sha256": packet.get("packet_sha256") if isinstance(packet, dict) else None, "packet": packet})
+        except PacketError as exc:
+            raise PacketError(f"invalid result packet for item {source_id}: {exc}") from exc
+        subject = packet["subject"]
+        if source_id not in sources or (str(subject["item_id"]), subject["aggregate_uuid"]) != (
+            source_id, sources[source_id].get("aggregate_uuid")
+        ):
+            raise PacketError(f"invalid result packet for item {source_id}: it does not describe that item")
+    if "result_packets" in envelope:
+        for source_id, item in sources.items():
+            if item.get("terminal_decision_id") is not None and source_id not in packets and source_id not in omissions:
+                raise PacketError(f"item {source_id} was closed by a Decision, but its result packet is missing")
+    # An event can carry the packet of an earlier copy; it gets the same check.
+    for event in envelope["events"]:
+        if event["event_type"] == _accepted_result.IMPORTED_EVENT_TYPE:
+            try:
+                _accepted_result.retained(event["payload"])
+            except PacketError as exc:
+                raise PacketError(f"invalid result packet in event {event['id']}: {exc}") from exc
+    return packets, omissions
+
+
+def _checked_envelope(envelope: Any) -> dict[str, Any]:
+    """Refuse a file whose shape or identifiers the import could not follow."""
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("sprint"), dict):
+        raise ValueError("the file is not a sprint export")
+    envelope = {**envelope}
+    for section in ("tracks", "items", "events", "reservations", "claim_history"):
+        rows = envelope.setdefault(section, [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError(f"{section} must be a list of records")
+    if any(type(item.get("track_id")) is not int for item in envelope["items"]):
+        raise ValueError("every item needs an integer track_id")
+    for section in ("tracks", "items"):
+        ids = [row.get("id") for row in envelope[section]]
+        if any(type(ident) is not int for ident in ids) or len(set(ids)) != len(ids):
+            raise ValueError(f"every record in {section} needs its own integer id")
+    return envelope
 
 
 @click.command("import")
@@ -112,6 +171,12 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
         click.echo(f"Failed to read {input_path}: {exc}", err=True)
         sys.exit(1)
 
+    try:
+        envelope = _checked_envelope(envelope)
+        result_packets, omissions = _verified_packets(envelope)
+    except (KeyError, TypeError, ValueError) as exc:
+        click.echo(f"Import aborted — {_failure(exc)}", err=True)
+        sys.exit(1)
     src_sprint = envelope["sprint"]
 
     # Pre-flight: all track_ids referenced by items must be present in tracks list.
@@ -121,7 +186,7 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
     for item in envelope.get("items", []):
         if item["track_id"] not in exported_track_ids:
             missing.append(
-                f"  item '{item['title']}' references track_id {item['track_id']} "
+                f"  item '{item.get('title')}' references track_id {item['track_id']} "
                 "not found in export"
             )
     if missing:
@@ -170,29 +235,30 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
         click.echo(f"Import aborted — invalid event history: {exc}", err=True)
         sys.exit(1)
 
-    # A packet that does not verify, or that is not about the item it is filed
-    # under, stops the import before anything is written.
-    result_packets = envelope.get("result_packets", {})
-    sources = {str(item["id"]): item for item in envelope.get("items", [])}
-    for source_id, packet in result_packets.items():
-        try:
-            report = _accepted_result.inspect(packet)
-        except PacketError as exc:
-            click.echo(f"Import aborted — invalid result packet for item {source_id}: {exc}", err=True)
-            sys.exit(1)
-        problems = report["integrity"]["problems"] or (
-            [] if report["integrity"]["self_consistent"] else ["the packet digest does not match"]
+    try:
+        with _db.one_transaction(conn) as writer:
+            new_sprint_id, item_count = _write_import(writer, envelope, prepared_events, result_packets)
+    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+        click.echo(f"Import aborted — nothing was written: {_failure(exc)}", err=True)
+        sys.exit(1)
+    click.echo(
+        f"Imported sprint '{src_sprint['name']}' as #{new_sprint_id} "
+        f"({item_count} items, {len(envelope['events'])} events)"
+    )
+    if imported_history_count:
+        click.echo(
+            f"Retained {imported_history_count} reserved typed event(s) as "
+            "non-authoritative imported history."
         )
-        subject = report["subject"]
-        if source_id not in sources or (str(subject["item_id"]), subject["aggregate_uuid"]) != (
-            source_id, sources[source_id].get("aggregate_uuid")
-        ):
-            problems = [*problems, "it does not describe that item"]
-        if problems:
-            click.echo(
-                f"Import aborted — invalid result packet for item {source_id}: {'; '.join(problems)}", err=True
-            )
-            sys.exit(1)
+    for source_id, reason in omissions.items():
+        click.echo(f"Source item {source_id} arrived without its result packet: {reason}", err=True)
+
+
+def _write_import(
+    conn: Any, envelope: dict[str, Any], prepared_events: list[dict], result_packets: dict[str, dict]
+) -> tuple[int, int]:
+    """Write a checked export inside the caller's transaction."""
+    src_sprint = envelope["sprint"]
 
     new_sprint_id = _db.create_sprint(
         conn,
@@ -240,7 +306,6 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
                         item.get("updated_at", item.get("created_at")),
                     ),
                 ).lastrowid
-            conn.commit()
             item_id_map[item["id"]] = new_item_id
             continue
         new_item_id = _db.create_work_item(
@@ -341,13 +406,4 @@ def import_cmd(obj: dict[str, Any], input_path: str) -> None:
             [values[column] for column in columns],
         )
 
-    conn.commit()
-    click.echo(
-        f"Imported sprint '{src_sprint['name']}' as #{new_sprint_id} "
-        f"({len(item_id_map)} items, {len(envelope.get('events', []))} events)"
-    )
-    if imported_history_count:
-        click.echo(
-            f"Retained {imported_history_count} reserved typed event(s) as "
-            "non-authoritative imported history."
-        )
+    return new_sprint_id, len(item_id_map)

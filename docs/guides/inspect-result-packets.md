@@ -33,12 +33,18 @@ only if a record names it.
 
 `inspect` recomputes the joins, coverage and digests, and checks the owner digests
 it can recompute. It exits 1 when the packet does not match itself or the expected
-digest. `--artifact FILE` also exits 1 unless an accept Decision in the packet names
-the digest of that file, so changed bytes inherit no acceptance. `--require-closed`
-exits 1 when any join is missing or unknown.
+digest. `--artifact FILE` also exits 1 unless the accept Decision that closed the item
+names the digest of that file. Changed bytes inherit no acceptance, and neither does a
+file that only some other Decision names. `--require-closed` exits 1 when any join is
+missing or unknown.
 
-`sprintctl export` now carries these packets, and `sprintctl import` verifies them
-before it writes anything. The copied item has a new identity and gets no Release or
+A packet states what kind of source it came from. It is refused when it claims that
+source carries less than it does, or when its records are not in canonical order.
+
+`sprintctl export` carries these packets. When it cannot make one, for example above
+2 MiB, the file records the item and the reason under `result_packet_omissions`.
+`sprintctl import` verifies every packet in the file first, then writes everything or
+nothing. The copied item has a new identity and gets no Release or
 Decision of its own. Read the source result back with:
 
 ```sh
@@ -52,8 +58,13 @@ Limits:
 - Anyone can recompute the digests of a packet they edited. The digests show change
   against an expectation, not who wrote the packet.
 - A served export makes several reads, not one snapshot. The packet says so.
-- Session handles and replay keys are left out. Content that looks like a credential
-  is refused.
+- Session ids, replay keys, correlation references and host details are taken out.
+  Each record lists what it lost under `removed`. Free text that quotes a session id of
+  the same item gets `[session handle removed]`, if the id has at least 16 characters
+  and a digit. A shorter id, or one from another item, stays in free text.
+- Text that a digest covers cannot be changed. When it holds a session id, the export
+  is refused and names the field.
+- Content that looks like a credential is refused.
 
 ## Package saved owner responses
 
