@@ -1,12 +1,15 @@
 """sprintctl#2095 and #2075 on SQLite and in the CLI."""
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
-from sprintctl import db, served
+from sprintctl import db, dispatchcore, served, workitemcore
 from sprintctl.cli import cli
 from tests._dispatch_contract import HOLD, DispatchCases, World
 from tests.test_project_dep_cli import served_cli  # noqa: F401
@@ -111,3 +114,60 @@ def test_project_explain_from_an_older_server_fails_closed(runner, tmp_path, mon
     result = runner.invoke(cli, ["next-work", "--project", "--explain", "--json"])
     assert result.exit_code != 0
     assert "served-operation-unavailable" in result.output and "older than this command" in result.output
+
+
+def _refusal_codes(module, *entries):
+    """Every refusal code raised by ``entries`` and the module functions they call."""
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    codes, seen, todo = set(), set(), list(entries)
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for node in ast.walk(functions[name]):
+            if isinstance(node, ast.Name) and node.id in functions:
+                todo.append(node.id)
+            value = None
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("LeaseRefused", "_RejectedCommand"):
+                value = node.args[0]
+            elif isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "reason_code":
+                value = node.value
+            if isinstance(value, ast.Constant):
+                codes.add(value.value)
+            else:
+                # Any other expression hides a code from this check.
+                assert value is None or ast.unparse(value) == "rejection.reason_code", ast.unparse(value)
+    return codes - {None}
+
+
+def test_every_refusal_of_a_start_is_a_reason_or_a_documented_omission():
+    """A new code in either gate fails here until dispatchcore says what it means."""
+    pytest.importorskip("psycopg")
+    from sprintctl import authority, pg
+
+    activate, claim = dispatchcore.START_AUTHORITIES
+    raised = {
+        claim: _refusal_codes(pg, "acquire_lease"),
+        activate: _refusal_codes(authority, "arbitrate_command"),
+    }
+    assert {route: set(codes) for route, codes in dispatchcore.START_REFUSALS.items()} == raised
+    assert {"maintenance-active", "work-awaiting-verification", "verification-unsupported"} <= raised[claim]
+    guide = (Path(__file__).parents[1] / "docs/guides/project-scope.md").read_text(encoding="utf-8")
+    for codes in dispatchcore.START_REFUSALS.values():
+        for code, kinds in codes.items():
+            for kind in kinds or (code,):
+                assert f"`{kind}`" in guide, (code, kind)
+
+
+def test_the_direct_status_writer_refuses_a_start_only_for_blockers():
+    """It has no codes, so its refusals of an activation are counted."""
+    source = inspect.getsource(workitemcore._set_work_item_status_locked)
+    [branch] = [
+        node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "new_status == 'active'"
+    ]
+    assert sum(isinstance(node, ast.Raise) for node in ast.walk(branch)) == 1
+    # Not found, stale revision, illegal transition, and two about --reason.
+    assert sum(isinstance(node, ast.Raise) for node in ast.walk(ast.parse(source))) == 1 + 5

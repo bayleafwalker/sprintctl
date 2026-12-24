@@ -7605,18 +7605,25 @@ def _lock_repo_for_claims(cur: Any, store: PgStore) -> None:
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (store.repo_id,))
 
 
-def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None, work_item_id: int) -> None:
-    """Refuse work that cannot be claimed now (the item row already locked)."""
+def _maintenance_refusal(cur: Any, store: PgStore) -> LeaseRefused | None:
     cur.execute(
         "SELECT 1 FROM maintenance_capability WHERE repo_id = %s "
         "AND state IN ('active','observing') AND expires_at > statement_timestamp() LIMIT 1",
         (store.repo_id,),
     )
-    if cur.fetchone() is not None:
-        raise LeaseRefused(
-            "maintenance-active",
-            "claims are refused while an exact-plan maintenance capability is active",
-        )
+    if cur.fetchone() is None:
+        return None
+    return LeaseRefused(
+        "maintenance-active",
+        "claims are refused while an exact-plan maintenance capability is active",
+    )
+
+
+def _refuse_unclaimable(cur: Any, store: PgStore, item: Mapping[str, Any] | None, work_item_id: int) -> None:
+    """Refuse work that cannot be claimed now (the item row already locked)."""
+    maintenance = _maintenance_refusal(cur, store)
+    if maintenance is not None:
+        raise maintenance
     if item is None:
         raise LeaseRefused("work-not-found", f"item #{work_item_id} not found")
     if item["status"] == "done":
@@ -7674,18 +7681,42 @@ def _parked_items(cur: Any, store: PgStore, item_ids: list[int]) -> dict[int, di
     return parked
 
 
-def _refuse_parked(cur: Any, store: PgStore, work_item_id: int) -> None:
-    """Refuse a claim on work a holder parked (agentops#2543): a denial is
-    a fact about the work, so the next claimant does not walk into it."""
-    parking = _parked_items(cur, store, [work_item_id]).get(work_item_id)
-    if parking is not None:
-        raise LeaseRefused(
+def _parked_refusals(cur: Any, store: PgStore, item_ids: list[int]) -> dict[int, LeaseRefused]:
+    return {
+        ident: LeaseRefused(
             "work-parked",
-            f"item #{work_item_id} was parked at {parking['parked_at']} "
+            f"item #{ident} was parked at {parking['parked_at']} "
             f"(reason_ref {parking['reason_ref']!r}); it cannot be claimed until it is "
             "released to pending with a reason",
             {"reason_ref": parking["reason_ref"], "report_id": parking["report_id"]},
         )
+        for ident, parking in _parked_items(cur, store, item_ids).items()
+    }
+
+
+def _refuse_parked(cur: Any, store: PgStore, work_item_id: int) -> None:
+    """Refuse a claim on work a holder parked (agentops#2543): a denial is
+    a fact about the work, so the next claimant does not walk into it."""
+    refusal = _parked_refusals(cur, store, [work_item_id]).get(work_item_id)
+    if refusal is not None:
+        raise refusal
+
+
+def _awaiting_refusals(cur: Any, store: PgStore, item_ids: list[int]) -> dict[int, LeaseRefused]:
+    cur.execute(
+        "SELECT DISTINCT ON (work_item_id) work_item_id, report_id FROM work_outcome_report "
+        "WHERE repo_id = %s AND work_item_id = ANY(%s) AND disposition = 'awaiting-verification' "
+        "ORDER BY work_item_id, created_at, report_id",
+        (store.repo_id, item_ids),
+    )
+    return {
+        int(row["work_item_id"]): LeaseRefused(
+            "work-awaiting-verification",
+            f"item #{row['work_item_id']} has outcome report {row['report_id']} awaiting "
+            "its verifier's decision; it cannot be claimed until that decision is recorded",
+        )
+        for row in cur.fetchall()
+    }
 
 
 def _refuse_awaiting_verification(cur: Any, store: PgStore, work_item_id: int) -> None:
@@ -7693,19 +7724,60 @@ def _refuse_awaiting_verification(cur: Any, store: PgStore, work_item_id: int) -
     verifier's decision (agentops#2528): that report is the work the
     verifier is judging, and nobody may take the item over from under it.
     The decision that lands stamps the report (:func:`_decide_locked`)."""
-    cur.execute(
-        "SELECT report_id FROM work_outcome_report WHERE repo_id = %s "
-        "AND work_item_id = %s AND disposition = 'awaiting-verification' "
-        "ORDER BY created_at, report_id LIMIT 1",
-        (store.repo_id, work_item_id),
+    refusal = _awaiting_refusals(cur, store, [work_item_id]).get(work_item_id)
+    if refusal is not None:
+        raise refusal
+
+
+def _verification_refusal(
+    cur: Any, store: PgStore, work_item_id: int, pinned: Mapping[str, Any]
+) -> LeaseRefused | None:
+    """A contract stored before agentops#2539 may name a profile whose
+    verifier the owner cannot check yet.  Leasing the item would promise a
+    settlement bar nothing enforces: refuse, fail closed."""
+    unenforced = set(pinned["requirements"]) - _releases.ENFORCED_REQUIREMENTS
+    if unenforced == {"human-authorization"} and _requires_browser_review(
+        cur, store.repo_id, work_item_id,
+    ):
+        unenforced.clear()
+    if not unenforced:
+        return None
+    return LeaseRefused(
+        "verification-unsupported",
+        f"item #{work_item_id} requires verification profile {pinned['profile']} "
+        f"({', '.join(sorted(unenforced))}), which this authority does not enforce yet; "
+        "it cannot be leased",
     )
-    row = cur.fetchone()
-    if row is not None:
-        raise LeaseRefused(
-            "work-awaiting-verification",
-            f"item #{work_item_id} has outcome report {row['report_id']} awaiting "
-            "its verifier's decision; it cannot be claimed until that decision is recorded",
+
+
+def claim_refusals(store: PgStore, item_ids: list[int]) -> dict[int, list[LeaseRefused]]:
+    """Why a claim of each item would be refused now, open blockers aside.
+
+    The claim gate's own checks without its locks, so the answer can be out of
+    date by the time of a claim.
+    """
+    with store.conn.cursor() as cur:
+        maintenance = _maintenance_refusal(cur, store)
+        parked = _parked_refusals(cur, store, item_ids)
+        awaiting = _awaiting_refusals(cur, store, item_ids)
+        # Without a release the default bar applies, which is enforced.
+        cur.execute(
+            "SELECT DISTINCT work_item_id FROM work_release WHERE repo_id = %s AND work_item_id = ANY(%s)",
+            (store.repo_id, item_ids),
         )
+        released = [int(row["work_item_id"]) for row in cur.fetchall()]
+        unsupported = {
+            ident: _verification_refusal(cur, store, ident, verification_config(cur, store, ident))
+            for ident in released
+        }
+    return {
+        ident: [
+            refusal for refusal in
+            (maintenance, parked.get(ident), awaiting.get(ident), unsupported.get(ident))
+            if refusal is not None
+        ]
+        for ident in item_ids
+    }
 
 
 def _lock_item(cur: Any, store: PgStore, work_item_id: int) -> dict | None:
@@ -7786,21 +7858,9 @@ def _acquire_locked(
     basis_release_digest = (
         basis_release["release_digest"] if basis_release is not None else None
     )
-    unenforced = set(pinned["requirements"]) - _releases.ENFORCED_REQUIREMENTS
-    if unenforced == {"human-authorization"} and _requires_browser_review(
-        cur, store.repo_id, work_item_id,
-    ):
-        unenforced.clear()
-    if unenforced:
-        # A contract stored before agentops#2539 may name a profile whose
-        # verifier the owner cannot check yet.  Leasing the item would
-        # promise a settlement bar nothing enforces: refuse, fail closed.
-        raise LeaseRefused(
-            "verification-unsupported",
-            f"item #{work_item_id} requires verification profile {pinned['profile']} "
-            f"({', '.join(sorted(unenforced))}), which this authority does not enforce yet; "
-            "it cannot be leased",
-        )
+    unsupported = _verification_refusal(cur, store, work_item_id, pinned)
+    if unsupported is not None:
+        raise unsupported
     if previous is not None:
         if previous["own"]:
             cur.execute(

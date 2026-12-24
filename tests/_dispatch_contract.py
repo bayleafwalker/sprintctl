@@ -83,8 +83,8 @@ class DispatchCases:
         assert [r["kind"] for r in row["reasons"]] == ["dispatch-context-required"]
 
     @pytest.mark.parametrize("kind, summary", [
-        # sprintctl#2075: product work that had to stay after the Plan 1 cutover.
-        ("do-not-dispatch", "Do not dispatch before the Plan 1 cutover"),
+        # sprintctl#2075: work that had to stay after a cutover.
+        ("do-not-dispatch", "Do not dispatch before the cutover"),
         # vuoro#2076: waits for a release that no dependency can name.
         ("external-dependency", "Waits for the reviewed adapter publication"),
     ])
@@ -97,6 +97,7 @@ class DispatchCases:
         assert len(reason.pop("hold_id")) == 32
         assert reason == {
             "kind": kind, "source": f"event:{event_id}", "summary": summary, "set_by": "coordinator",
+            "blocks": [],
         }
 
     def test_false_ready_identity_that_cannot_start_work(self, world):
@@ -138,6 +139,19 @@ class DispatchCases:
         assert row["graph_ready"] is False and row["dispatch_admissible"] is False
         assert [(r["kind"], r["source"]) for r in row["reasons"]][0] == ("unresolved-dependency", f"item:{blocker}")
         assert [r["kind"] for r in row["reasons"]][1:] == ["do-not-dispatch"]
+        # Both ways to start refuse the open blocker; nothing refuses the hold.
+        assert [r["blocks"] for r in row["reasons"]] == [list(START_AUTHORITIES), []]
+
+    @pytest.mark.parametrize("kind, resolution", [("withdraw", "withdrawn"), ("reject", "rejected")])
+    def test_blocker_that_was_closed_without_delivery_says_so(self, world, kind, resolution):
+        closed, still_open, waiting = world.item("Closed"), world.item("Open"), world.item("Waiting")
+        world.api.add_dep(world.store, closed, waiting)
+        world.api.add_dep(world.store, still_open, waiting)
+        world.api.record_decision(world.store, closed, kind, actor="owner", rationale="No longer needed")
+        assert {r["source"]: r["summary"] for r in world.row(waiting)["reasons"]} == {
+            f"item:{closed}": f"Waits on #{closed} Closed, which was {resolution}",
+            f"item:{still_open}": f"Waits on #{still_open} Open",
+        }
 
     def test_clear_ends_only_the_hold_it_names_and_both_actors_stay_visible(self, world):
         item = world.item()
@@ -210,7 +224,15 @@ class DispatchCases:
         assert (action()["kind"], action()["item_id"]) == ("start-ready-item", free)
         world.set(free)
         assert action()["kind"] == "no-action"
-        assert action()["reason"] == f"Every ready item has a dispatch hold: #{held}, #{free}."
+        assert action()["reason"] == f"No ready item can be started, see its reasons: #{held}, #{free}."
+
+    @pytest.mark.parametrize("why", ["missing-governing-artifact", "missing-authority"])
+    def test_next_action_never_starts_an_inadmissible_item(self, world, why):
+        item = world.item(shaped=why != "missing-governing-artifact")
+        options = {"authorities": ("work:read",)} if why == "missing-authority" else {}
+        assert world.kinds(item, **options) == [why]
+        action = world.invoke("work.read.next-work-explain", {"sprint_id": world.sprint_id}, **options)["next_action"]
+        assert action["kind"] == "no-action" and f"#{item}" in action["reason"]
 
     def test_carryover_copies_active_holds_and_the_document_stays_known(self, world):
         item = world.item()

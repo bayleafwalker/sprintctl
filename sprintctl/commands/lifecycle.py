@@ -583,11 +583,11 @@ def _collect_next_work_explained_payload(
         dependency_waiting_items=dependency_waiting_items,
         now=now,
     )
-    next_action = _dispatchcore.name_holds(_derive_next_action(
+    next_action = _dispatchcore.name_denied(_derive_next_action(
         active_reservations=active_reservations,
         active_unreserved_items=active_unreserved_items,
         conflicts=conflicts,
-        ready_items=_dispatchcore.without_holds(ready_items),
+        ready_items=_dispatchcore.startable(ready_items),
         blocked_items=[],
         stale_items=[],
         dependency_waiting_items=dependency_waiting_items,

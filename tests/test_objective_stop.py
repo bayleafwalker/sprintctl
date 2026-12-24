@@ -105,6 +105,8 @@ def test_removing_the_edge_is_the_explicit_way_to_continue(runner, conn, plan, a
 
 def test_next_work_does_not_ask_to_resolve_an_abandoned_blocker(runner, conn, plan, active_sprint):
     _withdraw(runner, plan["objective"])
+    db.create_event(conn, active_sprint["id"], "a", "decision", work_item_id=plan["unrelated"],
+                    payload={"summary": "No doc: fits in the title"})
     args = ("next-work", "--sprint-id", active_sprint["id"], "--json", "--explain")
     payload = json.loads(_run(runner, *args))
     assert {row["id"]: row["stopped_by"] for row in payload["dependency_waiting_items"]} == {

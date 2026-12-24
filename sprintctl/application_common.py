@@ -515,9 +515,9 @@ def _next_work_explain_contract(
     reserved_ids = {row["work_item_id"] for row in active_reservations}
     active_unreserved = [item for item in active_items if item["id"] not in reserved_ids]
     conflicts = _derive_next_work_conflicts(active_reservations, active_unreserved, waiting, now)
-    action = _dispatchcore.name_holds(
+    action = _dispatchcore.name_denied(
         _next_work_action(
-            active_reservations, active_unreserved, conflicts, _dispatchcore.without_holds(ready), waiting
+            active_reservations, active_unreserved, conflicts, _dispatchcore.startable(ready), waiting
         ),
         ready,
     )

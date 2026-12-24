@@ -7,10 +7,12 @@ import time
 
 import pytest
 
-from sprintctl import maintain, pg
+from sprintctl import authority, dispatchcore, maintain, outbox, pg, releases
 from sprintctl.application import WorkApplication
+from sprintctl.dispatchcore import START_AUTHORITIES
 from tests._dispatch_contract import HOLD, DispatchCases, World
-from tests.pg._shared import PG_MARKS
+from tests.pg import test_work_lease as lease
+from tests.pg._shared import PG_MARKS, _append_authority_command
 from tests.pg.test_project_deps import _connect, _ref, migrated, project  # noqa: F401
 
 pytestmark = PG_MARKS
@@ -30,6 +32,93 @@ def other(store):
 
 class TestPostgresDispatch(DispatchCases):
     pass
+
+
+ACTIVATE, CLAIM = START_AUTHORITIES
+
+
+def _maintenance(world, item):
+    lease.TestMaintenance._activate(*lease.TestMaintenance._attested(world.store))
+
+
+def _unenforced(world, item):
+    lease._legacy_bar(world.store, item, {"verification_profile": "human-authorized"})
+
+
+def _awaiting(world, item):
+    """A report waits for its verifier while the item is back in the pending pool."""
+    store, run = world.store, lease._run(world.store, lease.A)
+    held = lease._claim(store, lease.A, item, run, f"awaiting-{item}")["lease"]["lease_id"]
+    lease._legacy_bar(store, item, {"verification_profile": "human-authorized"}, held)
+    report = lease._complete(store, lease.A, held, run, f"report-{item}")["report"]
+    assert report["disposition"] == "awaiting-verification"
+    pg.set_work_item_status(store, item, "pending", "operator", reason="partial")
+
+
+def _claim_code(world, item):
+    run = lease._run(world.store, lease.B)
+    return lease._refused(lambda: lease._claim(world.store, lease.B, item, run, f"probe-{item}")).code
+
+
+def _activate(world, item, tmp_path):
+    producer = outbox.open_outbox(tmp_path / "outbox.db")
+    try:
+        row = pg.get_work_item(world.store, item)
+        record = _append_authority_command(
+            producer, world.store, record_type="item.transition", aggregate_type="item",
+            aggregate_uuid=row["aggregate_uuid"], basis_revision=authority.item_revision(row),
+            payload={"to_status": "active"}, actor="planner",
+        )
+    finally:
+        producer.close()
+    return authority.arbitrate_command(world.store, record)
+
+
+@pytest.mark.parametrize("refuse, kinds", [
+    (_maintenance, ["maintenance-active"]),
+    (_unenforced, ["verification-unsupported"]),
+    (_awaiting, ["work-awaiting-verification", "verification-unsupported"]),
+])
+def test_stored_claim_refusal_is_a_reason_for_the_route_it_blocks(store, pg_test_scope, tmp_path, refuse, kinds):
+    """The reason, the claim and the activation must tell the same story."""
+    scoped = replace(store, repo_id=pg_test_scope("dispatch-refusal"), authority_repo_uuid=None)
+    sprint_id = pg.create_sprint(scoped, "S", "", "2026-01-01", "2026-12-31", "active")
+    world = World(pg, scoped, sprint_id, WorkApplication.postgres(scoped))
+    item, untouched = world.item("Refused"), world.item("Free")
+    refuse(world, item)
+
+    claimer = world.row(item, authorities=("work:claim",))
+    assert claimer["graph_ready"] is True and claimer["dispatch_admissible"] is False
+    assert [r["kind"] for r in claimer["reasons"]] == kinds
+    assert all(r["blocks"] == [CLAIM] for r in claimer["reasons"])
+    for authorities in (("work:lifecycle",), ("work:lifecycle", "work:claim")):
+        row = world.row(item, authorities=authorities)
+        assert row["dispatch_admissible"] == "unknown"
+        assert [r["kind"] for r in row["reasons"]] == [*kinds, "dispatch-context-required"]
+        assert "forbids starting." not in row["reasons"][-1]["summary"]
+    [local] = [r for r in dispatchcore.assess(pg, scoped, pg.get_ready_items(scoped, sprint_id)) if r["id"] == item]
+    assert local["dispatch_admissible"] == "unknown"
+    assert (world.kinds(untouched) == ["dispatch-context-required"]) is (refuse is not _maintenance)
+
+    action = world.invoke("work.read.next-work-explain", {"sprint_id": sprint_id},
+                          authorities=("work:claim",))["next_action"]
+    assert (action["kind"] == "no-action") if refuse is _maintenance else (action["item_id"] == untouched)
+    # What the gates themselves do.
+    assert _claim_code(world, item) == kinds[0]
+    decision = _activate(world, item, tmp_path)
+    assert (decision.outcome, decision.reason_code) == ("accepted", None), decision.reason_detail
+
+
+def test_browser_reviewed_release_can_be_claimed_and_is_not_refused(world):
+    item = world.item()
+    pg.release_reservation(world.store, pg.reserve(
+        world.store, item, actor="operator", session_id="browser", role="execution",
+        acceptance_contract={"verification_profile": "human-authorized",
+                             "review_protocol": releases.BROWSER_REVIEW_PROTOCOL},
+    )["id"])
+    assert world.kinds(item, authorities=("work:claim",)) == ["dispatch-context-required"]
+    run = lease._run(world.store, lease.A)
+    assert lease._claim(world.store, lease.A, item, run, "browser-claim")["lease"]
 
 
 def _set(summary):
@@ -192,7 +281,8 @@ def test_blocker_in_another_repository_is_a_reason_and_is_named_only_to_its_read
         (project.repos, f"Waits on {_ref(project.blocker)} Release the harness"),
         ([repo], "Waits on an item in a repository you cannot read"),
     ):
-        expected = [{"kind": "external-dependency", "source": f"project-dep:{dep_id}", "summary": summary}]
+        expected = [{"kind": "external-dependency", "source": f"project-dep:{dep_id}", "summary": summary,
+                     "blocks": list(START_AUTHORITIES)}]
         plain = project.read("work.read.next-work", repo, {}, *readable)
         assert _reasons(plain["waiting_on_other_repositories"], project.blocked) == expected
         explained = project.read("work.read.next-work-explain", repo, {}, *readable)

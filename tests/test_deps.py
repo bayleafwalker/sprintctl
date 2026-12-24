@@ -447,6 +447,8 @@ class TestNextWork:
 
     def test_next_work_json_explain_output(self, runner, conn, active_sprint, db_path):
         iid_ready = _item(conn, active_sprint["id"], "Ready task")
+        db.create_event(conn, active_sprint["id"], "a", "decision", work_item_id=iid_ready,
+                        payload={"summary": "No doc: fits in the title"})
         result = runner.invoke(
             cli,
             ["next-work", "--sprint-id", str(active_sprint["id"]), "--json", "--explain"],

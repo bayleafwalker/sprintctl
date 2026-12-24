@@ -1866,6 +1866,11 @@ def _insert_event(
     )
 
 
+def claim_refusals(conn: sqlite3.Connection, item_ids: list[int]) -> dict[int, list]:
+    """Nothing: a local store has no claims, and refuses a start only for blockers."""
+    return {}
+
+
 def _prepare_dispatch_hold(
     conn: sqlite3.Connection, sprint_id: int, item_id: int | None, payload: dict | None
 ) -> dict:

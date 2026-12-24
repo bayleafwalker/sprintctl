@@ -91,28 +91,48 @@ Every item in `ready_items`, `dependency_waiting_items` and
   "dispatch_admissible": false,
   "reasons": [
     {"kind": "do-not-dispatch", "source": "event:812", "summary": "Wait for the cutover",
-     "hold_id": "5f0c...", "set_by": "coordinator"}
+     "blocks": [], "hold_id": "5f0c...", "set_by": "coordinator"}
   ]
 }
 ```
 
-`dispatch_admissible` is `false` when the store holds a reason not to start, and
-`"unknown"` otherwise. It is never `true`.
+An item is started by a claim (`work.lease.acquire-v1`, needs `work:claim`) or by
+a status change (`work.lifecycle.arbitrate`, needs `work:lifecycle`). `blocks`
+lists the operations that refuse because of the reason. An empty list means the
+reason is advice: nothing enforces it.
 
-| Kind | Reported when | Source |
-| --- | --- | --- |
-| `do-not-dispatch` | A dispatch hold of that kind is active | `event:<id>` |
-| `external-dependency` | A hold of that kind is active, or a blocker in another repository is open | `event:<id>` or `project-dep:<id>` |
-| `unresolved-dependency` | A blocker in the same repository is open | `item:<id>` |
-| `missing-governing-artifact` | The item, and any item it was carried over from, has neither a `doc` ref nor a decision note starting `No doc:` | `item:<id>` |
-| `missing-authority` | The served caller has neither `work:lifecycle` nor `work:claim`, one of which is needed to start work | `caller` |
-| `dispatch-context-required` | None of the above; the result is `"unknown"` | `store` |
+`dispatch_admissible` is `false` when any reason is advice against starting, or
+when every operation you have the authority for is refused. Otherwise it is
+`"unknown"`, also when only one of two operations is refused; the refusal is then
+still listed. It is never `true`.
+
+| Kind | Reported when | Source | Blocks |
+| --- | --- | --- | --- |
+| `unresolved-dependency` | A blocker in the same repository is open, or was rejected or withdrawn | `item:<id>` | both |
+| `external-dependency` | A blocker in another repository is open, or was rejected or withdrawn | `project-dep:<id>` | both |
+| `external-dependency` | A dispatch hold of that kind is active | `event:<id>` | advice |
+| `do-not-dispatch` | A dispatch hold of that kind is active | `event:<id>` | advice |
+| `missing-governing-artifact` | The item, and any item it was carried over from, has neither a `doc` ref nor a decision note starting `No doc:` | `item:<id>` | advice |
+| `maintenance-active` | An exact-plan maintenance capability is active in the repository. Reservations are refused too | `store` | claim |
+| `work-awaiting-verification` | An outcome report on the item awaits its verifier | `item:<id>` | claim |
+| `verification-unsupported` | A Release of the item requires a verification that the authority does not enforce | `item:<id>` | claim |
+| `work-parked` | A failure report parked the item, and it was not released to pending since. Such an item is never in `ready_items` | `item:<id>` | claim |
+| `missing-authority` | The served caller has neither `work:lifecycle` nor `work:claim` | `caller` | both |
+| `dispatch-context-required` | Something is left that is not refused; the result is `"unknown"` | `store` | |
+
+A local SQLite store has no claims, so only blockers are refused there.
+
+These refusals are not reported. `work-not-found`, `work-settled`, `lease-held`,
+`not-found` and `invalid-transition` cannot happen to a pending item. `stale-basis`,
+`invalid-command`, `unsupported-command`, `repository-mismatch`, `actor-mismatch`
+and `validation-failed` depend on the command that is sent.
 
 Not checked, so never a reason: whether a named document exists, the intent and
 basis revision of the work, and anything written only in titles or notes. Unmet
 evidence obligations appear after acceptance, so they say nothing about starting.
-The suggested next action skips held items. It can still name an item without a
-governing document, which needs shaping first.
+The answer is read without locks, so a claim can still be refused later.
+The suggested next action skips every item whose `dispatch_admissible` is `false`,
+one without a governing document included: that needs shaping first.
 
 ### Dispatch holds
 

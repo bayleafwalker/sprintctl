@@ -4,6 +4,11 @@
 permission to start it, so an assessment is ``False`` with reasons, or
 ``"unknown"``; it is never ``True``.
 
+An item is started by a claim or by a status change. A reason ``blocks`` the
+operations that refuse because of it; one that blocks none is advice. The
+result is ``False`` for any advice, and when every operation the caller may use
+is refused.
+
 A dispatch hold is a ``dispatch-hold`` event. A clear names the hold it ends
 by ``hold_id``, so a hold set while another one is being cleared stays.
 """
@@ -15,6 +20,8 @@ from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 from uuid import uuid4
 
+from .blockers import ABANDONED_RESOLUTIONS
+
 HOLD_EVENT_TYPE = "dispatch-hold"
 HOLD_KINDS = ("do-not-dispatch", "external-dependency")
 ASSESSMENT_FIELDS = ("graph_ready", "dispatch_admissible", "reasons")
@@ -22,6 +29,36 @@ ASSESSMENT_FIELDS = ("graph_ready", "dispatch_admissible", "reasons")
 START_AUTHORITIES = {
     "work.lifecycle.arbitrate": "work:lifecycle",
     "work.lease.acquire-v1": "work:claim",
+}
+ACTIVATE, CLAIM = START_AUTHORITIES
+#: Every refusal code of each operation, with the reason kinds that report it.
+#: The empty ones are left out of an assessment, for the reason given.
+START_REFUSALS: dict[str, dict[str, tuple[str, ...]]] = {
+    CLAIM: {
+        "work-blocked": ("unresolved-dependency", "external-dependency"),
+        "maintenance-active": ("maintenance-active",),
+        "work-parked": ("work-parked",),
+        "work-awaiting-verification": ("work-awaiting-verification",),
+        "verification-unsupported": ("verification-unsupported",),
+        # Only pending items are assessed, and those exist and are not settled.
+        # A claim makes its item active, and a release to pending ends the lease.
+        "work-not-found": (),
+        "work-settled": (),
+        "lease-held": (),
+    },
+    ACTIVATE: {
+        "unresolved-dependencies": ("unresolved-dependency", "external-dependency"),
+        # A pending item exists and may become active.
+        "not-found": (),
+        "invalid-transition": (),
+        # These depend on the command that is sent, not on the item.
+        "stale-basis": (),
+        "invalid-command": (),
+        "unsupported-command": (),
+        "repository-mismatch": (),
+        "actor-mismatch": (),
+        "validation-failed": (),
+    },
 }
 
 #: ``event:<id>`` names a hold written by a runtime that did not issue ids.
@@ -117,21 +154,32 @@ def carried_hold_payload(hold: Mapping[str, Any]) -> dict:
     }
 
 
-def _reason(kind: str, source: str, summary: str, **extra: Any) -> dict:
-    return {"kind": kind, "source": source, "summary": summary, **extra}
+def _reason(kind: str, source: str, summary: str, *, blocks: Iterable[str] = (), **extra: Any) -> dict:
+    return {"kind": kind, "source": source, "summary": summary, "blocks": list(blocks), **extra}
+
+
+def _closed(resolution: Any) -> str:
+    return f", which was {resolution}" if resolution in ABANDONED_RESOLUTIONS else ""
 
 
 def _dependency_reasons(row: Mapping[str, Any]) -> list[dict]:
     """Reasons from a ``depcore.waiting_items`` row; a ready item has none."""
-    local = zip(row.get("unresolved_blocker_ids", ()), row.get("unresolved_blocker_titles", ()))
+    ids = row.get("unresolved_blocker_ids", ())
+    local = zip(
+        ids, row.get("unresolved_blocker_titles", ()),
+        # Present only when a blocker was closed without being delivered.
+        row.get("unresolved_blocker_resolutions", [None] * len(ids)),
+    )
     return [
-        _reason("unresolved-dependency", f"item:{ident}", f"Waits on #{ident} {title}")
-        for ident, title in local
+        _reason("unresolved-dependency", f"item:{ident}",
+                f"Waits on #{ident} {title}{_closed(resolution)}", blocks=START_AUTHORITIES)
+        for ident, title, resolution in local
     ] + [
         _reason(
             "external-dependency", f"project-dep:{view['project_dep_id']}",
-            f"Waits on {view['ref']} {view['title']}" if view["ref"]
+            f"Waits on {view['ref']} {view['title']}{_closed(view['resolution'])}" if view["ref"]
             else "Waits on an item in a repository you cannot read",
+            blocks=START_AUTHORITIES,
         )
         for view in row.get("unresolved_remote_blockers", ())
     ]
@@ -185,17 +233,24 @@ def assess(
     for event in backend.list_item_events(store, item_ids, [HOLD_EVENT_TYPE]):
         events.setdefault(event["work_item_id"], []).append(event)
     unshaped = _without_governing_artifact(backend, store, item_ids)
-    caller = []
-    needed = START_AUTHORITIES.values()
-    if authorities is not None and not set(needed) & set(authorities):
-        caller.append(_reason(
-            "missing-authority", "caller",
-            f"You have none of {', '.join(needed)}; starting work needs one.",
-        ))
+    refusals = backend.claim_refusals(store, item_ids)
+    routes = [
+        operation for operation, needed in START_AUTHORITIES.items()
+        if authorities is None or needed in authorities
+    ]
+    caller = [] if routes else [_reason(
+        "missing-authority", "caller",
+        f"You have none of {', '.join(START_AUTHORITIES.values())}; starting work needs one.",
+        blocks=START_AUTHORITIES,
+    )]
     assessed = []
     for row in rows:
         dependencies = _dependency_reasons(row)
         reasons = dependencies + [
+            _reason(refusal.code, "store" if refusal.code == "maintenance-active" else f"item:{row['id']}",
+                    str(refusal), blocks=[CLAIM])
+            for refusal in refusals.get(row["id"], ())
+        ] + [
             _reason(hold["kind"], f"event:{hold['event_id']}", hold["summary"],
                     hold_id=hold["hold_id"], set_by=hold["set_by"])
             for hold in active_holds(events.get(row["id"], ()))
@@ -206,30 +261,40 @@ def assess(
                 "No doc ref and no 'No doc:' decision is recorded.",
             ))
         reasons += caller
+        advice = any(not reason["blocks"] for reason in reasons)
+        open_routes = [
+            route for route in routes if not any(route in reason["blocks"] for reason in reasons)
+        ]
+        if not advice and open_routes:
+            reasons = [*reasons, _reason(
+                "dispatch-context-required", "store",
+                (f"Nothing recorded forbids {', '.join(open_routes)}." if reasons
+                 else "Nothing recorded forbids starting.")
+                + " Intent, basis and whether named documents exist are not checked here.",
+            )]
+            admissible: bool | str = "unknown"
+        else:
+            admissible = False
         assessed.append({
             **row,
             "graph_ready": not dependencies,
-            "dispatch_admissible": False if reasons else "unknown",
-            "reasons": reasons or [_reason(
-                "dispatch-context-required", "store",
-                "Nothing recorded forbids starting. Intent, basis and whether named "
-                "documents exist are not checked here.",
-            )],
+            "dispatch_admissible": admissible,
+            "reasons": reasons,
         })
     return assessed
 
 
-def without_holds(rows: list[dict]) -> list[dict]:
+def startable(rows: list[dict]) -> list[dict]:
     """The assessed items that may be suggested as the next action."""
-    return [row for row in rows if not any("hold_id" in reason for reason in row["reasons"])]
+    return [row for row in rows if row["dispatch_admissible"] is not False]
 
 
-def name_holds(action: dict, ready: list[dict]) -> dict:
-    """Say so when every ready item is held, instead of reporting no work."""
+def name_denied(action: dict, ready: list[dict]) -> dict:
+    """Say so when no ready item can be started, instead of reporting no work."""
     if action["kind"] != "no-action" or not ready:
         return action
-    held = ", ".join(f"#{row['id']}" for row in ready)
-    return {**action, "reason": f"Every ready item has a dispatch hold: {held}."}
+    denied = ", ".join(f"#{row['id']}" for row in ready)
+    return {**action, "reason": f"No ready item can be started, see its reasons: {denied}."}
 
 
 def denial_lines(rows: Iterable[Mapping[str, Any]]) -> list[str]:

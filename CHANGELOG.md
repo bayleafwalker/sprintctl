@@ -11,9 +11,6 @@
 - Items can depend on items of another repository in the project: `item dep add|list|remove --project` with `repo#id`, served by `work.project.dep.add-v1`, `list-v1` and `remove-v1` from schema 37. The waiting item leaves ready work and cannot be claimed, started or settled until the blocker is accepted or superseded. `next-work`, `item show`, `item dep list` and `item impact` name the blocker, or say that it is in a repository you cannot read.
 - `item dep add` refuses a dependency that would close a cycle through another repository. Cycles inside one repository are accepted as before.
 - `maintain carryover` copies dependencies on and from other repositories.
-- `next-work`, with or without `--project` and `--explain`, states for each item whether the store holds a reason not to start it: `graph_ready`, `dispatch_admissible` (`false` or `"unknown"`, never `true`) and `reasons`. An item with neither a doc ref nor a `No doc:` decision is reported as `false`. See `docs/guides/project-scope.md`.
-- Add dispatch holds: `event add --type dispatch-hold` sets or clears a gate that no dependency can express. The payload is checked, a clear names the hold it ends, and `maintain carryover` copies active holds. The next action suggested by `next-work --explain` skips held items. Holds do not refuse reservations, leases or status changes.
-- `next-work --project --explain` works in served mode. `work.project.next-work-explain` now returns each repository's explanation under `next_work` and project counts under `summary`. Upgrade the server first; no migration is needed.
 - Recovery, backfill and work archives report how many dependencies between repositories they leave out, and `--replace` is refused while an active one names an item of the repository.
 
 ## 0.34.0
