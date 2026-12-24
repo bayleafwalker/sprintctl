@@ -25,6 +25,22 @@ the stored intent digest and require the exact current Release and existing
 protected verification guard. Sealing and reporting may record an old attempt
 after its work basis changed, because they grant no new invocation permission.
 
+An authorization expires. `attempt-open-v1` takes an optional `ttl_seconds`
+from 1 to 86400 (24 hours); without it the owner applies the maximum, and a
+longer one is `invalid-arguments` (422). The result carries the applied
+`authorization.expires_at`, which `authorization_digest` covers, and a replay
+returns the original one. From that instant on the owner's clock, a redemption
+that has not happened yet is refused with `effect-attempt-expired` (409), also
+if it waited for a lock past it. The refusal is kept as an item event
+`effect-attempt-redeem-expired`, once per idempotency key, and the same key
+gets the same refusal again. The authorization stays `accepted`, readable and
+sealable. Replays and reports of an earlier redemption are not affected.
+
+Authorizations opened before 0.36.0 have no `expires_at` and stay redeemable
+until they are redeemed or sealed or their basis changes. No schema migration
+is involved, so an owner older than 0.36.0 on the same database ignores an
+expiry; do not run both versions side by side.
+
 The target is a closed union:
 
 ```json

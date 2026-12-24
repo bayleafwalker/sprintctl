@@ -3255,7 +3255,11 @@ def _attempt_operation_contracts() -> tuple[WorkOperationContract, ...]:
         "expected_revision": revision, "release_digest": _EFFECT_DIGEST_SCHEMA,
         "target": owned_target, "target_digest": _EFFECT_DIGEST_SCHEMA, "acceptance": _EFFECT_ACCEPTANCE_SCHEMA,
         "verification_binding": {"anyOf": [_EFFECT_VERIFICATION_BINDING_SCHEMA, {"type": "null"}]}}
-    authorization = _object_schema(authorization_fields, required=tuple(authorization_fields))
+    authorization = _object_schema(
+        {**authorization_fields, "expires_at": {"type": "string", "description":
+            "Owner-clock expiry, covered by authorization_digest. Absent on authorizations "
+            "opened before 0.36.0, which do not expire."}},
+        required=tuple(authorization_fields))
     payload = {"anyOf": [
         _object_schema({"authorization": authorization}, required=("authorization",)),
         _object_schema({"target_digest": _EFFECT_DIGEST_SCHEMA}, required=("target_digest",)),
@@ -3273,7 +3277,9 @@ def _attempt_operation_contracts() -> tuple[WorkOperationContract, ...]:
         "authorization_digest": _EFFECT_DIGEST_SCHEMA, "receipt": event, "delivery": {"enum": ["fresh", "replay"]}}
     open_fields = {"intent_id": _EFFECT_ID_SCHEMA, "revision": _EFFECT_REVISION_SCHEMA,
         "canonical_intent_digest": _EFFECT_DIGEST_SCHEMA, "expected_revision": revision,
-        "release_digest": _EFFECT_DIGEST_SCHEMA, "target": wire_target, "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA}
+        "release_digest": _EFFECT_DIGEST_SCHEMA, "target": wire_target, "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+        "ttl_seconds": {"type": "integer", "minimum": 1, "maximum": _attempt.MAX_TTL_SECONDS,
+            "description": "Seconds until redemption is refused. Defaults to the maximum; a longer one is refused."}}
     open_result = {"repo_id": {"type": "string"}, "authorization": authorization,
         "authorization_digest": _EFFECT_DIGEST_SCHEMA, "receipt": event, "delivery": {"enum": ["fresh", "replay"]}}
     get_result = {"repo_id": {"type": "string"}, "authorization": authorization,
@@ -3287,7 +3293,8 @@ def _attempt_operation_contracts() -> tuple[WorkOperationContract, ...]:
                                    "pr_url": _EFFECT_PR_URL_SCHEMA}, receipt_fields, "write"),
         (_attempt.OPERATION_GET, {"attempt_id": attempt_id}, get_result, "read"),
     )
-    return tuple(WorkOperationContract(name, _object_schema(inputs, required=tuple(inputs)),
+    return tuple(WorkOperationContract(name, _object_schema(
+            inputs, required=tuple(k for k in inputs if k != "ttl_seconds")),
         _object_schema(outputs, required=tuple(outputs)), _attempt.AUTHORITY, semantics, "not-allowed")
         for name, inputs, outputs, semantics in definitions)
 

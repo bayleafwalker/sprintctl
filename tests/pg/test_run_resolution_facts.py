@@ -286,9 +286,14 @@ class TestApprovalRecordAndGet:
         app = _app(store)
         run = _run(app)
         for context in (_operator(principal_id=AGENT["principal_id"]),
-                        _operator(**AGENT)):
+                        _operator(**AGENT), _operator(principal_id="github:1:5")):
             error = _rejection(lambda: _approve(app, run["run_id"], context=context))
             assert (error.code, error.http_status) == ("self-approval-refused", 403)
+        with store.conn.cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM work_approval WHERE repo_id = %s AND run_id = %s",
+                        (store.repo_id, run["run_id"]))
+            assert cur.fetchone()["n"] == 0
+        store.conn.rollback()
 
     def test_record_and_successor_registration_serialize_on_the_run(self, store):
         """An in-flight successor registration holds the run's lock: a

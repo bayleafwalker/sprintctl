@@ -3549,6 +3549,9 @@ class WorkApplication:
             )
         except pg.IdempotencyConflict as exc:
             raise ApplicationRejection(exc.code, str(exc), 409) from exc
+        # A recorded refusal is committed first; a retry of its key gets it again.
+        if "refusal" in result:
+            raise ApplicationRejection(result["refusal"]["code"], result["refusal"]["message"], 409)
         # The committed ledger contains only immutable historical facts.
         # Delivery permission is computed here, after commit, on every reply.
         response = {**result, "delivery": "replay" if replayed else "fresh"}

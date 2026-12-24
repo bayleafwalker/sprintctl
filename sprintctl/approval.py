@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from .approval_schema import MAX_LIFETIME_SECONDS
+from .principals import same_principal
 
 OPERATION_RECORD = "work.approval.record-v1"
 OPERATION_GET = "work.approval.get-v1"
@@ -173,7 +174,7 @@ def record(
     take ``KEY SHARE`` on the run, are not blocked.)  The run must be in this
     repository and the approver's workspace (``run-not-found`` otherwise, one
     code for unknown and foreign).  The approver may not be the run's own
-    principal (``self-approval-refused``).  A run that already has a
+    principal under any epoch (``self-approval-refused``).  A run that already has a
     registered successor is ``run-superseded``.  ``expires_at`` must be after the owner's clock and
     within :data:`MAX_LIFETIME_SECONDS` of it (``invalid-expiry``).
     """
@@ -187,7 +188,7 @@ def record(
     run = cur.fetchone()
     if run is None or run["workspace_id"] != workspace_id:
         raise ApprovalRefused("run-not-found", f"no run {run_id!r} in this workspace", 404)
-    if run["principal_id"] == principal_id:
+    if same_principal(run["principal_id"], principal_id):
         raise ApprovalRefused(
             "self-approval-refused", "a principal cannot approve a transition for its own run", 403
         )
