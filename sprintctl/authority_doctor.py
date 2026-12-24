@@ -199,8 +199,7 @@ def local_snapshot(path: Path) -> dict:
                 record = outbox._record_from_row(value)
                 if not outbox.row_intact(dict(value)):
                     return _check("fail", "local-record-invalid", stream_id=stream,
-                                  origin_seq=record.origin_seq, event_id=str(UUID(record.event_id)),
-                                  record_class=record.record_class)
+                                  origin_seq=record.origin_seq, event_id=str(UUID(record.event_id)))
                 digests[record.origin_seq] = {"event_id": record.event_id, "digest": _content_digest(record)}
                 if _is_retired(record):
                     retired.append({"origin_seq": record.origin_seq, "event_id": record.event_id,
@@ -504,10 +503,11 @@ def render_details(check: dict) -> list[str]:
 
 
 def _damaged_record_command(paths, snapshot: dict) -> str:
-    """A damaged command is settled from the server's copy; after that, close the stream."""
+    """Reconcile first; once local proof says what became of the record, close the stream."""
     try:
-        settled = snapshot["record_class"] != outbox.AUTHORITY_COMMAND or (
+        settled = (
             authority_config.terminal_authority_outcome(paths, event_id=snapshot["event_id"]) is not None
+            or snapshot["event_id"] in authority_config.delivered_observations(paths, snapshot["stream_id"])
         )
     except (authority_config.AuthorityCommandConfigError, OSError):
         settled = False

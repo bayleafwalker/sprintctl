@@ -303,8 +303,11 @@ their separately stored `record_sha256` columns.
 
 A record can be damaged: a field is not valid, or the record does not match its
 digests. A damaged record is never sent. `sync` sends what comes before it, names
-it (`damaged_event_ids`) and exits 1, and `item status` and `sprint status` record
-nothing after it. Run `reconcile`:
+it (`damaged_event_ids`) and exits 1. While a damaged request has no local receipt,
+`item status` and `sprint status` record no new request, because it could repeat one
+that the server already decided. The digests do not cover a record's event id,
+sequence and `created_at`, so a change to those is not detected as damage. Run
+`reconcile`:
 
 - If the server decided the command, it is under `confirmed` with `local_damage`.
   Do not issue it again: run `reconcile --apply`, then `rollover`.

@@ -134,6 +134,22 @@ def record_state(
     return "sendable"
 
 
+def damaged_request(
+    records: Sequence[outbox.OutboxRecord], receipts: Receipts,
+) -> outbox.OutboxRecord | None:
+    """Return a damaged record that may be a request with an unknown outcome.
+
+    The server may have decided it although its reply was lost, and the damage
+    may hide which request it was.  Only a record that still has the type of an
+    observation is known not to be one.
+    """
+    return next((
+        r for r in records
+        if r.event_id in receipts.damaged and r.event_id not in receipts
+        and not (r.record_class == outbox.OBSERVATION and type_status(r) in {"current", "retired"})
+    ), None)
+
+
 def stream_blocker(
     records: Sequence[outbox.OutboxRecord], receipts: Receipts,
     stream_id: str, high_water: int, actor: str | None = None,

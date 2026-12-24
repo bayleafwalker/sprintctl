@@ -700,6 +700,12 @@ def _known_stream_blocker(
     if durable is not None and _recovery.record_state(durable, receipts, actor) == "damaged":
         return (f"This request was recorded before, at sequence {durable.origin_seq} ({durable.event_id}), "
                 f"but its local copy is damaged and cannot be sent. Run '{_recovery.RECONCILE}'.")
+    unknown = _recovery.damaged_request(records, receipts) if durable is None else None
+    if unknown is not None:
+        # Wherever the served cursor is: a new request could repeat a decided one.
+        return (f"The local copy of the record at sequence {unknown.origin_seq} ({unknown.event_id}) is "
+                "damaged and has no recorded outcome. It may be this same request, already accepted by "
+                f"the server. Run '{_recovery.RECONCILE}'.")
     stuck = [
         r for r in records
         if _recovery.record_state(r, receipts, actor) not in {"sendable", "settled"}

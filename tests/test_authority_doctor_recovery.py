@@ -5,6 +5,7 @@ Every outbox and served ledger here is synthetic.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import errno
 import json
@@ -1057,3 +1058,77 @@ def test_a_producer_killed_between_allocation_and_commit_leaves_no_gap(tmp_path)
     conn.close()
     assert [r.origin_seq for r in records] == list(range(1, 32))
     assert {r.actor for r in records} == {"seed", "a", "b"}
+
+
+@pytest.mark.parametrize("column, value", [
+    ("payload", '{"another": "request"}'), ("event_type", "item.done"), ("event_type", "garbled"),
+    ("record_class", "observation"), ("payload_sha256", "0" * 64),
+])
+def test_a_decided_request_with_a_damaged_copy_is_not_sent_under_a_new_id(
+    runner, tmp_path, monkeypatch, column, value
+):
+    """The reply was lost, then the copy was damaged, so the retry cannot find it."""
+    _configure_served_repo(tmp_path, monkeypatch)
+    record, path = _transition(tmp_path, 42), _rollout_paths(tmp_path).outbox_path
+    _damage_local(path, record.event_id, column, value)
+    _serve(monkeypatch, records=[asdict(record)], decisions=[_decision_result(record)],
+           high_water={record.origin_stream_id: 1})
+    sent = []
+    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: {"actor": record.actor})
+    monkeypatch.setattr(doctor.served, "read_item", lambda *a, **k: {
+        "item": {"id": 42, "status": "pending", "aggregate_uuid": str(uuid4())}})
+    monkeypatch.setattr(doctor.served, "lifecycle_arbitrate", lambda *a, **k: sent.append(k))
+    refused = runner.invoke(cli, ["item", "status", "--id", "42", "--status", "active"])
+    assert refused.exit_code == 1 and sent == [], refused.output
+    assert record.event_id in refused.output and "sprintctl authority reconcile" in refused.output
+    assert len(_event_ids(path)) == 1
+
+
+@pytest.mark.parametrize("make", ["settled request", "delivered observation"])
+def test_damage_that_cannot_be_an_open_request_does_not_stop_new_ones(runner, tmp_path, monkeypatch, make):
+    _configure_served_repo(tmp_path, monkeypatch)
+    request = make == "settled request"
+    record = _transition(tmp_path, 42) if request else _append_note(tmp_path)
+    paths = _rollout_paths(tmp_path)
+    _damage_local(paths.outbox_path, record.event_id)
+    _serve(monkeypatch, records=[asdict(record)], decisions=[_decision_result(record)] if request else [],
+           high_water={record.origin_stream_id: 1})
+    if request:
+        assert runner.invoke(cli, ["authority", "reconcile", "--apply"]).exit_code == 0
+    sent = []
+    monkeypatch.setattr(doctor.served, "identity_current", lambda *a, **k: {"actor": record.actor})
+    monkeypatch.setattr(doctor.served, "read_item", lambda *a, **k: {
+        "item": {"id": 7, "status": "pending", "aggregate_uuid": str(uuid4())}})
+    monkeypatch.setattr(doctor.served, "lifecycle_arbitrate", lambda *a, **k: sent.append(k) or {})
+    runner.invoke(cli, ["item", "status", "--id", "7", "--status", "active"])
+    assert len(sent) == 1 and len(_event_ids(paths.outbox_path)) == 2
+
+
+def test_the_doctor_reconciles_a_damaged_observation_before_closing_its_stream(
+    runner, tmp_path, monkeypatch
+):
+    """Closing at once would leave the unsent observation before it behind."""
+    _configure_served_repo(tmp_path, monkeypatch)
+    records, paths = [_append_note(tmp_path), _append_note(tmp_path)], _rollout_paths(tmp_path)
+    stream = records[0].origin_stream_id
+    _damage_local(paths.outbox_path, records[1].event_id)
+
+    def next_command(served, high_water):
+        _owner(monkeypatch, served, {stream: high_water})
+        return doctor.diagnose(paths, None, repo_id="repo")["checks"]["local_sequence"]["next_command"]
+
+    assert next_command([], 0) == "sprintctl authority reconcile --json"
+    # Delivered after all: once that is proven locally, only closing is left.
+    _serve(monkeypatch, records=[asdict(r) for r in records], high_water={stream: 2})
+    assert runner.invoke(cli, ["authority", "reconcile", "--apply"]).exit_code == 0
+    assert next_command(records, 2).startswith("sprintctl authority rollover")
+
+
+def test_concurrent_reconciliations_keep_each_others_delivery_proof(tmp_path, monkeypatch):
+    _configure_served_repo(tmp_path, monkeypatch)
+    record, paths = _append_note(tmp_path), _rollout_paths(tmp_path)
+    ids = [str(uuid4()) for _ in range(40)]
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: authority_config.record_delivered_observations(
+            paths, record.origin_stream_id, [i]), ids))
+    assert authority_config.delivered_observations(paths, record.origin_stream_id) == frozenset(ids)

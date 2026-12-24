@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -720,11 +721,17 @@ def record_delivered_observations(
 ) -> None:
     """Keep local proof of delivery, which commands have as receipts, for observations."""
     path = _delivered_path(paths, stream_id)
-    _write_state_file(paths, path.name, {
-        "origin_stream_id": stream_id,
-        "event_ids": sorted(delivered_observations(paths, stream_id) | set(event_ids)),
-    })
-    _sync_directory(paths.state_dir)
+    # Two reconciliations at once must not drop each other's entries.
+    directory_fd = os.open(paths.state_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        _write_state_file(paths, path.name, {
+            "origin_stream_id": stream_id,
+            "event_ids": sorted(delivered_observations(paths, stream_id) | set(event_ids)),
+        })
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _read_state_file(path: Path | None, stream_id: str) -> dict[str, object]:
