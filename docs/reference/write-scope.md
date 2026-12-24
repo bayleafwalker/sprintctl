@@ -128,6 +128,15 @@ The comparison is exact for the pattern grammar: two patterns are listed if and
 only if some path is covered by both. Served mode reads
 `work.read.write-scope-overlaps`, which needs `work:read`.
 
+A report has a work limit of 1,000,000 comparison steps, about one second. It
+counts steps, not time, so the same scopes give the same report. Patterns that
+name different repositories, or different literal first segments, are not
+compared and cost little. When the limit is reached, `pairs_not_compared`
+counts the reservation pairs that were left, and the text output says
+`INCOMPLETE`. Those pairs may overlap. A pair is never listed in part. 100
+reservations with 5 patterns each fit. Hundreds of reservations, or scopes of
+tens of wildcard patterns, can reach the limit.
+
 The report reads and refuses nothing. Its limits:
 
 - Only reservations of one tracker repository are compared. A reservation in

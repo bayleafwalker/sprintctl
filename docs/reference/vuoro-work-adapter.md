@@ -622,7 +622,8 @@ of repositories left out.
 `work.read.write-scope-overlaps` takes no arguments and compares the declared
 [write scopes](write-scope.md#overlapping-scopes) of the repository's active
 execution reservations in one query. It returns no session id or correlation
-reference, and writes nothing.
+reference, and writes nothing. It has a work limit; `pairs_not_compared` is 0
+when every pair was compared.
 
 `work.identity.current` returns the authenticated work actor, the repository
 scope and, when the service knows them, the caller's own `authorities`. Without

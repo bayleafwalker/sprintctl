@@ -221,6 +221,9 @@ def _render_overlaps(result: dict[str, Any]) -> str:
         more = found["pattern_pairs"] - len(found["patterns"])
         if more:
             lines.append(f"    and {more} more pattern pair(s)")
+    if result["pairs_not_compared"]:
+        lines.append(f"INCOMPLETE: {result['pairs_not_compared']} reservation pair(s) were not compared "
+                     "because the work limit was reached. They may overlap.")
     if result["unknown_scope"]:
         lines.append("Scope unknown, so not compared:")
         lines += [f"  {_holder(holder)}: {holder['reason']}" for holder in result["unknown_scope"]]

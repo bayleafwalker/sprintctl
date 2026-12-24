@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from sprintctl import pg
+from sprintctl import pg, write_scope
 from sprintctl.work_application import WorkApplication
 from tests.pg._shared import PG_MARKS, _PG_URL, dict_row, psycopg
 from tests.test_served_decisions import Env
@@ -47,6 +47,19 @@ class TestPostgresOverlapReport(OverlapReportContract):
             assert [[row["id"] for row in found["reservations"]] for found in result["overlaps"]] == [ids]
             assert [row["id"] for row in result["unknown_scope"]] == unknown
             assert result["reservations_compared"] == 2
+
+    def test_no_transaction_is_open_while_scopes_are_compared(self, env, monkeypatch):
+        self._reserve(env, env.new_item(), scope=["src"])
+        env.store.conn.commit()
+        compare, seen = write_scope.overlap_report, []
+
+        def watched(rows, **kwargs):
+            seen.append(env.store.conn.info.transaction_status.name)
+            return compare(rows, **kwargs)
+
+        monkeypatch.setattr(write_scope, "overlap_report", watched)
+        pg.write_scope_overlaps(env.store, home=env.store.repo_id)
+        assert seen == ["IDLE"]
 
     def test_the_report_works_on_a_read_only_session(self, env):
         for _ in range(2):

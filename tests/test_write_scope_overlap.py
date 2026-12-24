@@ -1,6 +1,7 @@
 """Repository-prefixed write scopes and the overlap report between active reservations."""
 import itertools
 import json
+import random
 import time
 
 import pytest
@@ -165,7 +166,77 @@ def test_adversarial_patterns_stay_polynomial():
     assert time.monotonic() - started < 20
 
 
-# --- the report -------------------------------------------------------------
+# --- the whole report -------------------------------------------------------
+
+
+def _rows(scopes):
+    return [{"id": n, "item_id": n % 3, "actor": "a", "acceptance_contract": {"write_scope": scope}}
+            for n, scope in enumerate(scopes, 1)]
+
+
+def test_the_report_agrees_with_enumeration():
+    """Grouping may only skip pattern pairs that cannot meet."""
+    segments = ["a", "b", "*", "?", "a*", ".?", "**"]
+    names = ["a", "b", "aa", ".a"]
+    paths = ["/".join(p) for n in range(1, 5) for p in itertools.product(names, repeat=n)]
+    pool = ["/".join(p) for n in (1, 2) for p in itertools.product(segments, repeat=n)]
+    covered = {pattern: _covered(pattern, paths) for pattern in pool}
+    pool += [f"{repository}//{pattern}" for repository in ("h", "o") for pattern in pool]
+    chosen = random.Random(1)
+    for _ in range(150):
+        scopes = [sorted(set(chosen.sample(pool, chosen.randint(0, 6)))) for _ in range(5)]
+        expected = []
+        for (i, first), (j, second) in itertools.combinations(enumerate(scopes, 1), 2):
+            pairs = []
+            for a, b in itertools.product(first, second):
+                (ra, pa), (rb, pb) = (p.split("//") if "//" in p else ("h", p) for p in (a, b))
+                if ra == rb and covered[pa] & covered[pb]:
+                    pairs.append([a, b])
+            if pairs:
+                expected.append(([i, j], pairs[:20], len(pairs)))
+        report = write_scope.overlap_report(_rows(scopes), home="h")
+        assert report["pairs_not_compared"] == 0
+        assert [([r["id"] for r in found["reservations"]], found["patterns"], found["pattern_pairs"])
+                for found in report["overlaps"]] == expected, scopes
+
+
+def test_the_work_limit_counts_what_was_left_out(monkeypatch):
+    rows = _rows([["a*/x", f"m{n}/*"] for n in range(6)])
+    full = write_scope.overlap_report(rows, home="h")
+    assert full["pairs_not_compared"] == 0 and len(full["overlaps"]) == 15
+    seen = []
+    for budget in range(0, 400, 7):
+        monkeypatch.setattr(write_scope, "WORK_BUDGET", budget)
+        report = write_scope.overlap_report(rows, home="h")
+        assert report == write_scope.overlap_report(rows, home="h")
+        done = 15 - report["pairs_not_compared"]
+        # A reservation pair is reported in full or counted as not compared.
+        assert report["overlaps"] == full["overlaps"][:done]
+        assert report["reservations_compared"] == 6 and report["unknown_scope"] == []
+        seen.append(done)
+    assert seen == sorted(seen) and seen[0] == 0 and seen[-1] == 15 and 0 < seen[len(seen) // 4] < 15
+
+
+@pytest.mark.parametrize("pattern", [
+    lambda n, i: f"**/x{n}_{i}/**",
+    lambda n, i: "**/a/" * 200 + f"x{n}_{i}",
+    lambda n, i: ("?" * 900 if n % 2 else "*a" * 450) + f"b{n}_{i}",
+])
+def test_large_scopes_stop_at_the_work_limit(pattern):
+    rows = _rows([[pattern(n, i) for i in range(256)] for n in range(20)])
+    started = time.monotonic()
+    report = write_scope.overlap_report(rows, home="h")
+    assert report["pairs_not_compared"] > 0
+    assert time.monotonic() - started < 20
+
+
+def test_scopes_that_cannot_meet_cost_next_to_nothing():
+    rows = _rows([[f"r{n}d{i}/**" for i in range(256)] + [f"o{n}//**"] for n in range(100)])
+    report = write_scope.overlap_report(rows, home="h")
+    assert report["pairs_not_compared"] == 0 and report["overlaps"] == []
+
+
+# --- the report on a store --------------------------------------------------
 
 
 def _report(env):
@@ -209,6 +280,7 @@ class OverlapReportContract:
         assert replacement["state"] == "active"
         assert result == {
             "reservations_compared": 6,
+            "pairs_not_compared": 0,
             "overlaps": [
                 {"reservations": [_holder(one, items[0], "one"), _holder(two, items[1], "two")],
                  "same_item": False, "patterns": [["src", "src/parser/**"]], "pattern_pairs": 1},
@@ -262,7 +334,7 @@ def test_a_reservation_without_a_release_is_unknown():
     rows = [{"id": 2, "item_id": 1, "actor": "b", "acceptance_contract": None},
             {"id": 1, "item_id": 1, "actor": "a", "acceptance_contract": None}]
     assert write_scope.overlap_report(rows, home="h") == {
-        "reservations_compared": 0, "overlaps": [],
+        "reservations_compared": 0, "overlaps": [], "pairs_not_compared": 0,
         "unknown_scope": [{"id": n, "item_id": 1, "actor": a, "reason": "no-release"}
                           for n, a in ((1, "a"), (2, "b"))],
     }
@@ -331,6 +403,16 @@ def test_cli_reports_through_the_served_application(env, served_cli):
     assert text.output == _expected_text(items, rows)
     shown = served_cli("--json")
     assert json.loads(shown.output) == _report(env)
+
+
+def test_cli_names_the_pairs_it_did_not_compare(env, served_cli, monkeypatch):
+    _two_reservations(env)
+    monkeypatch.setattr(write_scope, "WORK_BUDGET", 0)
+    text = served_cli()
+    assert text.exit_code == 0, text.output
+    assert "INCOMPLETE: 1 reservation pair(s) were not compared" in text.output
+    assert "<>" not in text.output
+    assert json.loads(served_cli("--json").output)["pairs_not_compared"] == 1
 
 
 def test_cli_says_when_the_server_is_older(served_cli):

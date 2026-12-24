@@ -2333,9 +2333,10 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         "work.read.write-scope-overlaps",
         _object_schema({}),
         _result_schema(
-            ("reservations_compared", "overlaps", "unknown_scope"),
+            ("reservations_compared", "overlaps", "unknown_scope", "pairs_not_compared"),
             {
                 "reservations_compared": {"type": "integer", "minimum": 0},
+                "pairs_not_compared": {"type": "integer", "minimum": 0},
                 "overlaps": {"type": "array", "items": _object_schema(
                     {
                         "reservations": {"type": "array", "minItems": 2, "maxItems": 2, "items": _object_schema(

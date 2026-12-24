@@ -5083,7 +5083,8 @@ def list_reservations(store: PgStore, work_item_id: int | None = None, *, active
 
 def write_scope_overlaps(store: PgStore, *, home: str) -> dict:
     """``write_scope.overlap_report`` over this repository; one query, so one snapshot."""
-    with store.conn.cursor() as cur:
+    # The transaction ends with the read, so none is open while the scopes are compared.
+    with store.conn.transaction(), store.conn.cursor() as cur:
         cur.execute(
             "SELECT r.id, r.work_item_id AS item_id, r.actor, w.acceptance_contract FROM reservation r "
             "LEFT JOIN work_release w ON w.repo_id = r.repo_id AND w.work_item_id = r.work_item_id "
@@ -5091,7 +5092,8 @@ def write_scope_overlaps(store: PgStore, *, home: str) -> dict:
             "WHERE r.repo_id = %s AND r.state = 'active' AND r.role = 'execution'",
             (store.repo_id,),
         )
-        return _write_scope.overlap_report(cur.fetchall(), home=home)
+        rows = cur.fetchall()
+    return _write_scope.overlap_report(rows, home=home)
 
 
 def list_reservations_by_sprint(store: PgStore, sprint_id: int, *, active_only: bool = True) -> list[dict]:

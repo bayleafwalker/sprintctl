@@ -1,9 +1,9 @@
 # Served coordination across repositories
 
 This inventory covers the current CLI and existing served owner operations.
-It delivers the note-output and invocation subset of sprintctl#2097 under
-child sprintctl#2761. This inventory does not qualify the project workflow as
-a whole.
+Since 0.35.0 that includes the explained project `next-work` and dependencies
+between repositories. The project workflow has not been qualified against a
+deployed service.
 The original appservice#2080 pre-cutover condition is historical, not a new
 deployment gate.
 
@@ -112,7 +112,7 @@ The existing protected owner work lease is separate. Its operations are
 `claim` CLI revival or interchangeable with `reservation reserve`, and this
 inventory does not mint or exercise a live lease or maintenance capability.
 
-## Open project interfaces
+## Project interfaces
 
 The current served project list/context/next-work reads use the server's
 canonical project binding and authorize its members. They cannot be redirected
@@ -126,6 +126,5 @@ apply to the invoking CLI.
 - `item dep` without `--project` stays repository-scoped. With it, the command
   records an edge between two member repositories; see
   [dependencies between repositories](project-scope.md#dependencies-between-repositories).
-- A complete current project coordinator workflow still needs those owner
-  interfaces and workflow qualification. Parent #2097 stays open; accepting
-  the note JSON/inventory child does not accept the remaining workflow.
+- Both shipped in 0.35.0 (sprintctl#2075, sprintctl#2215). Neither has been
+  qualified against a deployed service.

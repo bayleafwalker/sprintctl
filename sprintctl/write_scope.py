@@ -14,10 +14,9 @@ A contract without ``write_scope`` has an unknown scope, never an empty one.
 from __future__ import annotations
 
 import fnmatch
-import functools
 import itertools
 import re
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 from .backend import REPO_ID_PATTERN
 
@@ -25,6 +24,9 @@ MAX_PATTERNS = 256
 MAX_PATTERN_LENGTH = 1024
 #: Overlapping pattern pairs listed for two reservations; all are counted.
 MAX_REPORTED_PAIRS = 20
+#: Comparison steps one overlap report may take, about a second of work.  It
+#: counts steps, not time, so the same input gives the same report.
+WORK_BUDGET = 1_000_000
 #: Shown wherever a stored value is not a scope this module accepts.
 INVALID_STORED = "the stored write_scope is not a valid scope and reads as no declared scope"
 
@@ -162,9 +164,27 @@ def classify(
     }
 
 
+class _BudgetSpent(Exception):
+    pass
+
+
+class _Work:
+    """The steps one comparison may still take, and its segment results."""
+
+    def __init__(self, budget: float):
+        self.left = budget
+        # Per comparison, so that what is charged depends only on the input.
+        self.segments: dict[tuple[str, str], bool] = {}
+
+    def spend(self, steps: int = 1) -> None:
+        self.left -= steps
+        if self.left < 0:
+            raise _BudgetSpent
+
+
 def _intersects(
     first: Sequence[str], second: Sequence[str], run: str,
-    take: Callable[[str | None, str | None, int], int | None], accept: int,
+    take: Callable[[str | None, str | None, int], int | None], accept: int, work: _Work,
 ) -> bool:
     """Whether two wildcard sequences can match one common sequence.
 
@@ -177,6 +197,7 @@ def _intersects(
     todo = [(0, 0, 0)]
     seen = set(todo)
     while todo:
+        work.spend()
         i, j, state = todo.pop()
         if i == len(first) and j == len(second) and state == accept:
             return True
@@ -211,27 +232,76 @@ def _ends_agree(a: str, b: str) -> bool:
     return all(x == y or "?" in (x, y) for x, y in zip(a, b))
 
 
-@functools.lru_cache(maxsize=65536)
-def _segments_meet(a: str, b: str) -> bool:
+def _segments_meet(a: str, b: str, work: _Work) -> bool:
     """Whether some path segment matches both segment patterns."""
-    if not any(token in a + b for token in "*?"):
-        return a == b
-    if "*" in a and "*" in b:
-        # Each star absorbs the other's middle, so only the two ends can clash.
-        return (_ends_agree(a[: a.index("*")], b[: b.index("*")])
-                and _ends_agree(a[::-1][: a[::-1].index("*")], b[::-1][: b[::-1].index("*")]))
-    return _intersects(a, b, "*", _take_character, 3)
+    meet = work.segments.get((a, b))
+    if meet is None:
+        work.spend(1 + (len(a) + len(b)) // 64)
+        if not any(token in a or token in b for token in "*?"):
+            meet = a == b
+        elif "*" in a and "*" in b:
+            # Each star absorbs the other's middle, so only the two ends can clash.
+            meet = (_ends_agree(a[: a.index("*")], b[: b.index("*")])
+                    and _ends_agree(a[::-1][: a[::-1].index("*")], b[::-1][: b[::-1].index("*")]))
+        else:
+            meet = _intersects(a, b, "*", _take_character, 3, work)
+        work.segments[a, b] = meet
+    return meet
 
 
-def _take_segment(a: str | None, b: str | None, state: int) -> int | None:
-    # Every valid segment pattern matches some segment, so ``**`` accepts any.
-    return 1 if a is None or b is None or _segments_meet(a, b) else None
+class _Pattern(NamedTuple):
+    text: str
+    parts: list[str]
+    #: The path of a pattern without a wildcard, else None.
+    literal: str | None
 
 
-def _parts(path_pattern: str) -> list[str]:
-    parts = path_pattern.split("/")
-    # A pattern without a wildcard also covers everything below it.
-    return parts if "*" in path_pattern or "?" in path_pattern else [*parts, "**"]
+#: repository -> first segment (None if it has a wildcard) -> patterns
+_Scope = dict[str, dict[str | None, list[_Pattern]]]
+
+
+def _prepare(patterns: list[str], home: str) -> _Scope:
+    """Group normalised patterns so that those that cannot meet are never paired."""
+    scope: _Scope = {}
+    for text in patterns:
+        named, path = _split(text)
+        parts = path.split("/")
+        first = None if "*" in parts[0] or "?" in parts[0] else parts[0]
+        literal = None if "*" in path or "?" in path else path
+        if literal is not None:
+            # A pattern without a wildcard also covers everything below it.
+            parts.append("**")
+        scope.setdefault(named or home, {}).setdefault(first, []).append(_Pattern(text, parts, literal))
+    return scope
+
+
+def _meeting_pairs(first: _Scope, second: _Scope, work: _Work) -> list[list[str]]:
+    def take_segment(a: str | None, b: str | None, _state: int) -> int | None:
+        # Every valid segment pattern matches some segment, so ``**`` accepts any.
+        return 1 if a is None or b is None or _segments_meet(a, b, work) else None
+
+    found = []
+    work.spend()
+    for repository in first.keys() & second.keys():
+        ours, theirs = first[repository], second[repository]
+        work.spend(1 + min(len(ours), len(theirs)) // 32)
+        groups = [(ours[key], theirs[key]) for key in ours.keys() & theirs.keys() if key is not None]
+        if None in theirs:
+            groups += [(patterns, theirs[None]) for key, patterns in ours.items() if key is not None]
+        if None in ours:
+            groups += [(ours[None], patterns) for patterns in theirs.values()]
+        for left, right in groups:
+            for a in left:
+                for b in right:
+                    work.spend()
+                    if a.literal is not None and b.literal is not None:
+                        meet = (a.literal + "/").startswith(b.literal + "/") or (
+                            b.literal + "/").startswith(a.literal + "/")
+                    else:
+                        meet = _intersects(a.parts, b.parts, "**", take_segment, 1, work)
+                    if meet:
+                        found.append([a.text, b.text])
+    return sorted(found)
 
 
 def overlaps(
@@ -242,20 +312,8 @@ def overlaps(
     Exact for the pattern grammar: a pair is listed if and only if some path is
     covered by both.  Each ``home`` is the tracker repository of that scope.
     """
-    others = [
-        (pattern, named or second_home, _parts(path))
-        for pattern in normalize(second)
-        for named, path in [_split(pattern)]
-    ]
-    found = []
-    for pattern in normalize(first):
-        named, path = _split(pattern)
-        repository, parts = named or first_home, _parts(path)
-        found.extend(
-            [pattern, other] for other, theirs, segments in others
-            if theirs == repository and _intersects(parts, segments, "**", _take_segment, 1)
-        )
-    return found
+    return _meeting_pairs(
+        _prepare(normalize(first), first_home), _prepare(normalize(second), second_home), _Work(float("inf")))
 
 
 def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str, Any]:
@@ -263,7 +321,9 @@ def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str,
 
     Each row has ``id``, ``item_id``, ``actor`` and ``acceptance_contract``
     (the bound Release's, or None without one).  A reservation whose scope is
-    unknown is listed, never treated as overlapping nothing.
+    unknown is listed, never treated as overlapping nothing.  Comparing stops
+    after ``WORK_BUDGET`` steps; ``pairs_not_compared`` counts the reservation
+    pairs left, none of which is reported in part.
     """
     compared, unknown = [], []
     for row in sorted(rows, key=lambda row: row["id"]):
@@ -277,14 +337,33 @@ def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str,
             unknown.append({**holder, "reason": "invalid-stored-scope" if warning else "none-declared"})
         else:
             compared.append((holder, scope))
-    found = []
-    for (a, first), (b, second) in itertools.combinations(compared, 2):
-        pairs = overlaps(first, second, first_home=home, second_home=home)
-        if pairs:
-            found.append({
-                "reservations": [a, b],
-                "same_item": a["item_id"] == b["item_id"],
-                "patterns": pairs[:MAX_REPORTED_PAIRS],
-                "pattern_pairs": len(pairs),
-            })
-    return {"reservations_compared": len(compared), "overlaps": found, "unknown_scope": unknown}
+    work = _Work(WORK_BUDGET)
+    prepared: dict[int, _Scope] = {}
+
+    def scope_of(index: int) -> _Scope:
+        if index not in prepared:
+            work.spend(len(compared[index][1]))
+            prepared[index] = _prepare(compared[index][1], home)
+        return prepared[index]
+
+    found, done = [], 0
+    try:
+        for i, j in itertools.combinations(range(len(compared)), 2):
+            pairs = _meeting_pairs(scope_of(i), scope_of(j), work)
+            if pairs:
+                a, b = compared[i][0], compared[j][0]
+                found.append({
+                    "reservations": [a, b],
+                    "same_item": a["item_id"] == b["item_id"],
+                    "patterns": pairs[:MAX_REPORTED_PAIRS],
+                    "pattern_pairs": len(pairs),
+                })
+            done += 1
+    except _BudgetSpent:
+        pass
+    return {
+        "reservations_compared": len(compared),
+        "overlaps": found,
+        "unknown_scope": unknown,
+        "pairs_not_compared": len(compared) * (len(compared) - 1) // 2 - done,
+    }
