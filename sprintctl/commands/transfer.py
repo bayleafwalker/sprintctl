@@ -103,6 +103,8 @@ def export_cmd(obj: dict[str, Any], sprint_id: int, output_path: str | None) -> 
 
 
 def _failure(exc: Exception) -> str:
+    if isinstance(exc, sqlite3.Error):
+        return f"the local database refused a record ({type(exc).__name__})"
     return f"a record has no {exc} field" if isinstance(exc, KeyError) else str(exc)
 
 

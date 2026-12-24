@@ -11,6 +11,7 @@ import pytest
 
 import sprintctl.cli as cli_module
 from sprintctl import accepted_result, db, served
+from sprintctl.application import ApplicationRejection
 from sprintctl.cli import cli
 from tests.test_served_decisions import Env, _application, _context
 from tests.test_served_routes import _configure_served_repo
@@ -25,14 +26,6 @@ class NotFound(Exception):
 
 class Denied(Exception):
     code = "access-denied"
-
-
-class Odd(Exception):
-    code = "refused for user:hunter2"
-
-
-class Numbered(Exception):
-    code = 7
 
 
 class ServedExportContract:
@@ -108,12 +101,14 @@ class ServedExportContract:
     @pytest.mark.parametrize("operation", [
         "work.read.item", "work.read.item-decisions", "work.read.reservations", "work.read.release"])
     @pytest.mark.parametrize("error,shown", [
-        (RuntimeError("connection to https://user:hunter2@host failed"), "RuntimeError"), (Denied("hunter2"), "access-denied"),
-        (Odd("x"), "Odd"), (Numbered("x"), "Numbered")])
+        (RuntimeError("connection to https://user:hunter2@host failed"), "(RuntimeError)"),
+        (RuntimeError("hunter2: connection refused"), "connection refused; check that the server runs (RuntimeError)"),
+        (Denied("hunter2"), "(Denied)"),
+        (ApplicationRejection("access-denied", "not allowed here"), "not allowed here")])
     def test_any_other_failure_writes_no_packet_and_repeats_no_text(self, export, accepted, operation, error, shown):
         result, packet, _ = export(accepted[0], fail={operation: error})
         assert result.exit_code == 1 and isinstance(result.exception, SystemExit) and packet is None
-        assert f"({shown})" in result.output and "hunter2" not in result.output
+        assert shown in result.output and "hunter2" not in result.output
 
     def test_only_a_release_may_be_absent(self, export, accepted):
         result, packet, _ = export(accepted[0], fail={"work.read.item": NotFound()})

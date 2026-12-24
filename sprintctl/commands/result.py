@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 
 import click
@@ -75,6 +74,7 @@ def _read_backend(obj, repo_id, item_id):
     """Read one item from the configured backend. Never writes."""
     from .. import cli_runtime as runtime
     from .. import served
+    from ..connection_errors import describe_served
 
     if repo_id is not None:
         if obj.get('explicit_repo_id') not in (None, repo_id):
@@ -93,12 +93,9 @@ def _read_backend(obj, repo_id, item_id):
         try:
             return read(config.served_profile, repo_id=config.repo_id, **values)
         except Exception as exc:  # noqa: BLE001 - only the owner's own not-found is an absent record
-            code = getattr(exc, 'code', None)
-            if absent is not None and code == absent:
+            if absent is not None and getattr(exc, 'code', None) == absent:
                 return None
-            # The text of a connection or credential error can hold a secret, so only its kind is shown.
-            shown = code if isinstance(code, str) and re.fullmatch('[a-z-]+', code) else type(exc).__name__
-            raise click.ClickException(f'the served read failed ({shown}); nothing was exported') from exc
+            raise click.ClickException(f'the served read failed: {describe_served(exc)}') from exc
 
     return config.repo_id, accepted_result.read_served(
         lambda: call(served.read_item, item_id=item_id),

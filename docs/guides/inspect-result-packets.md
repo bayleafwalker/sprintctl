@@ -59,8 +59,8 @@ Limits:
   against an expectation, not who wrote the packet.
 - A blocker in another repository is counted, not listed. The count is unknown when a
   work archive or an older server does not give it.
-- A failed read shows only its code or error type, because the text of a connection
-  error can hold a credential.
+- A failed read shows the owner's refusal, or a fixed reason and the error type. The
+  text of a connection error can hold a credential, so it is not repeated.
 - A served export makes several reads, not one snapshot. The packet says so.
 - Session ids, replay keys, correlation references and host details are taken out.
   Each record lists what it lost under `removed`. Free text that quotes a session id of

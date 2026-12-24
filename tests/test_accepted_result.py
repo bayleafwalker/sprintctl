@@ -1477,3 +1477,9 @@ def test_an_edit_of_the_source_item_is_history_on_the_copy(runner, conn, sprint,
     run(runner, "export", "--sprint-id", sprint, "--output", path)
     assert "Retained 1 reserved" in run(runner, "import", "--file", path)
     assert [row["event_type"] for row in db.list_events(conn, sprint + 1)].count("item-edited-imported") == 1
+
+
+def test_an_import_does_not_repeat_the_database_error(runner, envelope, tmp_path):
+    envelope["items"][0]["title"] = {"password": "hunter2"}
+    output = refused(runner, tmp_path, envelope)
+    assert "nothing was written: the local database refused a record (" in output and "hunter2" not in output
