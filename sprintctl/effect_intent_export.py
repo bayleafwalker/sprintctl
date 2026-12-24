@@ -5,17 +5,22 @@ verification selector exists yet, so required verification always refuses.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import re
 from typing import Any
 
-from . import effect_intent, releases
+from . import effect_intent, releases, write_scope
 
 SCHEMA = "sprintctl-effect-proposal-export/v2"
 MAX_BYTES = 2 * 1024 * 1024
 MAX_SAFE_INTEGER = 2**53 - 1
 CONTRACT_KEYS = {"review_required", "verification_profile", "evidence_obligations",
                  "effect_verification_required", "effect_check_revisions"}
+
+
+#: Contract keys of the versions that carry a declared scope: export v4, basis v2.
+SCOPED_CONTRACT_KEYS = CONTRACT_KEYS | {"write_scope"}
 
 
 class ExportRefused(ValueError):
@@ -57,6 +62,16 @@ def _canonical(value: Any) -> bytes:
     return encoded
 
 
+def project_release(release: dict[str, Any], *, scoped: bool) -> dict[str, Any]:
+    """The exported Release fields; a scoped version adds how its scope reads."""
+    result = {key: release[key] for key in (
+        "work_item_id", "item_revision", "release_digest", "acceptance_contract", "context_refs")}
+    if scoped:
+        result["declared_write_scope"] = write_scope.declared(release["acceptance_contract"])[0]
+        result["warnings"] = releases.release_warnings(release)
+    return result
+
+
 def _text(value: Any, maximum: int = 200, *, empty: bool = False) -> None:
     _require(type(value) is str and (empty or bool(value)) and len(value) <= maximum)
 
@@ -65,9 +80,9 @@ def export_proposal(backend, store, intent_id: str, revision: int,
                     workspace_id: str, *, version: int = 2) -> dict[str, Any]:
     """One PostgreSQL readonly repeatable snapshot; no writes or arbitrary runs."""
     try:
-        _require(version in (2, 3))
+        _require(version in (2, 3, 4))
         with backend.repeatable_read_snapshot(store) as snapshot:
-            if version == 3:
+            if version >= 3:
                 from .effect_verification_export_index import inspect_catalog
                 with snapshot.conn.cursor() as cur:
                     cur.execute("SELECT version FROM schema_version")
@@ -92,9 +107,10 @@ def export_proposal(backend, store, intent_id: str, revision: int,
                      "proposal-export-release-stale")
             _require(release["work_item_id"] == intent["item_id"])
             contract = release["acceptance_contract"]
-            _require(type(contract) is dict and set(contract) <= CONTRACT_KEYS,
+            _require(type(contract) is dict
+                     and set(contract) <= (SCOPED_CONTRACT_KEYS if version >= 4 else CONTRACT_KEYS),
                      "proposal-export-unsupported-contract")
-            _require(releases.normalize_acceptance_contract(contract) == contract)
+            _require(releases.read_acceptance_contract(contract) == contract)
             if "review_required" in contract:
                 _require(type(contract["review_required"]) is bool)
             obligations = contract.get("evidence_obligations", [])
@@ -136,13 +152,12 @@ def export_proposal(backend, store, intent_id: str, revision: int,
                     "run_id", "principal_id", "workspace_id", "client_id", "grant_id")},
                 "work": {"work_item_id": intent["item_id"], "aggregate_uuid": aggregate_uuid,
                          "edit_revision": edit_revision, "status_revision": backend.item_status_revision(item)},
-                "release": {key: release[key] for key in (
-                    "work_item_id", "item_revision", "release_digest", "acceptance_contract", "context_refs")},
+                "release": project_release(release, scoped=version >= 4),
             }
-            if version == 3:
-                from .effect_verification_export import SCHEMA as schema_v3, project_rows
+            if version >= 3:
+                from .effect_verification_export import SCHEMA as schema_v3, SCHEMA_V4, project_rows
                 rows = backend.effect_proposal_verification_rows(snapshot, intent_id, workspace_id)
-                result["schema"] = schema_v3
+                result["schema"] = SCHEMA_V4 if version == 4 else schema_v3
                 result["verification_evidence"] = project_rows(backend, rows, intent, release, workspace_id)
             # Native subset is <=2MiB; protected projection and transport enforce
             # their own exact 2MiB canonical/envelope and 4MiB raw HTTP budgets.
@@ -190,5 +205,23 @@ RESULT_SCHEMA = _obj({
         "context_refs": {"type": "array", "maxItems": 128, "items": _obj({
             "ref_type": {"type": "string"}, "url": {"type": "string"}, "label": {"type": "string"}})}}),
 })
+
+
+def scoped_release_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Extend a closed Release schema with a declared scope and its reading.
+
+    ``write_scope`` is whatever the Release stores, so that its digest can be
+    recomputed.  ``declared_write_scope`` is what it means.
+    """
+    schema = deepcopy(schema)
+    schema["properties"]["acceptance_contract"]["properties"]["write_scope"] = {}
+    schema["properties"]["declared_write_scope"] = {"anyOf": [
+        {"type": "array", "maxItems": write_scope.MAX_PATTERNS, "items": {
+            "type": "string", "minLength": 1, "maxLength": write_scope.MAX_PATTERN_LENGTH}},
+        {"type": "null"}]}
+    schema["properties"]["warnings"] = {"type": "array", "items": {"type": "string"}}
+    schema["required"] = list(schema["properties"])
+    return schema
+
 
 RESULT_SCHEMA["$schema"] = "https://json-schema.org/draft/2020-12/schema"

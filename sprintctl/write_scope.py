@@ -17,6 +17,8 @@ from typing import Any, Iterable, Mapping
 
 MAX_PATTERNS = 256
 MAX_PATTERN_LENGTH = 1024
+#: Shown wherever a stored value is not a scope this module accepts.
+INVALID_STORED = "the stored write_scope is not a valid scope and reads as no declared scope"
 
 
 def _segments(value: Any, label: str) -> list[str]:
@@ -38,6 +40,10 @@ def _normalize_pattern(pattern: Any) -> str:
     if isinstance(pattern, str):
         if len(pattern) > MAX_PATTERN_LENGTH:
             raise ValueError(f"{label} must be at most {MAX_PATTERN_LENGTH} characters")
+        try:
+            pattern.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"{label} {pattern!r} must be valid UTF-8 text") from None
         if pattern.startswith("!"):
             raise ValueError(f"{label} {pattern!r}: exclusions are not supported")
         if "\\" in pattern:
@@ -56,6 +62,21 @@ def normalize(patterns: Any) -> list[str]:
             f"acceptance_contract.write_scope must be a list of at most {MAX_PATTERNS} path patterns"
         )
     return sorted({_normalize_pattern(pattern) for pattern in patterns})
+
+
+def declared(contract: Mapping[str, Any]) -> tuple[list[str] | None, str | None]:
+    """Read a stored contract's scope as ``(patterns, warning)``.
+
+    Contracts stored before ``write_scope`` had a meaning may hold any value
+    under that key.  Such a value is not an error: it declares no scope, and
+    the warning says so.  The stored value itself is never changed.
+    """
+    if "write_scope" not in contract:
+        return None, None
+    try:
+        return normalize(contract["write_scope"]), None
+    except ValueError:
+        return None, INVALID_STORED
 
 
 def _covers(pattern: str, path: list[str]) -> bool:

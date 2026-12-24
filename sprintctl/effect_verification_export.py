@@ -7,9 +7,10 @@ from copy import deepcopy
 
 from . import effect_verification
 from .effect_intent_export import (_canonical, _require, _text, _strict, _obj, _TEXT,
-                                   _INT, _SHA, ExportRefused, RESULT_SCHEMA)
+                                   _INT, _SHA, ExportRefused, RESULT_SCHEMA, scoped_release_schema)
 
 SCHEMA = "sprintctl-effect-proposal-export/v3"
+SCHEMA_V4 = "sprintctl-effect-proposal-export/v4"
 MAX_EVIDENCE = 29
 _SHA_PREFIXED = re.compile(r"sha256:[0-9a-f]{64}")
 QUERY = '''SELECT e.*, r.run_id AS verifier_run_id, r.principal_id AS verifier_principal,
@@ -106,3 +107,7 @@ contract = RESULT_SCHEMA_V3["properties"]["release"]["properties"]["acceptance_c
 contract["effect_verification_required"] = {"type": "boolean"}
 contract["effect_check_revisions"] = {"type": "object", "minProperties": 1, "maxProperties": 64,
     "propertyNames": {**_TEXT, "pattern": "\\S"}, "additionalProperties": _PREFIXED}
+# v4 is v3 plus a Release's declared write scope.
+RESULT_SCHEMA_V4 = deepcopy(RESULT_SCHEMA_V3)
+RESULT_SCHEMA_V4["properties"]["schema"] = {"const": SCHEMA_V4}
+RESULT_SCHEMA_V4["properties"]["release"] = scoped_release_schema(RESULT_SCHEMA_V3["properties"]["release"])

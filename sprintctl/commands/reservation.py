@@ -171,7 +171,7 @@ def show(obj, reservation_id, as_json) -> None:
     row = _db.get_reservation(conn, reservation_id)
     if row is None:
         raise click.ClickException(f"Reservation #{reservation_id} not found")
-    _echo(row, as_json)
+    _echo(_releases.annotate_reservations([row], lambda digest: _db.get_release(conn, digest))[0], as_json)
 
 
 def _db_store(obj):
@@ -248,6 +248,8 @@ def _echo(value, as_json: bool) -> None:
             # ``Vuoro-Release:`` trailer (harvested at sync).
             click.echo(f"  release: {value['release_digest']}")
             click.echo(f"  commit trailer: Vuoro-Release: {value['release_digest']}")
+        for warning in value.get("warnings") or []:
+            click.echo(f"  warning: {warning}")
         for other in value.get("conflicting_reservations") or []:
             click.echo(
                 f"  conflict: reservation #{other['id']} {other['role']} held by "

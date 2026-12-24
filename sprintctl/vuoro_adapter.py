@@ -2096,6 +2096,22 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         _effect.AUTHORITY_GET, "read", "not-allowed",
     ),
     WorkOperationContract(
+        _effect.OPERATION_EXPORT_PROPOSAL_V4,
+        _object_schema({"intent_id": _EFFECT_ID_ARGUMENT_SCHEMA,
+                        "intent_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}},
+                       required=("intent_id", "intent_revision")),
+        _verification_export.RESULT_SCHEMA_V4,
+        _effect.AUTHORITY_GET, "read", "not-allowed",
+    ),
+    WorkOperationContract(
+        _effect.OPERATION_BASIS_V2,
+        _object_schema({"intent_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                        "intent_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}},
+                       required=("intent_id", "intent_revision")),
+        _effect_basis.RESULT_SCHEMA_V2,
+        _effect.AUTHORITY_GET, "read", "not-allowed",
+    ),
+    WorkOperationContract(
         _effect.OPERATION_ACCEPTANCE_SNAPSHOT,
         _object_schema({
             "intent_id": _EFFECT_ID_ARGUMENT_SCHEMA,

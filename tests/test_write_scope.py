@@ -187,3 +187,98 @@ def test_served_cli_sends_the_canonical_scope_and_leaves_plain_requests_alone(mo
     assert "expected_revision" not in json.dumps(requests[0])
     assert '"acceptance_contract": {"review_required": true, "write_scope": ["src"]}' in json.dumps(requests[1])
     assert basis in json.dumps(requests[1])
+
+
+def test_scope_that_is_not_utf8_is_refused_cleanly(conn, db_path):
+    item_id = _item(conn)
+    result = _cli(db_path, "--item-id", str(item_id), "--expected-revision",
+                  db.item_release_revision(conn, item_id), "--write-scope", "src/\udcff")
+    assert isinstance(result.exception, SystemExit) and result.exit_code == 1
+    assert "must be valid UTF-8 text" in result.output
+    assert db.list_reservations(conn, item_id) == []
+
+
+# -- values stored before the key had a meaning ------------------------------
+
+STORED_INVALID = ["src", ["../up"], [3], {"paths": ["src"]}, None]
+
+
+def _reserve_as_before(conn, item_id, value, reserve=_reserve):
+    """Freeze a Release the way a version that ignored ``write_scope`` did."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(write_scope, "normalize", lambda patterns: patterns)
+        return reserve(conn, item_id, acceptance_contract={"review_required": True, "write_scope": value})
+
+
+def _stored_release(conn, digest):
+    return tuple(conn.execute("SELECT * FROM work_release WHERE release_digest=?", (digest,)).fetchone())
+
+
+@pytest.mark.parametrize("value", STORED_INVALID)
+def test_stored_invalid_scope_reads_as_undeclared_with_a_warning(conn, db_path, value):
+    from tests.test_work_application import _application, _context
+
+    item_id = _item(conn)
+    row = _reserve_as_before(conn, item_id, value)
+    digest = row["release_digest"]
+    before = _stored_release(conn, digest)
+    contract = db.get_release(conn, digest)["acceptance_contract"]
+    assert contract["write_scope"] == value
+    assert write_scope.declared(contract) == (None, write_scope.INVALID_STORED)
+    assert releases.read_acceptance_contract(contract) == contract
+
+    for args in (["item", "show", "--id", str(item_id)], ["reservation", "show", "--id", str(row["id"])]):
+        text = CliRunner().invoke(cli, args)
+        assert text.exit_code == 0 and write_scope.INVALID_STORED in text.output
+        shown = CliRunner().invoke(cli, [*args, "--json"])
+        assert write_scope.INVALID_STORED in shown.stdout
+        json.loads(shown.stdout)
+
+    app = _application(store=conn, backend=db)
+    expected = [write_scope.INVALID_STORED]
+    release = app.invoke("work.read.release", {"release_digest": digest}, _context())["release"]
+    assert release["warnings"] == expected and release["acceptance_contract"] == contract
+    assert app.invoke("work.read.item", {"item_id": item_id}, _context())["active_reservations"][0]["warnings"] == expected
+    assert app.invoke("work.read.reservation", {"reservation_id": row["id"]}, _context())["reservation"]["warnings"] == expected
+
+    # Settling and reserving again work; the stored bytes never change.
+    db.release_reservation(conn, row["id"], actor="agent")
+    _reserve(conn, item_id)
+    db.record_decision(conn, item_id, "accept", actor="operator", release_digest=digest)
+    assert _stored_release(conn, digest) == before
+
+
+def test_a_valid_stored_scope_has_no_warning(conn, db_path):
+    item_id = _item(conn)
+    row = _reserve_as_before(conn, item_id, ["src/", "docs"])
+    contract = db.get_release(conn, row["release_digest"])["acceptance_contract"]
+    assert write_scope.declared(contract) == (["docs", "src"], None)
+    assert write_scope.declared({"review_required": True}) == (None, None)
+    shown = CliRunner().invoke(cli, ["item", "show", "--id", str(item_id), "--json"])
+    assert "warnings" not in shown.stdout
+
+
+@pytest.mark.parametrize("value", STORED_INVALID)
+def test_a_new_release_is_still_checked_strictly(conn, value):
+    item_id = _item(conn)
+    with pytest.raises(ValueError, match="write_scope"):
+        _reserve(conn, item_id, acceptance_contract={"write_scope": value})
+    assert db.list_releases(conn, item_id) == []
+
+
+def test_scope_carrying_versions_extend_the_published_schemas_only_by_the_scope():
+    from sprintctl import effect_basis, effect_verification_export as export
+
+    for old, new, release in (
+        (effect_basis.RESULT_SCHEMA, effect_basis.RESULT_SCHEMA_V2, lambda s: s["properties"]["release"]["anyOf"][0]),
+        (export.RESULT_SCHEMA_V3, export.RESULT_SCHEMA_V4, lambda s: s["properties"]["release"]),
+    ):
+        stripped = json.loads(json.dumps(new))
+        assert "write_scope" not in json.dumps(old)
+        target = release(stripped)
+        del target["properties"]["acceptance_contract"]["properties"]["write_scope"]
+        for name in ("declared_write_scope", "warnings"):
+            del target["properties"][name]
+            target["required"].remove(name)
+        stripped["properties"]["schema"] = old["properties"]["schema"]
+        assert stripped == json.loads(json.dumps(old))

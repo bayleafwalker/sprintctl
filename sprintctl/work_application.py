@@ -873,7 +873,9 @@ class WorkApplication:
             _effect.OPERATION_GET: target._effect_get,
             _effect.OPERATION_EXPORT_PROPOSAL: target._export_effect_proposal,
             _effect.OPERATION_EXPORT_PROPOSAL_V3: target._export_effect_proposal_v3,
+            _effect.OPERATION_EXPORT_PROPOSAL_V4: target._export_effect_proposal_v4,
             _effect.OPERATION_BASIS: target._read_effect_basis,
+            _effect.OPERATION_BASIS_V2: target._read_effect_basis_v2,
             _effect.OPERATION_ACCEPTANCE_SNAPSHOT: target._read_effect_acceptance_snapshot,
             _effect.OPERATION_PREVIEW: target._effect_preview,
             _effect.OPERATION_LIST_PROPOSED: target._effect_list_proposed,
@@ -1005,8 +1007,8 @@ class WorkApplication:
                 for event in self.backend.list_events(self.store, item["sprint_id"])
                 if event.get("work_item_id") == item_id
             ],
-            "active_reservations": self.backend.list_reservations(
-                self.store, item_id, active_only=True
+            "active_reservations": self._with_release_warnings(
+                self.backend.list_reservations(self.store, item_id, active_only=True)
             ),
             "refs": self.backend.list_refs(self.store, item_id),
             "deps": {
@@ -1906,7 +1908,11 @@ class WorkApplication:
         value = self.backend.get_reservation(self.store, reservation_id)
         if value is None:
             raise ApplicationRejection("reservation-not-found", "reservation not found", 404)
-        return {"repo_id": self.repo_id, "reservation": value}
+        return {"repo_id": self.repo_id, "reservation": self._with_release_warnings([value])[0]}
+
+    def _with_release_warnings(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return _releases.annotate_reservations(
+            rows, lambda digest: self.backend.get_release(self.store, digest))
 
     def _reservation_reserve(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         actor = _required_text(arguments.get("actor"), "actor")
@@ -1978,8 +1984,12 @@ class WorkApplication:
             if basis is None or role != "execution":
                 raise ApplicationRejection("invalid-arguments",
                     "an explicit acceptance contract requires an execution reservation and expected_revision", 422)
+        # The ledger digest covers the scope as sent, so a request accepted
+        # before scopes were checked still replays; only a new one is checked.
+        given = arguments.get("acceptance_contract")
         try:
-            contract = _releases.normalize_acceptance_contract(arguments.get("acceptance_contract"))
+            contract = (_releases.read_acceptance_contract(given) if given is not None
+                        else _releases.normalize_acceptance_contract(None))
         except ValueError as exc:
             raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
         normalized = {"item_id": _positive_int(arguments.get("item_id"), "item_id"),
@@ -1990,8 +2000,13 @@ class WorkApplication:
         from . import pg as _pg
 
         def effect(cur: Any) -> dict[str, Any]:
+            try:
+                checked = _releases.normalize_acceptance_contract(contract)
+            except ValueError as exc:
+                raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
             row = participant(cur, self.store, normalized["item_id"],
-                **{name: value for name, value in normalized.items() if name != "item_id"})
+                **{**{name: value for name, value in normalized.items() if name != "item_id"},
+                   "acceptance_contract": checked})
             # Native ledger snapshots are JSON; direct compatibility callers
             # retain their existing backend timestamp representations.
             return {**_pg._norm(row), "conflicting_reservations": [
@@ -3610,7 +3625,10 @@ class WorkApplication:
             )
         return self._effect_intent_result(intent)
 
-    def _read_effect_basis(self, arguments, context):
+    def _read_effect_basis_v2(self, arguments, context):
+        return self._read_effect_basis(arguments, context, version=2)
+
+    def _read_effect_basis(self, arguments, context, *, version=1):
         from . import effect_basis
         from .effect_intent_export import ExportRefused
 
@@ -3627,12 +3645,16 @@ class WorkApplication:
         ):
             raise ApplicationRejection("unsupported-backend", "effect basis requires the PostgreSQL owner", 501)
         try:
-            return effect_basis.read_basis(self.backend, self.store, intent_id, revision, workspace_id)
+            return effect_basis.read_basis(self.backend, self.store, intent_id, revision, workspace_id,
+                                           version=version)
         except ExportRefused as exc:
             raise ApplicationRejection(exc.code, "the bounded effect basis is unavailable", 409) from None
 
     def _export_effect_proposal_v3(self, arguments, context):
         return self._export_effect_proposal(arguments, context, version=3)
+
+    def _export_effect_proposal_v4(self, arguments, context):
+        return self._export_effect_proposal(arguments, context, version=4)
 
     def _export_effect_proposal(
         self, arguments: dict[str, Any], context: InvocationContext, *, version: int = 2
@@ -3728,7 +3750,7 @@ class WorkApplication:
             expected_revisions = None
             obligations: list[str] = []
             if release is not None:
-                contract = _releases.normalize_acceptance_contract(release["acceptance_contract"])
+                contract = _releases.read_acceptance_contract(release["acceptance_contract"])
                 expected_revisions = contract.get("effect_check_revisions")
                 obligations = list(contract.get("evidence_obligations") or [])
             receipt_status = "not-supplied"
@@ -4439,9 +4461,10 @@ class WorkApplication:
                     f"Item #{item_id} has no current release",
                     404,
                 )
+        warnings = _releases.release_warnings(release)
         return {
             "repo_id": self.repo_id,
-            "release": release,
+            "release": {**release, "warnings": warnings} if warnings else release,
             "commits": self.backend.list_release_commits(
                 self.store, release["release_digest"]
             ),

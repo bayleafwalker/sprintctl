@@ -2339,7 +2339,7 @@ def test_q4_export_catalog_is_closed_readonly_and_requires_effect_read():
                                  "intent_revision": 1, extra: "forged"}, contract.input_schema)
 
 
-@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.basis-v1"])
+@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.export-proposal-v4", "work.effect.basis-v1", "work.effect.basis-v2"])
 def test_q4_export_sqlite_routing_refuses_authority_and_missing_pg(tmp_path, operation):
     from sprintctl import effect_intent
     conn = db.get_connection(tmp_path / "q4.sqlite")
@@ -2365,7 +2365,7 @@ def test_q4_export_sqlite_routing_refuses_authority_and_missing_pg(tmp_path, ope
     conn.close()
 
 
-@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.basis-v1"])
+@pytest.mark.parametrize("operation", ["work.effect.export-proposal-v2", "work.effect.export-proposal-v3", "work.effect.export-proposal-v4", "work.effect.basis-v1", "work.effect.basis-v2"])
 def test_native_export_schemas_keep_closed_identical_requests_and_pg_only_routing(operation):
     contract = next(c for c in WORK_OPERATION_CONTRACTS if c.name == operation)
     assert contract.required_authority == "work.effect.get"
@@ -2389,7 +2389,9 @@ _ADDITIONAL_READ_HANDLERS = {
     "work.run.continuation-delta-v1": "_read_run_continuation_delta",
     "work.effect.export-proposal-v2": "_export_effect_proposal",
     "work.effect.export-proposal-v3": "_export_effect_proposal_v3",
+    "work.effect.export-proposal-v4": "_export_effect_proposal_v4",
     "work.effect.basis-v1": "_read_effect_basis",
+    "work.effect.basis-v2": "_read_effect_basis_v2",
     "work.effect.acceptance-snapshot-v1": "_read_effect_acceptance_snapshot",
     "work.effect.preview-v1": "_effect_preview",
     "work.effect.list-accepted-v1": "_effect_list_accepted",

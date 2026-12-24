@@ -19,8 +19,47 @@ it, and no status change or decision depends on it.
   can express it.
 - A later execution reservation without a scope freezes a different Release,
   without the declaration. Read the scope from the Release a decision names.
-- `work.effect` proposal exports refuse a Release that declares a scope
-  (`proposal-export-unsupported-contract`).
+- sprintctl does not yet compare the scopes of active reservations, and a scope
+  does not say which repository it belongs to.
+
+## Values stored before scopes were checked
+
+Older versions stored any value under `write_scope`. A stored value that is not
+a valid scope reads as no declared scope, with a warning: `item show`,
+`reservation show`, `authority reserve-status`, `authority reserve-sync` and
+`authority sync` print it, and their JSON has `warnings` or `reserve_warnings`.
+Every operation on such a Release keeps working. Its stored bytes and digest are
+never changed. Only new Releases and new requests are checked strictly.
+
+An offline reserve request that still holds an invalid scope is refused by the
+server and stays pending. It does not hold back the other requests.
+
+## Effects
+
+A declared scope does not block an effect, but the reader of the effect must use
+the versions that carry it:
+
+| Operation | Release with `write_scope` |
+| --- | --- |
+| `work.effect.export-proposal-v2`, `-v3` | Refused: `proposal-export-unsupported-contract` |
+| `work.effect.export-proposal-v4` | Returned |
+| `work.effect.basis-v1` | Refused: `effect-basis-invalid` |
+| `work.effect.basis-v2` | Returned |
+
+The older results are closed and stay byte-identical, so they cannot carry the
+field. Leaving it out silently would break the release digest. v4 is v3, and
+basis v2 is basis v1, with a new `schema` value and these Release fields:
+
+- `acceptance_contract.write_scope`: the value exactly as stored, when there is
+  one. Use it only to recompute the release digest.
+- `declared_write_scope`: the scope in canonical form, or null when none is
+  declared.
+- `warnings`: says when the stored value is not a valid scope.
+
+**Upgrade order.** Upgrade the server, then every consumer that reads proposal
+exports or effect bases (for Vuoro, the protected reconciler), and only then
+declare a scope on work that proposes effects. A consumer still on the older
+versions refuses such an effect. Work without a scope needs no consumer change.
 
 ## Patterns
 

@@ -44,6 +44,7 @@ from .. import outbox as _outbox
 from .. import pg as _pg
 from .. import project as _project
 from .. import projection as _projection
+from .. import releases as _releases
 from .. import reservation as _reservation
 from .. import projection_reads as _projection_reads
 from .. import served as _served
@@ -1100,7 +1101,9 @@ def item_show(obj, item_id: str, as_json) -> None:
             events = m.list_events(store, it["sprint_id"])
             item_events = [e for e in events if e.get("work_item_id") == item_id]
 
-        reservations = m.list_reservations(store, item_id, active_only=True)
+        reservations = _releases.annotate_reservations(
+            m.list_reservations(store, item_id, active_only=True),
+            lambda digest: m.get_release(store, digest))
         refs = m.list_refs(store, item_id)
         blocking = m.list_deps_blocking(store, item_id)
         blocked_by_me = m.list_deps_blocked_by(store, item_id)
@@ -1185,6 +1188,8 @@ def item_show(obj, item_id: str, as_json) -> None:
                 parts.append(f"  correlation={reservation['correlation_ref']}")
             if reservation.get("release_digest"):
                 parts.append(f"\n      release={reservation['release_digest']}")
+            for warning in reservation.get("warnings") or []:
+                parts.append(f"\n      warning: {warning}")
             click.echo("".join(parts))
 
     if item_events:
