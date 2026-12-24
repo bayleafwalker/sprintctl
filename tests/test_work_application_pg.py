@@ -376,11 +376,12 @@ def test_maintenance_application_postgres_replay_and_repo_isolation(
     store_b = store_factory("maintenance-app-b")
     app = WorkApplication.postgres(store_a)
     monkeypatch.setattr(WorkApplication, "_maintenance_now", staticmethod(lambda: AT))
+    prepared_envelope = envelope()  # its window follows the clock, so a replay must reuse it
     request_id = "77777777-7777-4777-8777-777777777777"
     context_a = _maintenance_context(store_a.repo_id, request_id)
     prepared = app.invoke(
         "work.maintenance.prepare",
-        {"capability_id": CAPABILITY_ID, "envelope": envelope()},
+        {"capability_id": CAPABILITY_ID, "envelope": prepared_envelope},
         context_a,
     )
     monkeypatch.setattr(
@@ -390,7 +391,7 @@ def test_maintenance_application_postgres_replay_and_repo_isolation(
     )
     replay = app.invoke(
         "work.maintenance.prepare",
-        {"capability_id": CAPABILITY_ID, "envelope": envelope()},
+        {"capability_id": CAPABILITY_ID, "envelope": prepared_envelope},
         context_a,
     )
     assert prepared["duplicate"] is False

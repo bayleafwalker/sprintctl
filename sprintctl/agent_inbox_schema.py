@@ -69,6 +69,7 @@ def inspect_catalog(cur: Any) -> dict[str, Any]:
 def inspect_relations(
     cur: Any, *, relations: tuple[str, ...], functions: tuple[str, ...],
     table_total: int, expected: str, trigger_tables: tuple[str, ...] = (),
+    excluded_trigger_names: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Fingerprint the named relations, their columns, constraints, indexes,
     triggers and guard functions in the current schema.  Shared by every
@@ -105,7 +106,8 @@ def inspect_relations(
         "t.tgenabled,t.tgtype) ORDER BY c.relname,t.tgname) v FROM pg_trigger t "
         "JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace "
         "JOIN pg_proc p ON p.oid=t.tgfoid WHERE n.nspname=current_schema() "
-        "AND (c.relname IN (SELECT name FROM names) OR c.relname = ANY(%s)) AND NOT t.tgisinternal), "
+        "AND (c.relname IN (SELECT name FROM names) OR c.relname = ANY(%s)) AND NOT t.tgisinternal "
+        "AND NOT (t.tgname=ANY(%s))), "
         "funcs AS (SELECT count(*) AS function_count, "
         "jsonb_agg(jsonb_build_array(p.proname,p.prosrc) ORDER BY p.proname) v "
         "FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
@@ -113,7 +115,7 @@ def inspect_relations(
         "SELECT rels.table_count, rels.object_count, funcs.function_count, rels.v AS relations, "
         "idx.v AS indexes, cols.v AS columns, cons.v AS constraints, trigs.v AS triggers, "
         "funcs.v AS functions FROM rels,idx,cols,cons,trigs,funcs",
-        (list(relations), list(trigger_tables), list(functions)),
+        (list(relations), list(trigger_tables), list(excluded_trigger_names), list(functions)),
     )
     row = cur.fetchone()
     names = ("table_count", "object_count", "function_count", "relations", "indexes", "columns",

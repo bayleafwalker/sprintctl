@@ -86,7 +86,7 @@
     "fresh qualified twin lookup and bounded current listing"
   ],
   "implementation_anchors": [
-    "sprintctl/work_application.py:_reservation_reserve_v1",
+    "sprintctl/work_application.py:WorkApplication._reservation_reserve_v1",
     "sprintctl/served.py:reservation_operation",
     "tests/test_native_reserve_owner.py",
     "tests/pg/test_native_reserve_owner.py",

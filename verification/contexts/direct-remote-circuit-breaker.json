@@ -31,6 +31,6 @@
   ],
   "faults": ["stale-remote-env", "stale-remote-marker", "missing-served-profile", "served-catalog-gap", "missing-legacy-recovery-url"],
   "oracles": ["backend-config-error-shape", "postgres-connection-spy", "doctor-finding-code", "explicit-recovery-command-guard"],
-  "implementation_anchors": ["sprintctl/backend.py:load_backend_config", "sprintctl/cli.py:_get_store", "sprintctl/doctor.py:collect_report", "tests/test_backend_mode.py"],
+  "implementation_anchors": ["sprintctl/backend.py:load_backend_config", "sprintctl/cli_runtime.py:_get_store", "sprintctl/doctor.py:collect_report", "tests/test_backend_mode.py"],
   "expansions": ["stateful-test", "deployment-cutover-evidence"]
 }

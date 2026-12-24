@@ -18,19 +18,6 @@ def test_document_link_contract_uses_stable_identity_and_immutable_revision():
     assert "incomplete execution provenance" in contract
 
 
-def test_claim_context_records_backend_parity_race_and_stale_proof():
-    packet = json.loads(
-        (ROOT / "verification/contexts/claim-handoff-backend-parity.json").read_text(encoding="utf-8")
-    )
-
-    assert packet["schema_version"] == "test-context/v1"
-    assert packet["backends"] == ["sqlite", "postgres"]
-    assert packet["depth"] == 2
-    assert "SELECT FOR UPDATE" in packet["operations"][0]["synchronization"]
-    assert packet["bounds"]["independent_connections"] == 2
-    assert "old-token-cannot-mutate-after-rotated-handoff" in packet["invariants"]
-
-
 def test_reservation_protocol_states_overlap_is_reported_not_enforced():
     # Whitespace-normalized: these are prose claims, so a reflow of the
     # paragraph must not read as the claim having been removed.

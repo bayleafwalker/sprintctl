@@ -104,10 +104,10 @@
     "sprintctl/observations.py:classify_basis",
     "sprintctl/pg.py:_prepare_ingest_record",
     "sprintctl/pg.py:_iso",
-    "sprintctl/cli.py:event_observation_add",
-    "sprintctl/cli.py:event_observation_list",
+    "sprintctl/commands/operations.py:event_observation_add",
+    "sprintctl/commands/operations.py:event_observation_list",
     "tests/test_item_evidence_observations.py",
-    "tests/test_pg_integration.py:test_item_evidence_ingest_deduplicates_stale_basis_without_status_mutation"
+    "tests/pg/test_outbox.py:TestProducerOutboxIngestion.test_item_evidence_ingest_deduplicates_stale_basis_without_status_mutation"
   ],
   "expansions": [
     "semantic-doc",
