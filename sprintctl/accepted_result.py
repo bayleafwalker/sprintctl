@@ -72,8 +72,8 @@ _EFFECT_TYPES = ("effect_attempt", "effect_intent", "protected_receipt", "eviden
 # Records whose bytes an owner digest or a Release covers: private content there
 # cannot be removed without breaking that digest, so it refuses the packet.
 _DIGESTED = ("item", "release", "report", "review_receipt", *_EFFECT_TYPES)
-_PRIVATE = {"idempotency_key", "correlation_ref", "correlation_id", "instance_id", "hostname", "worktree_host",
-            "git_worktree", "pid", "claim_token"}
+_PRIVATE = {"idempotency_key", "correlation_ref", "correlation_id", "instance_id", "hostname", "worktree",
+            "worktree_host", "git_worktree", "pid", "claim_token"}
 REMOVED = "[session handle removed]"
 ROLES = ("request", "attempt", "artifact", "receipt", "observation", "decision", "reference")
 _STORE_CARRIED = {
@@ -129,9 +129,11 @@ _KNOWN = {_plain(name): name for name in _PRIVATE}
 
 
 def _session_field(name: str) -> bool:
-    # A bare "session" counts only as a whole word: "possession" is not one.
+    if re.search(r"session((uu)?ids?)?$", _plain(name)) is None:
+        return False
+    # Not a session: the whole words possession, supersession and obsession.
     words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
-    return _plain(name).endswith("sessionid") or re.search(r"(^|[\W_])session[\W_]*$", words) is not None
+    return re.search(r"(^|[\W_])((re|dis|pre)?pos|super|ob)session([\W_]*(uu)?ids?)?[\W_]*$", words) is None
 
 
 def _private_field(name: str) -> bool:

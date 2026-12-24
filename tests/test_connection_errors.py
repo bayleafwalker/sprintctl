@@ -504,16 +504,19 @@ def test_only_known_functions_describe_a_failed_served_call():
         assert _exception_receivers(sample.replace("{}", body)) == {"explain"}, body
 
 
-def test_an_endpoint_with_a_password_is_refused(tmp_path):
+@pytest.mark.parametrize("endpoint", [
+    f"https://user:{SECRET}@h.invalid/", f"https://user:12/{SECRET}@h.invalid/", f"https://user:12#{SECRET}@h.invalid",
+    f"https://user:12?{SECRET}@h.invalid", f"https://h.invalid/?token={SECRET}", f"https://h.invalid/#{SECRET}"])
+def test_an_endpoint_with_a_password_is_refused(endpoint, tmp_path):
     from sprintctl import backend
 
     profile = {"schema_version": backend.SERVED_PROFILE_SCHEMA_VERSION, "id": "p", "credential_ref": "file:~/x",
-               "target": {"environment_id": "e", "endpoint": f"https://user:{SECRET}@h.invalid/"}}
+               "target": {"environment_id": "e", "endpoint": endpoint}}
     with pytest.raises(backend.BackendConfigError, match="must not contain a user name or password") as caught:
         backend._load_served_profile_from_mapping(profile, tmp_path / "p.json")
     _assert_no_fragment(str(caught.value))
-    profile["target"]["endpoint"] = "https://h.invalid/a@b"
-    assert backend._load_served_profile_from_mapping(profile, tmp_path / "p.json").endpoint == "https://h.invalid/a@b"
+    profile["target"]["endpoint"] = "https://h.invalid:8443/a"
+    assert backend._load_served_profile_from_mapping(profile, tmp_path / "p.json").endpoint == "https://h.invalid:8443/a"
 
 
 def test_a_refused_marker_or_profile_value_is_not_repeated(tmp_path):

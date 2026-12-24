@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.36.0
+
+**Upgrade.** There is no migration: PostgreSQL stays at schema 38 (32 to 38 accepted) and SQLite at 26.
+
+1. Back up the database.
+2. Upgrade every service that uses it at the same time. Do not run 0.35.0 and 0.36.0 side by side: 0.35.0 ignores the expiry of an attempt authorization and would redeem an expired one.
+3. Upgrade the server before the clients. `repo list` and the `command_authorization` check of `authority doctor` need a 0.36.0 server.
+
+To roll back, reinstall 0.35.0; no restore is needed. But 0.35.0 redeems an expired authorization, and its `work.effect.attempt-get-v1` refuses to return an authorization that has an expiry. Redeem or seal those first, or restore the backup.
+
+**Catalog.** One new operation, `work.read.repositories`. Six changed: `work.identity.current` and the five `work.effect.attempt-*` operations. A consumer that checks results against the 0.35.0 schemas refuses an authorization that has `expires_at`, also right after `attempt-open`; update such consumers with the server.
+
+- `work.effect.accept-v1` refuses an acceptor with the issuer and subject of the proposer, under any epoch (`effect-self-acceptance-refused`, 409).
+- `work.approval.record-v1` compares issuer and subject too, so a new epoch no longer allows approving one's own run (`self-approval-refused`, 403).
+- Attempt authorizations expire. `work.effect.attempt-open-v1` takes an optional `ttl_seconds` (1 to 86400, default 86400; a longer one is refused) and returns `authorization.expires_at`, which the digest covers. A later redemption is `effect-attempt-expired` (409) and is recorded on the item; the authorization stays readable and sealable. Authorizations opened before 0.36.0 have no expiry and stay open-ended until redeemed, sealed or overtaken by a changed basis. No migration; an older owner on the same database ignores an expiry, so do not run both side by side.
+- The event type `effect-attempt-redeem-expired` is reserved for that record.
+- **Behaviour change:** in served mode, `sprintctl doctor` fails if the server does not accept the credential for this repository. Before, it reported that in `identity_error` and exited 0.
+- `sprintctl doctor` tells served failures apart by finding and exit code: unreachable (3), not authenticated (4), revoked or expired (5), repository not covered (6), catalog incomplete (7). These replace `schema-unavailable` and `schema-version-mismatch` for served mode. The served checks take at most 20 seconds together.
+- `sprintctl doctor` names a served failure by a fixed reason, the HTTP status and a known server code. It never repeats the response body or a client's exception text, and does not name another repository a server answered for. An identity answer without this repository or an actor is a failure.
+- `authority doctor` reports retired records and still judges the stream they are in. Before, one retired record made the whole outbox `outbox-inspection-unavailable`.
+- `authority doctor` checks whether the caller may run `work.lifecycle.arbitrate` and `work.batch.apply` (`command_authorization`). It needs a server that reports the caller's authorities; older servers leave it unknown, so the preflight fails.
+- `work.identity.current` returns an optional `authorities` list, the caller's own. It needs no new grant.
+- `authority rollover` works on filesystems without hard links, clears a complete copy that a killed rollover left, and prints the command that moves a differing archive aside. The doctor names leftover copies.
+- A receipt with loose permissions is reported with the `chmod` that fixes it, instead of a traceback. `authority reconcile` names a damaged served record as a conflict only the server's operator can repair. A command the server decided whose local copy is damaged is now listed under `confirmed` with `local_damage`, and `--apply` settles it.
+- Directories that authority and producer commands create are exactly `0700`, also under a setgid parent. Existing directories are not changed.
+- `authority doctor --json` adds `streams`: a verdict for the current stream, every archive and every kept copy. The overall status follows the worst, so a lost or damaged archive now fails the preflight. Archived records that the server does not have are counted, not failed. An archived record that no longer matches its digests fails, unless the server has it or it was already damaged when the stream was closed. The guide describes the JSON.
+- `authority doctor` tells apart why a served read failed (no answer, revoked or unknown credential, wrong repository, missing authority) and gives the next step for each. A refusal is now `fail` instead of `unknown`.
+- `authority quarantine` and `authority rollover` no longer print a command to repeat a request the server may already have accepted.
+- A copy that cannot be read completely is never removed by `authority rollover` or suggested for removal.
+- A damaged local record is never sent. `authority sync` delivers what comes before it, names it (`damaged_event_ids`) and exits 1; before, every pass failed without naming it. `authority reconcile` reports the state `damaged` and gives `quarantine`, then `rollover`.
+- `authority reconcile` lists observations that the server already has (`delivered_observations`), and `--apply` keeps that proof, so `quarantine` and `rollover` no longer list them or say to record them again. An observation the server holds with other content is listed under `conflicts` and does not refuse `--apply`.
+- A refused authority or projection-reads config no longer repeats its version or its unknown field names.
+- `item status` and `sprint status` record no new request while a damaged earlier request has no local receipt, because it could repeat one that the server already decided. Run `authority reconcile`.
+- Add `result packet export`: one item's records, the joins they declare and what is missing or unknown, from the local or served backend, a customer work archive (`--archive`) or saved effect reads (`--effect`). Fields that sprintctl uses for a session id, replay key, correlation reference, claim token, host name, worktree, instance or process id are taken out and listed; the export is refused when a digest covers one. Free text, or a field under another name, can still hold such a value. Blockers in other repositories are counted, not listed. See `docs/guides/inspect-result-packets.md`.
+- `result packet inspect` opens these packets. `--artifact` checks that the accept Decision that closed the item names a file's digest; `--require-closed` fails on a missing or unknown join.
+- `sprintctl export` carries the result packet of each item that has a Release or Decision, and records the reason when it cannot. `sprintctl import` verifies every packet first, writes everything or nothing, and keeps each packet on the copied item as an `accepted-result-imported` event; `result packet export --imported` returns the newest one. Older exports still import.
+- `sprintctl import` refuses a malformed file with a short message instead of a traceback. A refusal names the record's position, and repeats neither the given path nor a value from the file.
+- Add `handoff --mode review --sprint-id N`: completed items with their decision, release, refs, decision notes and reported results, and what the records do not show. It writes nothing to the store, prints to stdout unless `--output` names a file, and works on the local and served backends. The default `handoff` is unchanged.
+- `repo list` works again, in served mode, with `--json`: the repositories you are authorized to read, through the new operation `work.read.repositories`. The server must run this release first; it is not part of the `doctor` catalog check. A repository is listed once it holds a sprint.
+- `SPRINTCTL_DEBUG=1` also shows each local SQL statement with its timing, never its bound values (not for project views, `export` and `import`), and on the served backend each operation's duration, status, request id and catalog revision, then the local outbox against the served cursor. That last line costs one extra read when an outbox exists.
+- A served profile whose endpoint contains a user name or password, or any `@`, `?` or `#`, no longer loads, because the endpoint is shown in output. Use the credential reference of the profile instead.
+
 ## 0.35.0
 
 **Upgrade order.** This release adds PostgreSQL schemas 36, 37 and 38.
