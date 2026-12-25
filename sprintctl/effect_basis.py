@@ -6,7 +6,7 @@ import re
 
 from . import effect_intent, releases
 from .effect_intent_export import (_canonical, _require, _text, ExportRefused,
-                                   CONTRACT_KEYS, SCOPED_CONTRACT_KEYS, MAX_SAFE_INTEGER,
+                                   CONTRACT_KEYS, CONTRACT_PROFILES, SCOPED_CONTRACT_KEYS, MAX_SAFE_INTEGER,
                                    project_release, scoped_release_schema)
 from .effect_verification_export import RESULT_SCHEMA_V3
 
@@ -63,6 +63,7 @@ def read_basis(backend, store, intent_id, revision, workspace_id, *, version=1):
                 contract = release["acceptance_contract"]
                 _require(type(contract) is dict
                          and set(contract) <= (SCOPED_CONTRACT_KEYS if version >= 2 else CONTRACT_KEYS))
+                _require(contract.get("verification_profile", "checked") in CONTRACT_PROFILES)
                 _require(releases.read_acceptance_contract(contract) == contract)
                 if "review_required" in contract:
                     _require(type(contract["review_required"]) is bool)
