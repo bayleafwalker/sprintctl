@@ -56,12 +56,15 @@ VERIFICATION_REQUIREMENTS: dict[str, frozenset[str]] = {
     "identity-separated": frozenset({"checks", "verifier-identity"}),
     "human-authorized": frozenset({"human-authorization"}),
 }
-#: The requirements the owner can evaluate itself today.  A profile needing
-#: anything else is refused when a contract is written (agentops#2539): no
-#: verifier-role, verifier-identity or human-authorization check exists in
-#: the decision path yet, and accepting the name would promise a bar nothing
-#: enforces.
-ENFORCED_REQUIREMENTS = frozenset({"checks"})
+#: What the lease holder's own report can satisfy.
+HOLDER_REQUIREMENTS = frozenset({"checks"})
+#: The requirements the PostgreSQL owner can evaluate.  A profile needing
+#: anything else is refused when a contract is written (agentops#2539):
+#: accepting the name would promise a bar nothing enforces.  Verifier identity
+#: is evaluated by :mod:`sprintctl.independent_checks`.
+ENFORCED_REQUIREMENTS = HOLDER_REQUIREMENTS | {"verifier-identity"}
+#: Settled only by a verdict from a principal that never held the lease.
+INDEPENDENT_PROFILE = "identity-separated"
 BROWSER_REVIEW_PROTOCOL = "browser-outcome-v1"
 SUPPORTED_VERIFICATION_PROFILES = tuple(
     profile for profile in VERIFICATION_PROFILES
@@ -189,6 +192,13 @@ def normalize_acceptance_contract(contract: Mapping[str, Any] | None) -> dict[st
                 )
                 + "must be one of " + ", ".join(SUPPORTED_VERIFICATION_PROFILES)
             )
+        if profile == INDEPENDENT_PROFILE:
+            # A report and a verdict carry at most 64 checks with names this long.
+            names = set(contract.get("evidence_obligations") or [])
+            if len(names) > 64 or any(len(name) > 128 for name in names):
+                raise ValueError(
+                    "independent checks take at most 64 evidence_obligations of at most 128 characters"
+                )
         if profile == "self-reported" and contract.get("evidence_obligations"):
             # A holder's word alone cannot discharge an evidence obligation
             # (agentops#2529 n2): name ``checked`` to require the evidence.

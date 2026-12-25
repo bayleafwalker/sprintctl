@@ -41,11 +41,14 @@ _ACTOR_HELP = ("Reservation actor. Served mode always records the authenticated 
 @click.option("--write-scope", "write_scope", multiple=True, metavar="PATTERN",
               help="Repository path or glob this work expects to change; repeat for more. "
                    "Recorded in the Release, not enforced. Needs --expected-revision and the execution role.")
+@click.option("--independent-check", "independent_check", multiple=True, metavar="NAME",
+              help="Check that a principal other than the worker must report before the work is accepted; "
+                   "repeat for more. Served mode only. Needs --expected-revision and the execution role.")
 @click.option("--json", "as_json", is_flag=True, default=False)
 @click.pass_obj
 def reserve(obj: dict[str, Any], item_id: str, actor: str | None, session_id: str | None, role: str,
             correlation_ref: str | None, interrupt_existing: bool, expected_revision: str | None,
-            write_scope: tuple[str, ...], as_json: bool) -> None:
+            write_scope: tuple[str, ...], independent_check: tuple[str, ...], as_json: bool) -> None:
     """Register a reservation on a work item.
 
     Overlapping reservations are allowed and reported, not refused: a
@@ -58,12 +61,19 @@ def reserve(obj: dict[str, Any], item_id: str, actor: str | None, session_id: st
     basis: dict[str, Any] = {}
     if expected_revision is not None:
         basis["expected_revision"] = expected_revision
+    contract: dict[str, Any] = {}
     if write_scope:
+        contract["write_scope"] = list(write_scope)
+    if independent_check:
+        contract["verification_profile"] = _releases.INDEPENDENT_PROFILE
+        contract["evidence_obligations"] = sorted(set(independent_check))
+    if contract:
         if expected_revision is None or role != "execution":
-            raise click.UsageError("--write-scope requires --expected-revision and the execution role")
+            option = "--write-scope" if write_scope else "--independent-check"
+            raise click.UsageError(f"{option} requires --expected-revision and the execution role")
         try:
             basis["acceptance_contract"] = _releases.normalize_acceptance_contract(
-                {**_releases.DEFAULT_ACCEPTANCE_CONTRACT, "write_scope": list(write_scope)})
+                {**_releases.DEFAULT_ACCEPTANCE_CONTRACT, **contract})
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
     served = _served_result(obj, "work.reservation.reserve", {"item_id": item_id, "actor": actor, "session_id": _session(session_id), "role": role, "correlation_ref": correlation_ref, "interrupt_existing": interrupt_existing, **basis}, bind_actor=True)

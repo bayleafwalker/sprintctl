@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 
-from . import pg, releases, work_archive
+from . import independent_checks, pg, releases, work_archive
 from .work_archive_validation import validate_archive
 
 # Fixed destination fields. Unknown source columns never become SQL identifiers.
@@ -97,6 +97,10 @@ def _restore_status_and_policy(cur, repo_id, archive, item_map, actor):
         if row["revise_count"] == revisions[row["work_item_id"]]
         and row["acceptance_contract"].get("review_protocol") == releases.BROWSER_REVIEW_PROTOCOL
     }
+    independent = {
+        row["work_item_id"] for row in archive["releases"]
+        if row["acceptance_contract"].get("verification_profile") == releases.INDEPENDENT_PROFILE
+    }
     for source in archive["items"]:
         item_id = item_map[source["id"]]
         decision_id = source.get("terminal_decision_id")
@@ -124,6 +128,13 @@ def _restore_status_and_policy(cur, repo_id, archive, item_map, actor):
                     "review_protocol": releases.BROWSER_REVIEW_PROTOCOL,
                 },
             )
+        if decision_id is None and source["status"] != "done" and source["id"] in independent:
+            independent_checks.freeze(cur, repo_id, item_id, {
+                label for row in archive["releases"]
+                if row["work_item_id"] == source["id"] and row["revise_count"] == revisions[source["id"]]
+                for label in row["acceptance_contract"].get("evidence_obligations") or []
+                if isinstance(label, str) and label.strip()
+            }, actor=actor)
 
 
 def read_restored_source(store: pg.PgStore, *, workspace_id: str) -> dict | None:

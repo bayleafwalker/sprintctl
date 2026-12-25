@@ -80,8 +80,8 @@ def test_resource_schema_gate_removes_exactly_the_three_owner_operations() -> No
         "work.maintenance.resource.changes",
     }
 
-    assert len(available) == 144  # includes the steps read, the protected progress alias and the repository inventory
-    assert len(unavailable) == 141
+    assert len(available) == 145  # includes the independent verdict, the steps read, the protected progress alias and the repository inventory
+    assert len(unavailable) == 142
     assert {spec["name"] for spec in available} - {
         spec["name"] for spec in unavailable
     } == resource_names

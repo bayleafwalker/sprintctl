@@ -78,7 +78,9 @@ A `sha256:` prefix on the digest is also accepted. To find the digest:
 - the served `work.read.release` operation returns the item's current release.
 
 To record which paths the work expects to change, reserve with
-[`--write-scope`](../reference/write-scope.md).
+[`--write-scope`](../reference/write-scope.md). To have the work accepted only
+on checks reported by someone other than its worker, reserve with
+[`--independent-check`](../reference/independent-checks.md).
 
 A commit may carry several `Vuoro-Release:` trailers when it delivers several
 releases. `sprintctl authority sync` harvests the trailers
