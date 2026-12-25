@@ -32,6 +32,7 @@ from . import approval as _approval
 from . import decisions as _decisions
 from . import effect_attempt as _attempt
 from . import effect_intent as _effect
+from . import independent_checks as _independent
 from . import effect_intent_export as _effect_export
 from . import effect_verification_export as _verification_export
 from . import effect_basis as _effect_basis
@@ -2006,6 +2007,38 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
             },
         ),
         "work:review.accept", "write", "required", required_remote_schema_version=29,
+    ),
+    WorkOperationContract(
+        _independent.OPERATION,
+        _object_schema(
+            {
+                "item_id": {"type": "integer", "minimum": 1},
+                "report_id": _OUTCOME_REPORT_SCHEMA["properties"]["report_id"],
+                "payload_digest": _OUTCOME_REPORT_SCHEMA["properties"]["payload_digest"],
+                "release_digest": _OUTCOME_REPORT_SCHEMA["properties"]["payload_digest"],
+                "run_id": _RUN_ID_SCHEMA,
+                "checks": {"type": "array", "minItems": 1, "maxItems": 64, "items": _object_schema(
+                    {**_OUTCOME_CHECK_SCHEMA["properties"],
+                     "evidence_item_id": {"type": "string", "minLength": 1, "maxLength": 200}},
+                    required=("name", "status"),
+                )},
+                "rationale": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+            },
+            required=("item_id", "report_id", "payload_digest", "release_digest", "run_id", "checks",
+                      "rationale", "idempotency_key"),
+        ),
+        _result_schema(
+            ("repo_id", "report", "verdict", "settled", "verifier_principal_id"),
+            {
+                "repo_id": {"type": "string"},
+                "report": _OUTCOME_REPORT_SCHEMA,
+                "verdict": {"enum": ["passed", "failed"]},
+                "settled": {"type": "boolean"},
+                "verifier_principal_id": {"type": "string", "minLength": 1},
+            },
+        ),
+        _independent.AUTHORITY, "write", "required", required_remote_schema_version=29,
     ),
     WorkOperationContract(
         "work.lease.read-v1",

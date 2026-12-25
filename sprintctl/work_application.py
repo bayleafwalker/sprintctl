@@ -22,6 +22,7 @@ from . import blockers as _blockers
 from . import contracts as _contracts
 from . import decisions as _decisions
 from . import effect_intent as _effect
+from . import independent_checks as _independent
 from . import effect_verification as _effect_verification
 from . import effect_preview as _preview
 from . import effect_attempt as _attempt
@@ -874,6 +875,7 @@ class WorkApplication:
             "work.lease.complete-v1": target._claim_complete,
             "work.lease.read-v1": target._claim_read,
             "work.outcome.accept-v1": target._outcome_accept,
+            _independent.OPERATION: target._outcome_verify,
             "work.outcome.review-v1": target._outcome_review,
             "work.archive.export-v1": target._work_archive_export,
             "work.archive.restore-v1": target._work_archive_restore,
@@ -3481,6 +3483,65 @@ class WorkApplication:
             )
         except _pg.LeaseRefused as exc:
             status = {"report-not-found": 404, "independent-review-required": 403}.get(exc.code, 409)
+            raise ApplicationRejection(exc.code, str(exc), status) from exc
+
+    def _outcome_verify(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+        """Another principal's verdict on one exact report of a worker."""
+        if _independent.AUTHORITY not in (getattr(context.identity, "authorities", ()) or ()):
+            raise ApplicationRejection(
+                "authority-required", f"a verdict requires {_independent.AUTHORITY}", 403,
+            )
+        if (getattr(self.store, "remote_schema_version", None) or 0) < 29:
+            raise ApplicationRejection(
+                "owner-capability-unavailable", "Independent checks require schema 29", 503,
+            )
+        fields = {"item_id", "report_id", "payload_digest", "release_digest", "run_id", "checks",
+                  "rationale", "idempotency_key"}
+        if set(arguments) != fields:
+            raise ApplicationRejection(
+                "invalid-arguments", "a verdict takes exactly: " + ", ".join(sorted(fields)), 422,
+            )
+        key = _idempotency_key(arguments["idempotency_key"])
+        if context.idempotency_key != key:
+            raise ApplicationRejection(
+                "invalid-arguments", "Invocation and verdict idempotency keys must match", 422,
+            )
+        cited = arguments["checks"]
+        if not isinstance(cited, list) or not cited or not all(
+            isinstance(check, Mapping) and isinstance(check.get("evidence_item_id", ""), str)
+            and len(check.get("evidence_item_id", "")) <= 200 for check in cited
+        ):
+            raise ApplicationRejection("invalid-arguments", "a verdict needs at least one check", 422)
+        plain = _outcome_checks([
+            {field: value for field, value in check.items() if field != "evidence_item_id"} for check in cited
+        ])
+        evidence = {check["name"]: check["evidence_item_id"] for check in cited if "evidence_item_id" in check}
+        checks = [
+            {**check, **({"evidence_item_id": evidence[check["name"]]} if check["name"] in evidence else {})}
+            for check in plain
+        ]
+        call = {
+            "item_id": _positive_int(arguments["item_id"], "item_id"), "checks": checks,
+            **{field: _required_text(arguments[field], field)
+               for field in ("report_id", "payload_digest", "release_digest", "run_id", "rationale")},
+        }
+        self._require_owned_run(call["run_id"], context)
+        principal_id, workspace_id = _identity_binding(context)
+        from . import pg as _pg
+
+        try:
+            return self._idempotent_write(
+                context, _independent.OPERATION, arguments,
+                lambda cur, _digest: _independent.verify(
+                    cur, self.store, principal_id=principal_id, workspace_id=workspace_id,
+                    actor=context.identity.actor, **call,
+                ),
+            )
+        except _pg.LeaseRefused as exc:
+            status = {
+                "report-not-found": 404, "independent-verifier-required": 403,
+                "verification-unsatisfied": 422, "evidence-missing": 422,
+            }.get(exc.code, 409)
             raise ApplicationRejection(exc.code, str(exc), status) from exc
 
     def _claim_read(self, arguments: dict[str, Any], _context: InvocationContext) -> dict[str, Any]:

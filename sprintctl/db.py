@@ -2212,6 +2212,11 @@ def reserve(conn: sqlite3.Connection, work_item_id: int, *, actor: str, session_
     contract = _releases.normalize_acceptance_contract(acceptance_contract)
     if "review_protocol" in contract:
         raise ValueError("browser review releases require the PostgreSQL owner")
+    if contract.get("verification_profile") == _releases.INDEPENDENT_PROFILE:
+        raise ValueError(
+            "independent checks require the PostgreSQL owner: a local store authenticates "
+            "nobody, so it cannot tell the verifier from the worker"
+        )
     if get_work_item(conn, work_item_id) is None:
         raise ValueError(f"Work item #{work_item_id} not found")
     _require_idle_connection(conn, operation="reservation admission")
@@ -2579,6 +2584,15 @@ def _decide_locked(conn: sqlite3.Connection, item: dict, decision: dict) -> dict
         (item["id"], _releases.BROWSER_REVIEW_PROTOCOL),
     ).fetchone() is not None:
         raise InvalidTransition("This release requires acceptance of an exact report by a browser reviewer")
+    if decision["kind"] == "accept" and conn.execute(
+        "SELECT 1 FROM work_release WHERE work_item_id=? "
+        "AND json_extract(acceptance_contract, '$.verification_profile')=? LIMIT 1",
+        (item["id"], _releases.INDEPENDENT_PROFILE),
+    ).fetchone() is not None:
+        raise InvalidTransition(
+            "This work requires independent checks, which a local store cannot establish: "
+            "it authenticates nobody"
+        )
 
     def successor_exists(superseded_by):
         return (
