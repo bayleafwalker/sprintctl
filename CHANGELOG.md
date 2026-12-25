@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.37.0
+
+**Upgrade.** There is no migration: PostgreSQL stays at schema 38 (32 to 38 accepted) and SQLite at 26.
+
+1. Back up the database.
+2. Upgrade the server before the clients. Older clients refuse the new contract when they read or write it.
+3. To use independent checks, give at least one principal that does not do the work the new authority `work.outcome.verify`. Nobody has it by default.
+
+To roll back, reinstall 0.36.0; no restore is needed. But 0.36.0 does not enforce independent checks: it refuses to lease such items and lets a plain accept close them. Do not run both versions side by side while such items are open.
+
+**Catalog.** One new operation, `work.outcome.verify-v1`. No other operation changed.
+
+- Work can require checks from someone other than its worker. A Release contract with `verification_profile: identity-separated` is accepted only after another principal has verified the exact report with `work.outcome.verify-v1` and cited evidence for each check. `reservation reserve --independent-check NAME` sets it. The default stays `checked`, where a worker's own report settles its work and the authority does not interpret the report's payload.
+- For such work, settlement is refused when a check is not covered (`verification-unsatisfied`), evidence is missing (`evidence-missing`), recorded evidence says a check failed (`evidence-contradicts-report`), or the verifier ever held a lease on the work (`independent-verifier-required`). Plain accepts are refused too.
+- The event `lease.outcome-verified` records each verdict.
+- SQLite authenticates nobody, so it refuses to write such a contract and to accept an item that has one.
+- **Behaviour change:** items that still have an `identity-separated` contract from 0.9.0 can be leased again and need a verdict. Before, only a plain accept could close them.
+
+See `docs/reference/independent-checks.md`.
+
 ## 0.36.0
 
 **Upgrade.** There is no migration: PostgreSQL stays at schema 38 (32 to 38 accepted) and SQLite at 26.
