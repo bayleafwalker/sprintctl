@@ -296,6 +296,16 @@ class OverlapReportContract:
         }
         assert "secret" not in json.dumps(result)
 
+    def test_a_reservation_from_before_releases_is_listed_as_unknown(self, env):
+        before = _report(env)
+        item = env.new_item()
+        self._insert_without_release(env, item)
+        (row,) = env.backend.list_reservations(env.store, item)
+        after = _report(env)
+        assert [found for found in after["unknown_scope"] if found not in before["unknown_scope"]] == [
+            {**_holder(row, item, "old"), "reason": "no-release"}]
+        assert after["reservations_compared"] == before["reservations_compared"]
+
     def test_listed_pairs_are_capped_and_all_counted(self, env):
         many = [f"capped/{n:02}" for n in range(25)]
         self._reserve(env, env.new_item(), scope=["capped"])
@@ -317,6 +327,12 @@ def env(conn):
 
 
 class TestSqliteOverlapReport(OverlapReportContract):
+    def _insert_without_release(self, env, item):
+        with db.legacy_import_gate(env.store):
+            env.store.execute("INSERT INTO reservation(work_item_id, session_id, actor, role) "
+                              "VALUES (?, 'old-session', 'old', 'execution')", (item,))
+        env.store.commit()
+
     def test_the_report_is_one_query_and_writes_nothing(self, env):
         for n in range(3):
             self._reserve(env, env.new_item(), scope=["src"])

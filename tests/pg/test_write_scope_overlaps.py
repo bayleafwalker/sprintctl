@@ -37,6 +37,13 @@ def env(scoped):
 
 
 class TestPostgresOverlapReport(OverlapReportContract):
+    def _insert_without_release(self, env, item):
+        with env.store.conn.cursor() as cur:
+            cur.execute("SELECT set_config('sprintctl.legacy_import', 'on', true)")
+            cur.execute("INSERT INTO reservation(repo_id, work_item_id, session_id, actor, role) "
+                        "VALUES (%s, %s, 'old-session', 'old', 'execution')", (env.store.repo_id, item))
+        env.store.conn.commit()
+
     def test_two_repositories_never_see_each_other(self, scoped):
         first, second = _env(scoped("first")), _env(scoped("second"))
         mine = [self._reserve(first, first.new_item(), scope=["src"])["id"] for _ in range(2)]
