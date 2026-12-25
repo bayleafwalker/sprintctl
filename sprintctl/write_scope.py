@@ -330,13 +330,17 @@ def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str,
     pairs left, none of which is reported in part.
     """
     compared, unknown = [], []
+    read: dict[str, tuple[list[str] | None, str | None]] = {}  # many reservations can share one scope
     for row in sorted(rows, key=lambda row: row["id"]):
         holder = {key: row[key] for key in ("id", "item_id", "actor")}
         contract = row["acceptance_contract"]
         if contract is None:
             unknown.append({**holder, "reason": "no-release"})
             continue
-        scope, warning = declared(contract)
+        key = json.dumps(contract["write_scope"]) if "write_scope" in contract else ""
+        if key not in read:
+            read[key] = declared(contract)
+        scope, warning = read[key]
         if scope is None:
             unknown.append({**holder, "reason": "invalid-stored-scope" if warning else "none-declared"})
         else:

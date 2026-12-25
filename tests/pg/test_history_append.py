@@ -519,6 +519,54 @@ def test_ids_in_payloads_are_translated_and_the_originals_kept(world):
     assert world.run("--undo-append", report["import_id"])["state"] == "undone"
 
 
+@pytest.mark.parametrize("payload, left_alone", [
+    ({"repo_id": OTHER, "item": {"item_id": 11}}, True),
+    ({"repository": f"someone/{OTHER}", "item_id": 11}, True),
+    ({"project_dep_id": 11}, True),
+    ({"repo_id": OTHER, "item": {"repo_id": REPO, "item_id": 11}}, False),
+    ({"repository": f"someone/{REPO}", "links": [{"item_id": 11}]}, False),
+])
+def test_an_object_belongs_to_the_repository_named_around_it(payload, left_alone):
+    changed = history_append._with_ids(payload, lambda _table, old: old + 1000, REPO)
+    assert (changed == payload) is left_alone
+    assert ("1011" in str(changed)) is not left_alone
+
+
+def test_the_records_of_a_second_append_do_not_stop_the_undo_of_the_first(current):
+    first = current.run("--append")
+    number = current.item(11)["id"]
+    second = pg.PgStore(current.new_store().conn, "third-repo")
+    sprint = pg.create_sprint(second, "s", "G", status="planned")
+    item = pg.create_work_item(second, sprint, pg.get_or_create_track(second, sprint, "t"), "i")
+    for kind, payload in (
+        (contracts.ITEM_APPENDED_EVENT_TYPE, {"source_item_id": number}),
+        ("sprint-close-boundary-imported", {"source_event_id": number, "source_payload": {"item_id": number}}),
+    ):
+        second.conn.execute(
+            "INSERT INTO event (repo_id, sprint_id, work_item_id, source_type, actor, event_type, payload) "
+            "VALUES ('third-repo', %s, %s, 'system', 'a', %s, %s)", (sprint, item, kind, json.dumps(payload)))
+    second.conn.commit()
+    assert current.run("--undo-append", first["import_id"])["state"] == "undone"
+
+
+@pytest.mark.parametrize("held", ["LOCK TABLE event IN SHARE MODE", "SELECT pg_advisory_xact_lock(%s, %s)"])
+def test_undo_does_not_wait_for_a_held_table_or_another_append(current, monkeypatch, held):
+    monkeypatch.setattr(history_append, "UNDO_PATIENCE_SECONDS", 0.2)
+    report = current.run("--append")
+    holder = current.new_store().conn
+    holder.execute(held, pg.IDENTITY_SEQUENCE_LOCK_KEYS if "%s" in held else None)
+    # A row lock that waited would end with the timeout of the runner, so ask in a thread.
+    outcome = []
+    thread = threading.Thread(target=lambda: outcome.append(
+        current.run("--undo-append", report["import_id"], ok=False)), daemon=True)
+    thread.start()
+    thread.join(10)
+    waited = thread.is_alive()
+    holder.rollback()
+    thread.join(30)
+    assert not waited and "Run the command again" in outcome[0]
+
+
 def test_the_check_notices_a_lost_original(current):
     _source_event(current, 23, "note", {"item_id": 11})
     report = current.run("--append")

@@ -63,8 +63,8 @@ def test_a_report_waits_longer_than_autovacuum_takes_to_give_way(store):
         wait = cur.fetchone()["ms"] / 1000 + 0.5
         cur.execute("LOCK TABLE ref IN SHARE UPDATE EXCLUSIVE MODE")
         release = threading.Timer(wait, other.rollback)
-        release.start()
         started = time.monotonic()
+        release.start()
         try:
             assert invoke(store, body)["settled"] is True
         finally:

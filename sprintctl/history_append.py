@@ -59,14 +59,16 @@ def _digest(value: Any) -> str:
 
 
 #: Payload fields that hold the id of a row, by name.
-_ID_FIELD = re.compile(r"^(.*_)?(item|sprint|track|event|ref|dep|claim|decision|reservation|release)_ids?$")
+_ID_FIELD = re.compile(r"^(?!(?:.*_)?project_dep_)(.*_)?(item|sprint|track|event|ref|dep|claim|decision|reservation|release)_ids?$")
 _ID_TABLES = {"item": "work_item", "claim": "claim_history", "decision": "work_decision", "release": "work_release"}
 
 
-def _with_ids(value: Any, lookup: Callable[[str, int], int | None], home: str | None) -> Any:
+def _with_ids(value: Any, lookup: Callable[[str, int], int | None], home: str | None, repo: str | None = None) -> Any:
     """``value`` with every id field replaced by what ``lookup(table, id)`` gives.
 
-    With ``home``, a field that names a row of another repository stays as it is.
+    With ``home``, a field that names a row of another repository stays as it
+    is. An object belongs to the repository it names, or to that of the object
+    around it (``repo``).
     """
     def replace(table: str, item: Any) -> Any:
         if isinstance(item, list):
@@ -76,19 +78,21 @@ def _with_ids(value: Any, lookup: Callable[[str, int], int | None], home: str | 
             return None if new is None else str(new)
         if isinstance(item, int) and not isinstance(item, bool):
             return lookup(table, item)
-        return _with_ids(item, lookup, home)
+        return _with_ids(item, lookup, home, repo)
 
     if isinstance(value, list):
-        return [_with_ids(item, lookup, home) for item in value]
+        return [_with_ids(item, lookup, home, repo) for item in value]
     if not isinstance(value, dict):
         return value
+    named = value.get("repo_id") or value.get("repository")
+    repo = named.rsplit("/", 1)[-1] if isinstance(named, str) and named else repo
     result = {}
     for key, item in value.items():
         field = _ID_FIELD.match(key)
         if field is None:
-            result[key] = _with_ids(item, lookup, home)
+            result[key] = _with_ids(item, lookup, home, repo)
             continue
-        named = value.get(f"{field[1] or ''}repo_id", value.get("repo_id"))
+        named = value.get(f"{field[1] or ''}repo_id") or repo
         if home is not None and named is not None and named != home:
             result[key] = item
         else:
@@ -604,7 +608,7 @@ def _hold_tables(cur: Any) -> None:
     cur.execute("SELECT c.oid::regclass::text AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY 1")
     tables = ", ".join(row["name"] for row in cur.fetchall())
-    cur.execute(f"LOCK TABLE {tables} IN SHARE MODE NOWAIT")
+    cur.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
 
 
 def _naming_payloads(conn: Any, cur: Any, id_maps: dict) -> dict[str, int]:
@@ -627,7 +631,10 @@ def _naming_payloads(conn: Any, cur: Any, id_maps: dict) -> dict[str, int]:
         where, params = "true", []
         if link["name"] == "event":
             # Ids only rise, so an event that knows an appended row has a higher one.
-            where, params = "id > %s AND id <> ALL(%s)", [min(own), own]
+            # The records of another append give numbers of the earlier database.
+            where = ("id > %s AND id <> ALL(%s) AND event_type <> ALL(%s) "
+                     "AND right(event_type, 9) <> '-imported'")
+            params = [min(own), own, [contracts.ITEM_APPENDED_EVENT_TYPE, contracts.HISTORY_APPENDED_EVENT_TYPE]]
         if not _ID_FIELD.match(link["column_name"]):
             where += f" AND {column}::text ~ '_ids?\"'"
         with conn.cursor(name="undo_payloads") as rows:
@@ -687,7 +694,9 @@ def _undo(store: Any, import_id: str, *, dry_run: bool) -> dict:
     conn, repo_id = store.conn, store.repo_id
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", pg.IDENTITY_SEQUENCE_LOCK_KEYS)
+            cur.execute("SELECT pg_try_advisory_xact_lock(%s, %s) AS held", pg.IDENTITY_SEQUENCE_LOCK_KEYS)
+            if not cur.fetchone()["held"]:  # an append or a copy is running
+                raise pg.psycopg.errors.LockNotAvailable()
             receipt = _receipt(cur, repo_id, import_id)
             id_maps = _maps(receipt)
             held = [table for table in _APPEND_ONLY if id_maps[table]]

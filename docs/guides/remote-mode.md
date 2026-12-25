@@ -147,10 +147,13 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
 
 - Rows get new ids and keep their dates. Sprints and items keep their UUIDs. An
   event on each item gives its old number.
-- Fields such as `item_id` or `matched_takeup_event_id` in an event payload get
-  the new id. If the field names nothing in the copy, it is cleared, because
-  another row may have that number here. Fields that name another repository are
-  kept. Numbers in text are not rewritten.
+- Id fields in an event payload get the new id. These are fields named
+  `item_id`, `sprint_id`, `track_id`, `event_id`, `ref_id`, `dep_id`, `claim_id`,
+  `decision_id`, `reservation_id` or `release_id`, also with a prefix, as in
+  `matched_takeup_event_id`, or as a list, as in `item_ids`. If a field names
+  nothing in the copy, it is cleared, because another row may have that number
+  here. Fields that name another repository are kept. Other fields and numbers
+  in text are not rewritten.
 - Payloads of a few event types are stored in today's form, for example with
   default fields. The receipt event keeps the original of every payload that
   changed, and the output counts them.
@@ -171,9 +174,9 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
   changed on purpose afterwards, so run it directly after the append.
 - The undo deletes only what the append added. It refuses if an appended sprint
   or item has changed, anything was added to one, or another record names one in
-  an id field; it does not search text. Close unwanted items with a reason
-  instead. It also refuses if the append brought decisions or releases, which
-  are append-only; `--dry-run` says so beforehand.
+  one of these id fields; it does not search other fields or text. Close
+  unwanted items with a reason instead. It also refuses if the append brought
+  decisions or releases, which are append-only; `--dry-run` says so beforehand.
 - While the undo runs, nothing else can write. It never waits for a lock: if
   another session or autovacuum is in the way, it tries again for 5 seconds and
   then stops without a change.

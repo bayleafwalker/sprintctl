@@ -128,7 +128,9 @@ The comparison is exact for the pattern grammar: two patterns are listed if and
 only if some path is covered by both. Served mode reads
 `work.read.write-scope-overlaps`, which needs `work:read`.
 
-A report has a work limit of 1,000,000 steps, about one second. Comparing takes
+A report has a work limit of 1,000,000 steps, about one second. Reading the
+scopes comes on top: a few milliseconds for each different scope of the largest
+size, however many reservations share it. Comparing takes
 steps, and so does listing an overlap, by the length of its text, so the size
 of a report is limited too. It counts steps, not time, so the same scopes give
 the same report. Patterns that name different repositories, or different literal
