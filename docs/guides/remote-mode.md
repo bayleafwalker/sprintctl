@@ -131,6 +131,56 @@ then an argument of `env`. The same holds for `sudo` and other programs that
 take `NAME=value` arguments. A password typed on the command line also ends up
 in the shell history.
 
+### Add older history to a repository that is in use
+
+`remote-backfill` copies a repository into a database that has none of its rows.
+If the repository moved without its history and has been used since, add
+`--append`. Back up the destination first. Set `SPRINTCTL_SOURCE_URL` and
+`SPRINTCTL_URL` as above, then:
+
+```bash
+sprintctl remote-backfill --repo-id NAME --append --dry-run   # counts per kind, writes nothing
+sprintctl remote-backfill --repo-id NAME --append --yes       # prints the import id
+sprintctl remote-backfill --repo-id NAME --verify-append IMPORT_ID
+sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way back
+```
+
+- Rows get new ids and keep their dates. Sprints and items keep their UUIDs. An
+  event on each item gives its old number.
+- Id fields in an event payload get the new id. These are fields named
+  `item_id`, `sprint_id`, `track_id`, `event_id`, `ref_id`, `dep_id`, `claim_id`,
+  `decision_id`, `reservation_id` or `release_id`, also with a prefix, as in
+  `matched_takeup_event_id`, or as a list, as in `item_ids`. If a field names
+  nothing in the copy, it is cleared, because another row may have that number
+  here. Fields that name another repository are kept. Other fields and numbers
+  in text are not rewritten.
+- Payloads of a few event types are stored in today's form, for example with
+  default fields. The receipt event keeps the original of every payload that
+  changed, and the output counts them.
+- The append is one transaction and compares every stored row with its source
+  before it commits. Other sessions can keep working.
+- An event payload that cannot be read exactly, such as a number with too many
+  digits, is refused before anything is written.
+- A repeat with the same source writes nothing. If the source has changed since,
+  or only part of it is there, the command refuses.
+- `not copied` lists the source tables that have rows but are not part of a copy.
+  Claims go to the read-only claim history. Claim tokens are never copied, also
+  not from event payloads.
+- If no single place reaches both databases, write the source to a file with
+  `--export-file PATH` and pass it as `--source-file PATH` to the append and the
+  check. The file holds record contents, without claim tokens. It is readable
+  only by its owner; keep it out of version control and delete it afterwards.
+- The check compares by UUID and content. It also names appended rows that were
+  changed on purpose afterwards, so run it directly after the append.
+- The undo deletes only what the append added. It refuses if an appended sprint
+  or item has changed, anything was added to one, or another record names one in
+  one of these id fields; it does not search other fields or text. Close
+  unwanted items with a reason instead. It also refuses if the append brought
+  decisions or releases, which are append-only; `--dry-run` says so beforehand.
+- While the undo runs, nothing else can write. It never waits for a lock: if
+  another session or autovacuum is in the way, it tries again for 5 seconds and
+  then stops without a change.
+
 Treat these as explicitly authorized operational procedures. They are not a
 supported way to resume work, read work state, or mutate shared sprint state.
 `db recover-from-remote` is read-only against PostgreSQL and writes a new local
