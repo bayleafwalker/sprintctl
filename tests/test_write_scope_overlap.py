@@ -205,7 +205,7 @@ def test_the_work_limit_counts_what_was_left_out(monkeypatch):
     full = write_scope.overlap_report(rows, home="h")
     assert full["pairs_not_compared"] == 0 and len(full["overlaps"]) == 15
     seen = []
-    for budget in range(0, 400, 7):
+    for budget in range(0, 2400, 40):
         monkeypatch.setattr(write_scope, "WORK_BUDGET", budget)
         report = write_scope.overlap_report(rows, home="h")
         assert report == write_scope.overlap_report(rows, home="h")
@@ -228,6 +228,26 @@ def test_large_scopes_stop_at_the_work_limit(pattern):
     report = write_scope.overlap_report(rows, home="h")
     assert report["pairs_not_compared"] > 0
     assert time.monotonic() - started < 20
+
+
+@pytest.mark.parametrize("scope,actor", [
+    (["src"], "a"),
+    (["/".join(["x"] * n) for n in range(496, 501)], "a"),
+    (["src"], "a" * 5000),
+    (["\U0001d11e" * 500 + f"{n}/**" for n in range(5)], "a"),
+], ids=["many-pairs", "long-patterns", "long-names", "escaped-text"])
+def test_the_size_of_a_report_is_limited_too(scope, actor):
+    rows = [{**row, "actor": actor} for row in _rows([scope] * 600)]
+    report = write_scope.overlap_report(rows, home="h")
+    listed = len(report["overlaps"])
+    assert listed and listed + report["pairs_not_compared"] == 600 * 599 // 2
+    assert len(json.dumps(report)) < 3_000_000
+
+
+def test_a_hundred_reservations_that_all_overlap_fit():
+    report = write_scope.overlap_report(
+        _rows([["src/**", f"docs/{n}.md", "tests/**"] for n in range(100)]), home="h")
+    assert len(report["overlaps"]) == 4950 and report["pairs_not_compared"] == 0
 
 
 def test_scopes_that_cannot_meet_cost_next_to_nothing():

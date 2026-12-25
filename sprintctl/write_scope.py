@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import itertools
+import json
 import re
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
@@ -27,6 +28,9 @@ MAX_REPORTED_PAIRS = 20
 #: Comparison steps one overlap report may take, about a second of work.  It
 #: counts steps, not time, so the same input gives the same report.
 WORK_BUDGET = 1_000_000
+#: Steps for listing one overlapping pair, besides its text.  A served result is
+#: validated and encoded as well, so its size needs the same limit.
+LISTING_STEPS = 100
 #: Shown wherever a stored value is not a scope this module accepts.
 INVALID_STORED = "the stored write_scope is not a valid scope and reads as no declared scope"
 
@@ -321,8 +325,8 @@ def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str,
 
     Each row has ``id``, ``item_id``, ``actor`` and ``acceptance_contract``
     (the bound Release's, or None without one).  A reservation whose scope is
-    unknown is listed, never treated as overlapping nothing.  Comparing stops
-    after ``WORK_BUDGET`` steps; ``pairs_not_compared`` counts the reservation
+    unknown is listed, never treated as overlapping nothing.  Comparing and
+    listing stop after ``WORK_BUDGET`` steps; ``pairs_not_compared`` counts the reservation
     pairs left, none of which is reported in part.
     """
     compared, unknown = [], []
@@ -352,10 +356,13 @@ def overlap_report(rows: Iterable[Mapping[str, Any]], *, home: str) -> dict[str,
             pairs = _meeting_pairs(scope_of(i), scope_of(j), work)
             if pairs:
                 a, b = compared[i][0], compared[j][0]
+                listed = pairs[:MAX_REPORTED_PAIRS]
+                encoded = json.dumps([a["actor"], b["actor"], listed])
+                work.spend(LISTING_STEPS + len(encoded) // 2)
                 found.append({
                     "reservations": [a, b],
                     "same_item": a["item_id"] == b["item_id"],
-                    "patterns": pairs[:MAX_REPORTED_PAIRS],
+                    "patterns": listed,
                     "pattern_pairs": len(pairs),
                 })
             done += 1
