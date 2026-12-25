@@ -178,6 +178,18 @@ class TestVerdict:
         second = _complete(store, A, again["lease_id"], run, "report-again-1", checks=PASSED)["report"]
         assert _verify(store, _verdict(store, second))["settled"] is True
 
+    @pytest.mark.parametrize("first", ["passed", "failed"])
+    def test_a_later_failed_verdict_cannot_change_a_decided_report(self, store, first):
+        _, _, _, report = _reported(store)
+        arguments = _verdict(store, report)
+        if first == "failed":
+            arguments["checks"][0] = {"name": "tests", "status": "failed"}
+        assert _verify(store, arguments)["verdict"] == first
+        other = _verifier("github:400:0")
+        late = _verdict(store, report, other)
+        late["checks"][0] = {"name": "tests", "status": "failed"}
+        assert _refusal(store, late, other) == "verification-basis-stale"
+
     def test_an_expected_answer_must_match_exactly(self, store):
         _, _, _, report = _reported(store)
         arguments = _verdict(store, report)
@@ -336,6 +348,57 @@ class TestEvidence:
         _evidence(store, A, run, [_claim_about("tests", confirms=False, item_id=other)])
         assert _complete(store, A, lease["lease_id"], run, "report-shared-2",
                          checks=PASSED)["report"]["disposition"] == "awaiting-verification"
+
+    @pytest.mark.parametrize("item_id", ["the item as text", None, "evidence-1"])
+    def test_an_item_id_that_is_no_integer_drops_a_pass_but_never_a_failure(self, store, item_id):
+        (item,) = _items(store)
+        _require(store, item)
+        run = _run(store, A)
+        lease = _claim(store, A, item, run, "claim-odd-1")["lease"]
+        named = {"item_id": str(item) if item_id == "the item as text" else item_id}
+        _evidence(store, A, run, [_claim_about("workers", confirms=False, **named)])
+        _evidence(store, A, run, [_claim_about("workers", **named)])
+        assert _refused(lambda: _complete(
+            store, A, lease["lease_id"], run, "report-odd-1", checks=PASSED,
+        )).code == "evidence-contradicts-report"
+        _evidence(store, A, run, [_claim_about("workers")])
+        assert _complete(store, A, lease["lease_id"], run, "report-odd-2", checks=PASSED)["report"]
+
+    @pytest.mark.parametrize("same_run", [True, False])
+    @pytest.mark.parametrize("named", [True, False])
+    def test_carrying_the_item_over_does_not_hide_a_recorded_failure(self, store, same_run, named):
+        (item,) = _items(store)
+        _require(store, item)
+        run = _run(store, A)
+        _claim(store, A, item, run, "claim-carried-1")
+        about = {"item_id": item} if named else {}
+        _evidence(store, A, run, [_claim_about("workers", confirms=False, **about)])
+        target = pg.create_sprint(store, f"Next {uuid.uuid4().hex}", "Goal", "2026-01-01", "2026-12-31", "active")
+        (copy,) = maintain.carryover(store, pg.get_work_item(store, item)["sprint_id"], target, _m=pg)
+        worker = A if same_run else B
+        later = run if same_run else _run(store, worker)
+        lease = _claim(store, worker, copy["id"], later, "claim-carried-2")["lease"]
+        assert _refused(lambda: _complete(
+            store, worker, lease["lease_id"], later, "report-carried-1", checks=PASSED,
+        )).code == "evidence-contradicts-report"
+        _evidence(store, worker, later, [_claim_about("workers", item_id=copy["id"])])
+        report = _complete(store, worker, lease["lease_id"], later, "report-carried-2", checks=PASSED)["report"]
+        former = _verifier("github:100:0")
+        assert _refusal(store, _verdict(store, report, former), former) == "independent-verifier-required"
+        assert _verify(store, _verdict(store, report))["settled"] is True
+
+    def test_a_denial_that_nobody_clears_ends_with_a_failed_verdict(self, store):
+        item, _, _, report = _reported(store)
+        denier = _verifier("github:400:0")
+        _evidence(store, denier, _run(store, denier), [_claim_about("tests", report["report_id"], False)])
+        assert _refusal(store, _verdict(store, report)) == "evidence-contradicts-report"
+        arguments = _verdict(store, report, cite=False)
+        arguments["checks"][0]["status"] = "failed"
+        assert _verify(store, arguments)["verdict"] == "failed"
+        run = _run(store, A)
+        lease = _claim(store, A, item, run, "claim-denied-1")["lease"]
+        second = _complete(store, A, lease["lease_id"], run, "report-denied-1", checks=PASSED)["report"]
+        assert _verify(store, _verdict(store, second))["settled"] is True
 
     @pytest.mark.parametrize("principal", ["github:300:0", "github:400:0"])
     def test_a_failure_recorded_for_the_report_in_another_run_stops_the_verdict(self, store, principal):

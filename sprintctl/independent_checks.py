@@ -62,15 +62,22 @@ def freeze(cur: Any, repo_id: str, item_id: int, checks: Iterable[str], *, actor
     )
 
 
-def _workers(cur: Any, repo_id: str, item_id: int) -> set[str]:
-    """Everyone who ever held a lease on the item, or on one carried over into it."""
+def _origins(cur: Any, repo_id: str, item_id: int) -> list[int]:
+    """The item and every item that was carried over into it."""
     cur.execute(
         "WITH RECURSIVE origin(id) AS (SELECT %s::bigint UNION "
         "SELECT d.work_item_id FROM work_decision d JOIN origin o ON d.superseded_by_item_id=o.id "
-        "WHERE d.repo_id=%s AND d.kind='supersede') "
-        "SELECT DISTINCT l.principal_id FROM work_lease l JOIN origin o ON l.work_item_id=o.id "
-        "WHERE l.repo_id=%s",
-        (item_id, repo_id, repo_id),
+        "WHERE d.repo_id=%s AND d.kind='supersede') SELECT id FROM origin",
+        (item_id, repo_id),
+    )
+    return [int(row["id"]) for row in cur.fetchall()]
+
+
+def _workers(cur: Any, repo_id: str, item_id: int) -> set[str]:
+    """Everyone who ever held a lease on the item, or on one carried over into it."""
+    cur.execute(
+        "SELECT DISTINCT principal_id FROM work_lease WHERE repo_id=%s AND work_item_id=ANY(%s)",
+        (repo_id, _origins(cur, repo_id, item_id)),
     )
     return {without_epoch(row["principal_id"]) for row in cur.fetchall()}
 
@@ -85,37 +92,42 @@ def _results(rows: Iterable[Mapping[str, Any]], names: set[str], applies: Any) -
 
     A claim's ``subject`` names the check.  ``confirms: false`` and an
     ``effect_failed`` claim are failures, ``confirms: true`` is a pass, and
-    anything else says nothing.  ``rows`` are in chain order within a run.
+    anything else says nothing.  ``applies(detail, failed)`` tells whether the
+    claim is about this work.  ``rows`` are in chain order within a run.
     """
     latest: dict[tuple[str, str], tuple[Any, bool]] = {}
     for row in rows:
         for claim in _claims(row):
             name = claim.get("subject")
-            detail = claim.get("detail")
-            if not isinstance(name, str) or name not in names or not applies(
-                detail if isinstance(detail, Mapping) else {}
-            ):
+            detail = claim.get("detail") if isinstance(claim.get("detail"), Mapping) else {}
+            failed = claim.get("confirms") is False or claim.get("claim_type") == "effect_failed"
+            if not isinstance(name, str) or name not in names or not (failed or claim.get("confirms") is True):
                 continue
-            if claim.get("confirms") is False or claim.get("claim_type") == "effect_failed":
-                latest[name, row["run_id"]] = (row["created_at"], True)
-            elif claim.get("confirms") is True:
-                latest[name, row["run_id"]] = (row["created_at"], False)
+            if applies(detail, failed):
+                latest[name, row["run_id"]] = (row["created_at"], failed)
     return latest
 
 
 def denied_in_work(cur: Any, repo_id: str, item_id: int, names: Iterable[str]) -> list[str]:
     """Checks whose latest result in the runs that held a lease on the item is a failure.
 
-    All of those runs count, whatever lease or run the report comes from: taking
-    a new one must not hide a failure.  A claim that names another item in
-    ``detail.item_id`` is about that item.
+    All of those runs count, whatever lease or run the report comes from, and so
+    do runs on an item carried over into this one: none of these must hide a
+    failure.  A claim that names another item in ``detail.item_id`` is about that
+    item.  An ``item_id`` that is not an integer drops a pass, never a failure.
     """
+    items = _origins(cur, repo_id, item_id)
+
+    def applies(detail: Mapping[str, Any], failed: bool) -> bool:
+        named = detail.get("item_id", item_id)
+        return named in items if type(named) is int else failed
+
     cur.execute(
         "SELECT run_id,claims,created_at FROM evidence_item WHERE repo_id=%s AND run_id IN "
-        "(SELECT run_id FROM work_lease WHERE repo_id=%s AND work_item_id=%s) ORDER BY run_id,chain_seq",
-        (repo_id, repo_id, item_id),
+        "(SELECT run_id FROM work_lease WHERE repo_id=%s AND work_item_id=ANY(%s)) ORDER BY run_id,chain_seq",
+        (repo_id, repo_id, items),
     )
-    results = _results(cur.fetchall(), set(names), lambda detail: detail.get("item_id", item_id) == item_id)
+    results = _results(cur.fetchall(), set(names), applies)
     newest: dict[str, tuple[Any, bool]] = {}
     for (name, _run), result in results.items():
         # At one instant a failure wins.
@@ -124,16 +136,20 @@ def denied_in_work(cur: Any, repo_id: str, item_id: int, names: Iterable[str]) -
 
 
 def denied_for_report(cur: Any, report: Mapping[str, Any], names: Iterable[str]) -> list[str]:
-    """Checks that some run of the workspace last recorded as failed for exactly this report."""
+    """Checks that some run of the workspace last recorded as failed for exactly this report.
+
+    Nothing can name a report before it exists, so older evidence is not read.
+    """
     about = [{"detail": {"report_id": report["report_id"]}}]
     cur.execute(
         "SELECT e.run_id,e.claims,e.created_at FROM evidence_item e "
         "JOIN run r ON r.repo_id=e.repo_id AND r.run_id=e.run_id "
-        "WHERE e.repo_id=%s AND r.workspace_id=%s AND e.claims @> %s::jsonb ORDER BY e.run_id,e.chain_seq",
-        (report["repo_id"], report["workspace_id"], json.dumps(about)),
+        "WHERE e.repo_id=%s AND r.workspace_id=%s AND e.created_at>=%s AND e.claims @> %s::jsonb "
+        "ORDER BY e.run_id,e.chain_seq",
+        (report["repo_id"], report["workspace_id"], report["created_at"], json.dumps(about)),
     )
     results = _results(
-        cur.fetchall(), set(names), lambda detail: detail.get("report_id") == report["report_id"],
+        cur.fetchall(), set(names), lambda detail, _failed: detail.get("report_id") == report["report_id"],
     )
     return sorted({name for (name, _run), (_at, failed) in results.items() if failed})
 

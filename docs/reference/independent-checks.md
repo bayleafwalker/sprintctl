@@ -70,14 +70,18 @@ A recorded failure is a claim about the check with `confirms: false`, or one of
 type `effect_failed`. Two kinds refuse a passing verdict:
 
 - **From the work:** the latest result of the check in all runs that ever held a
-  lease on the item. A new lease or run does not hide it; a later claim with
+  lease on the item, or on an item carried over into it. A new lease, run or
+  carryover does not hide it; a later claim with
   `confirms: true` from any of those runs clears it. The worker's own report is
   refused for this reason too.
 - **About this report:** a claim naming the report in `detail.report_id`, from any
-  run in the workspace. Only a later claim in the same run clears it.
+  run in the workspace. Only a later claim in the same run clears it. If that run
+  cannot or will not clear it, record a `failed` verdict: it needs no evidence, ends
+  the lease and frees the work for a new report, which the old claim does not name.
 
 If one run works on several items, name the item in `detail.item_id` (an
-integer). Without it, a claim counts for every item the run held a lease on.
+integer). Without it, a claim counts for every item the run held a lease on. If
+`item_id` is not an integer, a failure still counts and a pass does not.
 
 A plain `accept`, `done` or the matching outbox command is refused for such an
 item. `reject`, `withdraw`, `supersede` and `revise` still work and do not accept
