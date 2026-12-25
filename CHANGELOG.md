@@ -6,6 +6,7 @@
 - `remote-backfill` reads its source from `SPRINTCTL_SOURCE_URL` if `--source-url` is not given.
 - `remote-backfill --append` adds older history to a repository that already has rows in the destination. `--dry-run` counts it first, `--verify-append` compares it with the source, and `--undo-append` removes it while nothing has changed it. `--export-file` and `--source-file` carry the source where no single place reaches both databases. See `docs/guides/remote-mode.md`.
 - **Fix:** `remote-backfill` left out the claims of a source older than schema 10 without saying so. It now copies them to the claim history, without their tokens, and lists every other source table with rows that are not copied.
+- `work.lease.report-outcome-v2` waits up to 3 seconds for its table locks, not 1. Autovacuum takes the same kind of lock and gives way only after a waiter's `deadlock_timeout`, 1 second by default, so a report failed for as long as autovacuum worked on one of those tables. Nothing was written, and a retry with the same key was safe. If `deadlock_timeout` is set to 3 seconds or more, this can still happen.
 
 ## 0.37.0
 

@@ -277,7 +277,9 @@ def _connections(monkeypatch, tmp_path, fail=()):
         seen.append(url)
         if url in fail:
             raise OSError("unreachable")
-        return pg.PgStore(_Connection(), "r")
+        connection = _Connection()
+        connection.url = url
+        return pg.PgStore(connection, "r")
 
     monkeypatch.setattr(pg, "get_connection", connect)
     return seen
@@ -315,17 +317,17 @@ def test_backfill_reads_the_source_and_asks_before_it_writes_the_destination(tmp
     monkeypatch.setattr(pg, "backfill_repo_row_counts", lambda _conn, _repo: next(counts))
     monkeypatch.setattr(pg, "uncopied_row_counts", lambda _conn, _repo: {})
     monkeypatch.setattr(project_deps, "count_active", lambda _conn, _repo: 0)
-    monkeypatch.setattr(pg, "export_from_postgres", lambda _conn, _repo: [])
+    monkeypatch.setattr(pg, "export_from_postgres", lambda conn, _repo: [conn.url])
 
-    def write(*_args, **_kwargs):
-        written.append(True)
+    def write(store, records, **_kwargs):
+        written.append((records, store.conn.url))
         raise RuntimeError("stop here")
 
     monkeypatch.setattr(pg, "import_ndjson", write)
     refused = runner.invoke(cli, ["remote-backfill", "--repo-id", "r"], input="n\n")
     assert "Proceed?" in refused.output and "Aborted." in refused.output and written == []
     runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes"])
-    assert written == [True]
+    assert written == [(["postgresql://src.invalid/w"], "postgresql://dest.invalid/w")]
     assert seen == ["postgresql://src.invalid/w", "postgresql://dest.invalid/w"] * 2
 
 
