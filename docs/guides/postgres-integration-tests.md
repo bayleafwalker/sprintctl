@@ -170,7 +170,9 @@ separate `scripts/s4-disposable-pg.sh` gate provisions newly created,
 local Unix-socket-only databases and distinct migration/runtime/NOLOGIN
 historical importer roles. It requires explicit PostgreSQL16 binary and test
 Python paths, discards the ambient process environment, and checks the
-complete historical import test file with zero skipped or deselected cases.
+complete historical import test files with zero skipped or deselected cases.
+The second file imports made-up auditctl shards and compares the database with
+Git; [the rehearsal guide](s4-evidence-rehearsal.md) also runs it on real shards.
 Both CI and the release workflow call the same reusable historical import
 workflow; release publication depends on that gate as well as the existing
 tests and gateway admission. No production endpoint or credential belongs
