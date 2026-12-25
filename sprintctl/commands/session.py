@@ -1564,6 +1564,8 @@ def migrate_to_remote_cmd(
 @click.option("--append", "append", is_flag=True, default=False, help="Add the history beside rows the destination already has; a repeat writes nothing")
 @click.option("--verify-append", metavar="IMPORT_ID", default=None, help="Compare every source row with the row an earlier --append stored; writes nothing")
 @click.option("--undo-append", metavar="IMPORT_ID", default=None, help="Delete what an earlier --append added, if nothing has changed it since; reads no source")
+@click.option("--export-file", type=click.Path(dir_okay=False), default=None, help="Write the source rows to a new file and stop; needs no destination. The file holds record contents")
+@click.option("--source-file", type=click.Path(exists=True, dir_okay=False), default=None, help="With --append or --verify-append: read the source from an --export-file file, not a database")
 @click.option("--yes", "skip_confirm", is_flag=True, default=False, help="Skip the confirmation prompt before writing")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit machine-readable summary")
 def remote_backfill_cmd(
@@ -1575,6 +1577,8 @@ def remote_backfill_cmd(
     append,
     verify_append,
     undo_append,
+    export_file,
+    source_file,
     skip_confirm,
     as_json,
 ) -> None:
@@ -1595,38 +1599,48 @@ def remote_backfill_cmd(
     from .. import project_deps as _project_deps  # noqa: PLC0415
 
     modes = [name for name, given in (("--replace", replace), ("--append", append),
-                                      ("--verify-append", verify_append), ("--undo-append", undo_append)) if given]
+                                      ("--verify-append", verify_append), ("--undo-append", undo_append),
+                                      ("--export-file", export_file)) if given]
     if len(modes) > 1:
         raise click.UsageError(f"{' and '.join(modes)} cannot be combined.")
+    if source_file and (source_url or not (append or verify_append)):
+        raise click.UsageError("--source-file goes with --append or --verify-append, and not with --source-url.")
     if undo_append:
         _undo_append(dest_url, repo_id, undo_append, dry_run=dry_run, skip_confirm=skip_confirm, as_json=as_json)
         return
 
-    source_url = source_url or os.environ.get("SPRINTCTL_SOURCE_URL")
-    if not source_url:
-        click.echo("Error: source Postgres URL required. "
-                   + postgres_url_advice("SPRINTCTL_SOURCE_URL", "--source-url"), err=True)
-        sys.exit(1)
+    source_store = None
+    if not source_file:
+        source_url = source_url or os.environ.get("SPRINTCTL_SOURCE_URL")
+        if not source_url:
+            click.echo("Error: source Postgres URL required. "
+                       + postgres_url_advice("SPRINTCTL_SOURCE_URL", "--source-url"), err=True)
+            sys.exit(1)
     dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
-    if not dest_url:
+    if not dest_url and not export_file:
         click.echo("Error: destination Postgres URL required. "
                    + postgres_url_advice("SPRINTCTL_URL", "--url"), err=True)
         sys.exit(1)
 
-    try:
-        source_store = _pg.get_connection(source_url)
-    except Exception as e:
-        click.echo(f"Error: could not connect to the source: {_redacted_postgres_error(e)}", err=True)
-        sys.exit(1)
+    if not source_file:
+        try:
+            source_store = _pg.get_connection(source_url)
+        except Exception as e:
+            click.echo(f"Error: could not connect to the source: {_redacted_postgres_error(e)}", err=True)
+            sys.exit(1)
+    if export_file:
+        _export_source(source_store, repo_id, export_file, as_json=as_json)
+        return
     try:
         dest_store = _pg.get_connection(dest_url)
     except Exception as e:
         click.echo(f"Error: could not connect to destination Postgres: {_redacted_postgres_error(e)}", err=True)
-        source_store.conn.close()
+        if source_store is not None:
+            source_store.conn.close()
         sys.exit(1)
 
     if append or verify_append:
-        _append_or_verify(source_store, dest_store, repo_id, verify_append,
+        _append_or_verify(source_store, source_file, dest_store, repo_id, verify_append,
                           dry_run=dry_run, skip_confirm=skip_confirm, as_json=as_json)
         return
 
@@ -1740,7 +1754,7 @@ def remote_backfill_cmd(
 
 def _echo_not_copied(counts: dict) -> None:
     for table, count in counts.items():
-        click.echo(f"  not copied: {table}: {count} rows")
+        click.echo(f"  not copied: {table}: " + ("not readable" if count is None else f"{count} rows"))
 
 
 def _echo_counts(counts: dict) -> None:
@@ -1786,21 +1800,45 @@ def _undo_append(dest_url, repo_id, import_id, *, dry_run, skip_confirm, as_json
     _echo_counts(result["removed"])
 
 
-def _append_or_verify(source_store, dest_store, repo_id, verify_id, *, dry_run, skip_confirm, as_json) -> None:
+def _export_source(source_store, repo_id, path, *, as_json) -> None:
+    from .. import history_append as _append  # noqa: PLC0415
+    from .. import pg as _pg  # noqa: PLC0415
+
+    try:
+        source = _append.read_source(source_store.conn, repo_id)
+        if not source["records"]:
+            raise _append.HistoryAppendError(f"no rows found for repo_id {repo_id!r} at the source")
+        _append.write_source_file(source, path)
+    except FileExistsError:
+        click.echo(f"Error: {path} exists; it was not changed.", err=True)
+        sys.exit(1)
+    except (ValueError, OSError) as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    except _pg.psycopg.Error as e:
+        click.echo(f"Error: could not read the source: {_redacted_postgres_error(e)}", err=True)
+        sys.exit(1)
+    finally:
+        source_store.conn.close()
+    report = {key: value for key, value in source.items() if key != "records"}
+    if as_json:
+        click.echo(json.dumps(report, indent=2))
+        return
+    click.echo(f"Wrote '{repo_id}' to {path}. The file holds record contents; delete it after the import.")
+    _echo_counts(source["source_counts"])
+    _echo_not_copied(source["not_copied"])
+
+
+def _append_or_verify(source_store, source_file, dest_store, repo_id, verify_id, *, dry_run, skip_confirm, as_json) -> None:
     from .. import history_append as _append  # noqa: PLC0415
     from .. import pg as _pg  # noqa: PLC0415
     from .. import pg_migrations as _migrations  # noqa: PLC0415
 
     dest_store.repo_id = repo_id
     try:
-        # One read-only snapshot, so the rows, their counts and the digest agree.
-        source_store.conn.read_only = True
-        source_store.conn.isolation_level = _pg.psycopg.IsolationLevel.REPEATABLE_READ
-        records = _pg.export_from_postgres(source_store.conn, repo_id)
-        source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
-        not_copied = _pg.uncopied_row_counts(source_store.conn, repo_id)
-        if sum(source_counts.values()) != len(records):
-            raise _append.HistoryAppendError("the rows read from the source do not add up to its row counts")
+        source = (_append.read_source_file(source_file, repo_id) if source_file
+                  else _append.read_source(source_store.conn, repo_id))
+        records, source_counts, not_copied = source["records"], source["source_counts"], source["not_copied"]
         handshake = _migrations.compatibility_handshake(dest_store)
         if not handshake["compatible"]:
             raise _append.HistoryAppendError(
@@ -1817,14 +1855,15 @@ def _append_or_verify(source_store, dest_store, repo_id, verify_id, *, dry_run, 
                         click.echo("Aborted.")
                         return
                 result = _append.append(dest_store, records)
-    except (ValueError, _migrations.RemoteSchemaCompatibilityError) as e:
+    except (ValueError, OSError, _migrations.RemoteSchemaCompatibilityError) as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     except _pg.psycopg.Error as e:
         click.echo(f"Error: failed, nothing was written: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
     finally:
-        source_store.conn.close()
+        if source_store is not None:
+            source_store.conn.close()
         dest_store.conn.close()
 
     differences = result.get("differences", [])
@@ -1844,6 +1883,8 @@ def _append_or_verify(source_store, dest_store, repo_id, verify_id, *, dry_run, 
         click.echo(f"Appended to '{repo_id}' as {result['import_id']}:" if done else f"Dry run: would append to '{repo_id}':")
         _echo_counts(source_counts)
         _echo_not_copied(not_copied)
+        for old, new in result.get("open_items", {}).items():
+            click.echo(f"  open item: old #{old} is now #{new}")
         if not done and not result["can_be_undone"]:
             click.echo("Note: the source has decisions or releases, which are append-only; this could not be undone.")
     if differences:

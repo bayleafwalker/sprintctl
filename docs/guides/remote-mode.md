@@ -154,6 +154,10 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
   or only part of it is there, the command refuses.
 - `not copied` lists the source tables that have rows but are not part of a copy.
   Claims go to the read-only claim history, without their tokens.
+- If no single place reaches both databases, write the source to a file with
+  `--export-file PATH` and pass it as `--source-file PATH` to the append and the
+  check. The file holds record contents, without claim tokens. It is readable
+  only by its owner; keep it out of version control and delete it afterwards.
 - The check compares by UUID and content. It also names appended rows that were
   changed on purpose afterwards, so run it directly after the append.
 - The undo deletes only what the append added. It refuses if an appended sprint

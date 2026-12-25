@@ -339,6 +339,7 @@ def test_a_misplaced_source_url_is_sent_to_the_right_place():
 
 @pytest.mark.parametrize("args", [
     ["--append", "--replace"], ["--append", "--undo-append", "x"], ["--verify-append", "x", "--undo-append", "x"],
+    ["--append", "--export-file", "x"],
 ])
 def test_backfill_modes_exclude_each_other(tmp_path, monkeypatch, runner, args):
     seen = _connections(monkeypatch, tmp_path)
@@ -370,3 +371,13 @@ def test_history_events_cannot_be_written_as_notes():
 
     for kind in (contracts.ITEM_APPENDED_EVENT_TYPE, contracts.HISTORY_APPENDED_EVENT_TYPE):
         assert contracts.is_archive_only_event_type(kind)
+
+
+def test_a_source_file_goes_only_with_an_append_or_its_check(tmp_path, monkeypatch, runner):
+    seen = _connections(monkeypatch, tmp_path)
+    (tmp_path / "f.json").write_text("{}")
+    base = ["remote-backfill", "--repo-id", "r", "--source-file", "f.json"]
+    for args in ([], ["--replace"], ["--append", "--source-url", _OPTION_URL]):
+        result = runner.invoke(cli, [*base, *args])
+        assert result.exit_code == 2 and "--source-file goes with" in result.output
+    assert seen == []

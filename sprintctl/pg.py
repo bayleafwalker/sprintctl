@@ -5902,24 +5902,29 @@ def _unarchived_claims(conn: Any, repo_id: str) -> list[dict]:
         return [dict(row) for row in cur.fetchall()]
 
 
-def uncopied_row_counts(conn: Any, repo_id: str) -> dict[str, int]:
+def uncopied_row_counts(conn: Any, repo_id: str) -> dict[str, int | None]:
     """Rows a repository copy leaves behind, per table, so that none is dropped silently.
 
     A table without ``repo_id`` belongs to no repository; its whole count is
-    given. Empty tables are left out.
+    given. ``None`` marks a table this role may not read. Empty tables are left
+    out. The catalog is read directly: ``information_schema`` hides such tables.
     """
-    counts: dict[str, int] = {}
+    counts: dict[str, int | None] = {}
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT t.table_name, EXISTS (SELECT 1 FROM information_schema.columns c "
-            "WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name "
-            "AND c.column_name = 'repo_id') AS scoped FROM information_schema.tables t "
-            "WHERE t.table_schema = current_schema() AND t.table_type = 'BASE TABLE' "
-            "ORDER BY t.table_name"
+            "SELECT c.relname::text AS name, has_table_privilege(c.oid, 'SELECT') AS readable, "
+            "EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'repo_id' "
+            "AND NOT a.attisdropped) AS scoped FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition "
+            "ORDER BY c.relname"
         )
         for table in cur.fetchall():
-            name = table["table_name"]
+            name = table["name"]
             if name in _EXPORT_TABLES or name in ("claim", "schema_version"):
+                continue
+            if not table["readable"]:
+                counts[name] = None
                 continue
             where, params = (" WHERE repo_id = %s", (repo_id,)) if table["scoped"] else ("", ())
             cur.execute(f'SELECT count(*) AS n FROM "{name}"{where}', params)  # noqa: S608

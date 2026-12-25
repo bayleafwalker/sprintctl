@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import date, datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ from uuid import UUID, uuid4
 from . import contracts, pg
 
 ACTOR = "remote-backfill"
+SOURCE_FORMAT = "sprintctl-repository-history/v1"
 # These reject a DELETE, so an append that wrote one cannot be undone.
 _APPEND_ONLY = ("work_release", "release_commit", "work_decision", "work_legacy_evidence")
 
@@ -47,6 +49,40 @@ def _plain(value: Any) -> Any:
 def _digest(value: Any) -> str:
     encoded = json.dumps(_plain(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def read_source(conn: Any, repo_id: str) -> dict:
+    """One repository's rows from one read-only snapshot, with what a copy leaves out."""
+    conn.read_only = True
+    conn.isolation_level = pg.psycopg.IsolationLevel.REPEATABLE_READ
+    records = pg.export_from_postgres(conn, repo_id)
+    counts = pg.backfill_repo_row_counts(conn, repo_id)
+    if sum(counts.values()) != len(records):
+        raise HistoryAppendError("the rows read from the source do not add up to its row counts")
+    return {"format": SOURCE_FORMAT, "repo_id": repo_id, "source_counts": counts,
+            "not_copied": pg.uncopied_row_counts(conn, repo_id),
+            "source_digest": _digest(records), "records": records}
+
+
+def write_source_file(source: dict, path: str) -> None:
+    """Store a source where its database cannot be reached. The file holds record contents."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as out:
+        json.dump(_plain(source), out, ensure_ascii=False)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def read_source_file(path: str, repo_id: str) -> dict:
+    with open(path, encoding="utf-8") as stream:
+        source = json.load(stream)
+    if not isinstance(source, dict) or source.get("format") != SOURCE_FORMAT:
+        raise HistoryAppendError("the source file is not one that remote-backfill --export-file wrote")
+    if source["repo_id"] != repo_id:
+        raise HistoryAppendError(f"the source file holds {source['repo_id']!r}, not {repo_id!r}")
+    if _digest(source["records"]) != source["source_digest"]:
+        raise HistoryAppendError("the source file is damaged: its content digest differs")
+    return source
 
 
 def _uuids(records: list[dict]) -> dict[str, list[str]]:
@@ -135,6 +171,12 @@ def _source(store: Any, records: list[dict]) -> tuple[list[dict], str]:
     if not any(record["table"] == "sprint" for record in records):
         raise HistoryAppendError(f"no sprints found for repo_id {store.repo_id!r} at the source")
     _check_references(records)
+    for record in records:  # so that a dry run also finds a row that cannot be stored
+        old_id = record["data"].get("id")
+        try:
+            pg._prepare_import_row(record["table"], store.repo_id, record["data"], source_event_id=old_id)
+        except ValueError as exc:
+            raise HistoryAppendError(f"{record['table']} {old_id} cannot be stored: {exc}") from exc
     return records, _digest(records)
 
 
@@ -152,6 +194,7 @@ def plan(store: Any, records: list[dict]) -> dict:
         "import_id": None if receipt is None else receipt["payload"]["import_id"],
         "source_digest": source_digest,
         "can_be_undone": not held,
+        "open_items": {} if receipt is None else _open_items(records, _maps(receipt)),
     }
 
 
@@ -179,7 +222,8 @@ def append(store: Any, records: list[dict]) -> dict:
             if receipt is not None:
                 conn.rollback()
                 return {"state": "already-appended", "import_id": receipt["payload"]["import_id"],
-                        "receipt_event_id": receipt["id"], "appended": {}}
+                        "receipt_event_id": receipt["id"], "appended": {},
+                        "open_items": _open_items(records, _maps(receipt))}
             _check_sequences(cur)
 
             id_maps: dict[str, dict[int, int]] = {table: {} for table in pg._EXPORT_TABLES}
@@ -225,7 +269,15 @@ def append(store: Any, records: list[dict]) -> dict:
         conn.rollback()
         raise
     return {"state": "appended", "import_id": import_id, "receipt_event_id": receipt_id,
-            "appended": counts, "origin_events": origin_events}
+            "appended": counts, "origin_events": origin_events, "open_items": _open_items(records, id_maps)}
+
+
+def _open_items(records: list[dict], id_maps: dict[str, dict[int, int]]) -> dict[str, int]:
+    """Old and new id of every item that comes back as open work."""
+    return {
+        str(record["data"]["id"]): id_maps["work_item"][int(record["data"]["id"])]
+        for record in records if record["table"] == "work_item" and record["data"]["status"] != "done"
+    }
 
 
 def _add_event(cur: Any, repo_id: str, sprint_id: int, item_id: int | None, kind: str, payload: dict) -> int:
@@ -268,11 +320,15 @@ def _compare(cur: Any, repo_id: str, records: list[dict], id_maps: dict) -> list
         if not rows:
             continue
         key = "event_id" if table == "work_legacy_evidence" else "id"
-        cur.execute(f"SELECT * FROM {table} WHERE repo_id = %s", (repo_id,))  # noqa: S608
+        ids = id_maps["event" if key == "event_id" else table]
+        cur.execute(
+            f"SELECT * FROM {table} WHERE repo_id = %s AND {key} = ANY(%s)",  # noqa: S608
+            (repo_id, list(ids.values())),
+        )
         stored = {row[key]: row for row in cur.fetchall()}
         for record in rows:
             old_id = int(record["data"][key])
-            new_id = id_maps["event" if key == "event_id" else table].get(old_id)
+            new_id = ids.get(old_id)
             data = _remapped(record, id_maps)
             data[key] = new_id
             expected = pg._prepare_import_row(
@@ -382,7 +438,8 @@ def _outside_references(cur: Any, repo_id: str, id_maps: dict) -> dict[str, int]
         "JOIN pg_class ch ON ch.oid = c.conrelid "
         "WHERE c.contype = 'f' AND c.confrelid = ANY(ARRAY(SELECT to_regclass(t)::oid FROM unnest(%s::text[]) t)) "
         "AND ch.relname <> ALL(%s)",
-        (list(pg._EXPORT_TABLES), list(pg._EXPORT_TABLES)),
+        # An undo has already been refused if the append wrote to an append-only table.
+        ([table for table in pg._EXPORT_TABLES if table not in _APPEND_ONLY], list(pg._EXPORT_TABLES)),
     )
     found: dict[str, int] = {}
     for link in cur.fetchall():
