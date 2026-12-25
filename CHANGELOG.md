@@ -4,6 +4,7 @@
 
 - `remote-schema`, `migrate-to-remote` and `remote-backfill` recommend `SPRINTCTL_URL` over `--url`, in their help and when no URL is given: a password in an argument shows in the process list. `--url` still works.
 - `remote-backfill` reads its source from `SPRINTCTL_SOURCE_URL` if `--source-url` is not given.
+- `work.lease.report-outcome-v2` waits up to 3 seconds for its table locks, not 1. Autovacuum takes the same kind of lock and gives way only after a waiter's `deadlock_timeout`, 1 second by default, so a report failed for as long as autovacuum worked on one of those tables. Nothing was written, and a retry with the same key was safe. If `deadlock_timeout` is set to 3 seconds or more, this can still happen.
 
 ## 0.37.0
 

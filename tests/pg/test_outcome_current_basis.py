@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 
 import jsonschema
@@ -51,6 +52,24 @@ def setup(store):
 def invoke(store, body, context=A):
     jsonschema.validate(body, _CONTRACTS[OP].input_schema)
     return _invoke(store, OP, body, context)
+
+
+def test_a_report_waits_longer_than_autovacuum_takes_to_give_way(store):
+    """Autovacuum leaves after a waiter's deadlock_timeout; another session stands in for it here."""
+    _, body = setup(store)
+    store.conn.commit()
+    with store.connection_factory() as other, other.cursor() as cur:
+        cur.execute("SELECT setting::int AS ms FROM pg_settings WHERE name='deadlock_timeout'")
+        wait = cur.fetchone()["ms"] / 1000 + 0.5
+        cur.execute("LOCK TABLE ref IN SHARE UPDATE EXCLUSIVE MODE")
+        release = threading.Timer(wait, other.rollback)
+        release.start()
+        started = time.monotonic()
+        try:
+            assert invoke(store, body)["settled"] is True
+        finally:
+            release.join()
+        assert time.monotonic() - started >= wait
 
 
 def test_exact_replay_after_own_decision_and_current_principal(store):
