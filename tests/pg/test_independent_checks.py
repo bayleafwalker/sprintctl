@@ -112,6 +112,11 @@ def _verify(store, arguments, context=None):
         context.idempotency_key = None
 
 
+def _key(prefix):
+    """An idempotency key of its own for each parametrized case: they share one store."""
+    return f"{prefix}-{uuid.uuid4().hex}"
+
+
 def _state(store, item):
     return {key: value for key, value in _read(store, item).items() if key != "evaluated_at"}
 
@@ -354,15 +359,15 @@ class TestEvidence:
         (item,) = _items(store)
         _require(store, item)
         run = _run(store, A)
-        lease = _claim(store, A, item, run, "claim-odd-1")["lease"]
+        lease = _claim(store, A, item, run, _key("claim-odd-1"))["lease"]
         named = {"item_id": str(item) if item_id == "the item as text" else item_id}
         _evidence(store, A, run, [_claim_about("workers", confirms=False, **named)])
         _evidence(store, A, run, [_claim_about("workers", **named)])
         assert _refused(lambda: _complete(
-            store, A, lease["lease_id"], run, "report-odd-1", checks=PASSED,
+            store, A, lease["lease_id"], run, _key("report-odd-1"), checks=PASSED,
         )).code == "evidence-contradicts-report"
         _evidence(store, A, run, [_claim_about("workers")])
-        assert _complete(store, A, lease["lease_id"], run, "report-odd-2", checks=PASSED)["report"]
+        assert _complete(store, A, lease["lease_id"], run, _key("report-odd-2"), checks=PASSED)["report"]
 
     @pytest.mark.parametrize("same_run", [True, False])
     @pytest.mark.parametrize("named", [True, False])
@@ -370,19 +375,19 @@ class TestEvidence:
         (item,) = _items(store)
         _require(store, item)
         run = _run(store, A)
-        _claim(store, A, item, run, "claim-carried-1")
+        _claim(store, A, item, run, _key("claim-carried-1"))
         about = {"item_id": item} if named else {}
         _evidence(store, A, run, [_claim_about("workers", confirms=False, **about)])
         target = pg.create_sprint(store, f"Next {uuid.uuid4().hex}", "Goal", "2026-01-01", "2026-12-31", "active")
         (copy,) = maintain.carryover(store, pg.get_work_item(store, item)["sprint_id"], target, _m=pg)
         worker = A if same_run else B
         later = run if same_run else _run(store, worker)
-        lease = _claim(store, worker, copy["id"], later, "claim-carried-2")["lease"]
+        lease = _claim(store, worker, copy["id"], later, _key("claim-carried-2"))["lease"]
         assert _refused(lambda: _complete(
-            store, worker, lease["lease_id"], later, "report-carried-1", checks=PASSED,
+            store, worker, lease["lease_id"], later, _key("report-carried-1"), checks=PASSED,
         )).code == "evidence-contradicts-report"
         _evidence(store, worker, later, [_claim_about("workers", item_id=copy["id"])])
-        report = _complete(store, worker, lease["lease_id"], later, "report-carried-2", checks=PASSED)["report"]
+        report = _complete(store, worker, lease["lease_id"], later, _key("report-carried-2"), checks=PASSED)["report"]
         former = _verifier("github:100:0")
         assert _refusal(store, _verdict(store, report, former), former) == "independent-verifier-required"
         assert _verify(store, _verdict(store, report))["settled"] is True
