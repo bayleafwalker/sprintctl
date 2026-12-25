@@ -19,7 +19,8 @@ mkdir -m700 "$root/sock"
 trap '"$pg_bin/pg_ctl" -D "$root/data" -m fast stop >/dev/null; rm -rf "$root"' EXIT
 env -i PATH="$PATH" HOME="$root" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
   SPRINTCTL_S4_DISPOSABLE_ROOT="$root" SPRINTCTL_S4_PG_BIN="$pg_bin" PYTHONPATH="$PWD" \
-  "$test_python" -m pytest -q tests/test_historical_import_pg.py "$@" | tee "$root/pytest.log"
+  ${SPRINTCTL_S4_REHEARSAL_INPUT:+SPRINTCTL_S4_REHEARSAL_INPUT="$SPRINTCTL_S4_REHEARSAL_INPUT"} \
+  "$test_python" -m pytest -q tests/test_historical_import_pg.py tests/test_s4_shard_rehearsal_pg.py "$@" | tee "$root/pytest.log"
 if ! grep -Eq '\b[1-9][0-9]* passed\b' "$root/pytest.log" \
    || grep -Eq '\b[0-9]+ (skipped|deselected)\b' "$root/pytest.log"; then
   echo "historical-import: expected passing complete owner suite with zero skips or deselections" >&2
