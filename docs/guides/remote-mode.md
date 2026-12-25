@@ -131,6 +131,36 @@ then an argument of `env`. The same holds for `sudo` and other programs that
 take `NAME=value` arguments. A password typed on the command line also ends up
 in the shell history.
 
+### Add older history to a repository that is in use
+
+`remote-backfill` copies a repository into a database that has none of its rows.
+If the repository moved without its history and has been used since, add
+`--append`. Back up the destination first. Set `SPRINTCTL_SOURCE_URL` and
+`SPRINTCTL_URL` as above, then:
+
+```bash
+sprintctl remote-backfill --repo-id NAME --append --dry-run   # counts per kind, writes nothing
+sprintctl remote-backfill --repo-id NAME --append --yes       # prints the import id
+sprintctl remote-backfill --repo-id NAME --verify-append IMPORT_ID
+sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way back
+```
+
+- Rows get new ids and keep their dates. Sprints and items keep their UUIDs. An
+  event on each item gives its old number; text that mentions an old number is
+  not rewritten.
+- The append is one transaction and compares every stored row with its source
+  before it commits. Other sessions can keep working.
+- A repeat with the same source writes nothing. If the source has changed since,
+  or only part of it is there, the command refuses.
+- `not copied` lists the source tables that have rows but are not part of a copy.
+  Claims go to the read-only claim history, without their tokens.
+- The check compares by UUID and content. It also names appended rows that were
+  changed on purpose afterwards, so run it directly after the append.
+- The undo deletes only what the append added. It refuses if an appended sprint
+  or item has changed, or anything was added to one; close unwanted items with a
+  reason instead. It also refuses if the append brought decisions or releases,
+  which are append-only; `--dry-run` says so beforehand.
+
 Treat these as explicitly authorized operational procedures. They are not a
 supported way to resume work, read work state, or mutate shared sprint state.
 `db recover-from-remote` is read-only against PostgreSQL and writes a new local

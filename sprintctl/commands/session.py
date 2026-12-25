@@ -1561,6 +1561,9 @@ def migrate_to_remote_cmd(
 @click.option("--repo-id", "repo_id", required=True, help="Repository to copy (must be explicit -- this command is not run from inside a repo checkout)")
 @click.option("--dry-run", is_flag=True, default=False, help="Report source/destination row counts without writing")
 @click.option("--replace", is_flag=True, default=False, help="Delete existing destination rows for repo_id before import")
+@click.option("--append", "append", is_flag=True, default=False, help="Add the history beside rows the destination already has; a repeat writes nothing")
+@click.option("--verify-append", metavar="IMPORT_ID", default=None, help="Compare every source row with the row an earlier --append stored; writes nothing")
+@click.option("--undo-append", metavar="IMPORT_ID", default=None, help="Delete what an earlier --append added, if nothing has changed it since; reads no source")
 @click.option("--yes", "skip_confirm", is_flag=True, default=False, help="Skip the confirmation prompt before writing")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit machine-readable summary")
 def remote_backfill_cmd(
@@ -1569,6 +1572,9 @@ def remote_backfill_cmd(
     repo_id,
     dry_run,
     replace,
+    append,
+    verify_append,
+    undo_append,
     skip_confirm,
     as_json,
 ) -> None:
@@ -1581,9 +1587,20 @@ def remote_backfill_cmd(
     (or this repo's own later served-mode) rows. This is the same
     ``import_ndjson(remap_ids=True)`` path ``migrate-to-remote`` uses for
     exactly this reason when importing into a shared database.
+
+    With --append the destination may hold rows of the repository and be in
+    use. Dates and UUIDs are kept, and each item records its old number.
     """
     from .. import pg as _pg  # noqa: PLC0415
     from .. import project_deps as _project_deps  # noqa: PLC0415
+
+    modes = [name for name, given in (("--replace", replace), ("--append", append),
+                                      ("--verify-append", verify_append), ("--undo-append", undo_append)) if given]
+    if len(modes) > 1:
+        raise click.UsageError(f"{' and '.join(modes)} cannot be combined.")
+    if undo_append:
+        _undo_append(dest_url, repo_id, undo_append, dry_run=dry_run, skip_confirm=skip_confirm, as_json=as_json)
+        return
 
     source_url = source_url or os.environ.get("SPRINTCTL_SOURCE_URL")
     if not source_url:
@@ -1608,7 +1625,13 @@ def remote_backfill_cmd(
         source_store.conn.close()
         sys.exit(1)
 
+    if append or verify_append:
+        _append_or_verify(source_store, dest_store, repo_id, verify_append,
+                          dry_run=dry_run, skip_confirm=skip_confirm, as_json=as_json)
+        return
+
     source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+    not_copied = _pg.uncopied_row_counts(source_store.conn, repo_id)
     omitted = _project_deps.count_active(source_store.conn, repo_id)
     if sum(source_counts.values()) == 0:
         click.echo(f"Error: no rows found for repo_id '{repo_id}' at the source.", err=True)
@@ -1629,6 +1652,7 @@ def remote_backfill_cmd(
                 "source_counts": source_counts,
                 "existing_destination_counts": existing_dest_counts,
                 "omitted_project_dependencies": omitted,
+                "not_copied": not_copied,
             }, indent=2))
         else:
             click.echo(f"Dry run for repo '{repo_id}'")
@@ -1636,10 +1660,11 @@ def remote_backfill_cmd(
                 click.echo(f"  {table}: {count} rows")
             if omitted:
                 click.echo(f"  {_project_deps.omission_note(omitted)}")
+            _echo_not_copied(not_copied)
             if existing_total > 0:
                 click.echo(
                     f"Note: destination already has {existing_total} row(s) "
-                    "for this repo_id; a real run would require --replace."
+                    "for this repo_id; a real run would require --append or --replace."
                 )
         source_store.conn.close()
         dest_store.conn.close()
@@ -1648,7 +1673,7 @@ def remote_backfill_cmd(
     if existing_total > 0 and not replace:
         click.echo(
             f"Error: destination already has data for repo_id '{repo_id}' "
-            f"({existing_total} rows). Use --replace to re-import intentionally.",
+            f"({existing_total} rows). Use --append to add the history beside it, or --replace to re-import intentionally.",
             err=True,
         )
         source_store.conn.close()
@@ -1698,6 +1723,7 @@ def remote_backfill_cmd(
             "parity": parity,
             "parity_ok": all_match,
             "omitted_project_dependencies": omitted,
+            "not_copied": not_copied,
         }, indent=2))
     else:
         click.echo(f"Backfilled repo '{repo_id}'.")
@@ -1706,9 +1732,123 @@ def remote_backfill_cmd(
             click.echo(f"  {table}: source={v['source']} destination={v['destination']} [{mark}]")
         if omitted:
             click.echo(f"  {_project_deps.omission_note(omitted)}")
+        _echo_not_copied(not_copied)
         if not all_match:
             click.echo("Error: row count parity check failed after import.", err=True)
             sys.exit(1)
+
+
+def _echo_not_copied(counts: dict) -> None:
+    for table, count in counts.items():
+        click.echo(f"  not copied: {table}: {count} rows")
+
+
+def _echo_counts(counts: dict) -> None:
+    for table, count in counts.items():
+        if count:
+            click.echo(f"  {table}: {count} rows")
+
+
+def _undo_append(dest_url, repo_id, import_id, *, dry_run, skip_confirm, as_json) -> None:
+    from .. import history_append as _append  # noqa: PLC0415
+    from .. import pg as _pg  # noqa: PLC0415
+
+    dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
+    if not dest_url:
+        click.echo("Error: destination Postgres URL required. "
+                   + postgres_url_advice("SPRINTCTL_URL", "--url"), err=True)
+        sys.exit(1)
+    try:
+        store = _pg.get_connection(dest_url)
+    except Exception as e:
+        click.echo(f"Error: could not connect to destination Postgres: {_redacted_postgres_error(e)}", err=True)
+        sys.exit(1)
+    store.repo_id = repo_id
+    try:
+        if not dry_run and not skip_confirm and not click.confirm(
+            f"Delete the history that append {import_id} added to '{repo_id}'?"
+        ):
+            click.echo("Aborted.")
+            return
+        result = _append.undo(store, import_id, dry_run=dry_run)
+    except _append.HistoryAppendError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    except _pg.psycopg.Error as e:
+        click.echo(f"Error: undo failed, nothing was deleted: {_redacted_postgres_error(e)}", err=True)
+        sys.exit(1)
+    finally:
+        store.conn.close()
+    if as_json:
+        click.echo(json.dumps({"repo_id": repo_id, **result}, indent=2))
+        return
+    click.echo(f"{'Would delete' if dry_run else 'Deleted'} what append {import_id} added to '{repo_id}':")
+    _echo_counts(result["removed"])
+
+
+def _append_or_verify(source_store, dest_store, repo_id, verify_id, *, dry_run, skip_confirm, as_json) -> None:
+    from .. import history_append as _append  # noqa: PLC0415
+    from .. import pg as _pg  # noqa: PLC0415
+    from .. import pg_migrations as _migrations  # noqa: PLC0415
+
+    dest_store.repo_id = repo_id
+    try:
+        # One read-only snapshot, so the rows, their counts and the digest agree.
+        source_store.conn.read_only = True
+        source_store.conn.isolation_level = _pg.psycopg.IsolationLevel.REPEATABLE_READ
+        records = _pg.export_from_postgres(source_store.conn, repo_id)
+        source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+        not_copied = _pg.uncopied_row_counts(source_store.conn, repo_id)
+        if sum(source_counts.values()) != len(records):
+            raise _append.HistoryAppendError("the rows read from the source do not add up to its row counts")
+        handshake = _migrations.compatibility_handshake(dest_store)
+        if not handshake["compatible"]:
+            raise _append.HistoryAppendError(
+                "this version does not support the destination's schema; run 'sprintctl remote-schema check'")
+        dest_store.conn.rollback()
+        if verify_id:
+            result = _append.verify(dest_store, records, verify_id)
+        else:
+            result = _append.plan(dest_store, records)
+            if not dry_run and result["state"] == "ready":
+                if not skip_confirm:
+                    click.echo(f"About to append {len(records)} rows to '{repo_id}'.")
+                    if not click.confirm("Proceed?"):
+                        click.echo("Aborted.")
+                        return
+                result = _append.append(dest_store, records)
+    except (ValueError, _migrations.RemoteSchemaCompatibilityError) as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    except _pg.psycopg.Error as e:
+        click.echo(f"Error: failed, nothing was written: {_redacted_postgres_error(e)}", err=True)
+        sys.exit(1)
+    finally:
+        source_store.conn.close()
+        dest_store.conn.close()
+
+    differences = result.get("differences", [])
+    if as_json:
+        click.echo(json.dumps({"repo_id": repo_id, "dry_run": dry_run, "source_counts": source_counts,
+                               "not_copied": not_copied, **result}, indent=2))
+    elif verify_id:
+        click.echo(f"Compared '{repo_id}' with append {verify_id}: "
+                   f"{result['matched']} of {sum(result['checked'].values())} rows match.")
+        for row in differences:
+            columns = f": {', '.join(row['columns'])}" if row.get("columns") else ""
+            click.echo(f"  {row['table']} {row['source_id']} -> {row['id']}: {row['problem']}{columns}")
+    elif result["state"] == "already-appended":
+        click.echo(f"Already appended to '{repo_id}' as {result['import_id']}; nothing was written.")
+    else:
+        done = result["state"] == "appended"
+        click.echo(f"Appended to '{repo_id}' as {result['import_id']}:" if done else f"Dry run: would append to '{repo_id}':")
+        _echo_counts(source_counts)
+        _echo_not_copied(not_copied)
+        if not done and not result["can_be_undone"]:
+            click.echo("Note: the source has decisions or releases, which are append-only; this could not be undone.")
+    if differences:
+        sys.exit(1)
+
 
 _RUNTIME: dict[str, object] = {}
 __runtime_source: dict[str, object] | None = None

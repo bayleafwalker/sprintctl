@@ -4,6 +4,8 @@
 
 - `remote-schema`, `migrate-to-remote` and `remote-backfill` recommend `SPRINTCTL_URL` over `--url`, in their help and when no URL is given: a password in an argument shows in the process list. `--url` still works.
 - `remote-backfill` reads its source from `SPRINTCTL_SOURCE_URL` if `--source-url` is not given.
+- `remote-backfill --append` adds older history to a repository that already has rows in the destination. `--dry-run` counts it first, `--verify-append` compares it with the source, and `--undo-append` removes it while nothing has changed it. See `docs/guides/remote-mode.md`.
+- **Fix:** `remote-backfill` left out the claims of a source older than schema 10 without saying so. It now copies them to the claim history, without their tokens, and lists every other source table with rows that are not copied.
 
 ## 0.37.0
 
