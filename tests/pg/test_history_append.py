@@ -285,20 +285,10 @@ def test_an_export_file_stands_in_for_the_source(world, tmp_path):
 
 
 def test_a_source_table_that_cannot_be_read_is_named(current):
-    """A role without the right does not see the table in information_schema at all."""
-    role = f"reader_{uuid.uuid4().hex[:8]}"
-    conn = current.source_conn
-    try:
-        conn.execute(f"CREATE ROLE {role}")
-    except psycopg.errors.InsufficientPrivilege:
-        conn.rollback()
-        pytest.skip("the test role may not create roles")
-    conn.execute(f'GRANT USAGE ON SCHEMA "{current.source}" TO {role}')
-    conn.execute(f'GRANT SELECT ON ALL TABLES IN SCHEMA "{current.source}" TO {role}')
-    conn.execute("CREATE TABLE locked_away (repo_id text)")
-    conn.execute(f"SET LOCAL ROLE {role}")
-    assert pg.uncopied_row_counts(conn, REPO) == {"ingest_repo_cursor": 1, "locked_away": None}
-    conn.rollback()
+    current.source_conn.execute("CREATE TABLE locked_away (repo_id text)")
+    current.source_conn.execute("REVOKE SELECT ON locked_away FROM CURRENT_USER")
+    current.source_conn.commit()
+    assert current.run("--append", "--dry-run")["not_copied"] == {"ingest_repo_cursor": 1, "locked_away": None}
 
 
 def test_undo_still_works_after_a_migration(schemas):
