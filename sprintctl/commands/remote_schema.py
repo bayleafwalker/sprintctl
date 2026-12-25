@@ -27,7 +27,7 @@ def _remote_schema_store(pg_url: str | None):
     url = pg_url or os.environ.get("SPRINTCTL_URL")
     if not url:
         raise click.ClickException(
-            "Postgres URL required. Pass --url or set SPRINTCTL_URL."
+            "Postgres URL required. " + cli_support.postgres_url_advice("SPRINTCTL_URL", "--url")
         )
     try:
         return _pg.get_connection(url)
@@ -47,7 +47,7 @@ def _historical_storage_text(handshake) -> str:
 
 
 @remote_schema.command("check")
-@click.option("--url", "pg_url", default=None, help="Postgres URL (default: $SPRINTCTL_URL)")
+@click.option("--url", "pg_url", default=None, help="Postgres URL (default: $SPRINTCTL_URL). " + cli_support.URL_ARGUMENT_WARNING)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the compatibility handshake as JSON")
 def remote_schema_check_cmd(pg_url: str | None, as_json: bool) -> None:
     """Read the work API/schema handshake without attempting DDL."""
@@ -74,7 +74,7 @@ def remote_schema_check_cmd(pg_url: str | None, as_json: bool) -> None:
 
 
 @remote_schema.command("migrate")
-@click.option("--url", "pg_url", default=None, help="Migration-role Postgres URL (default: $SPRINTCTL_URL)")
+@click.option("--url", "pg_url", default=None, help="Migration-role Postgres URL (default: $SPRINTCTL_URL). " + cli_support.URL_ARGUMENT_WARNING)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the migration result as JSON")
 @click.option("--target-version", type=int, default=None, help="Stage an older supported schema version (35 or later) instead of the latest")
 def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool, target_version: int | None) -> None:
@@ -105,7 +105,7 @@ def remote_schema_migrate_cmd(pg_url: str | None, as_json: bool, target_version:
 
 
 @remote_schema.command("stage-maintenance-bridge")
-@click.option("--url", "pg_url", default=None, help="Migration-role Postgres URL (default: $SPRINTCTL_URL)")
+@click.option("--url", "pg_url", default=None, help="Migration-role Postgres URL (default: $SPRINTCTL_URL). " + cli_support.URL_ARGUMENT_WARNING)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit the staging result as JSON")
 def remote_schema_stage_maintenance_bridge_cmd(pg_url: str | None, as_json: bool) -> None:
     """Pre-provision complete maintenance storage on an exact v5 ledger."""

@@ -94,7 +94,7 @@ because no operation satisfies both.
 Do not combine this with effect proposals yet. The published results of
 `work.effect.export-proposal-v2` to `-v4` and `work.effect.basis-v1` and `-v2`
 cannot carry this profile, so they refuse such a Release
-(`proposal-export-unsupported-contract`, `effect-basis-invalid`), as 0.36.0 did.
+(`proposal-export-unsupported-contract`, `effect-basis-invalid`).
 
 ## What this proves
 

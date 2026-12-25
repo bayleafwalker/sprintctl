@@ -8,6 +8,15 @@ from . import connection_errors as _connection_errors
 from . import reservation as _reservation
 
 
+#: Help text of every option that takes a connection string.
+URL_ARGUMENT_WARNING = "Prefer the variable: an argument, with its password, shows in the process list."
+
+
+def postgres_url_advice(variable: str, option: str) -> str:
+    """How to supply a connection string, safest way first."""
+    return f"Set {variable}, or pass {option} (its password then shows in the process list)."
+
+
 def _redacted_postgres_error(exc: Exception) -> str:
     """Return a connection error without exposing PostgreSQL credentials."""
     return _connection_errors.describe(exc)

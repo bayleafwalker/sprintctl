@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `remote-schema`, `migrate-to-remote` and `remote-backfill` recommend `SPRINTCTL_URL` over `--url`, in their help and when no URL is given: a password in an argument shows in the process list. `--url` still works.
+- `remote-backfill` reads its source from `SPRINTCTL_SOURCE_URL` if `--source-url` is not given.
+
 ## 0.37.0
 
 **Upgrade.** There is no migration: PostgreSQL stays at schema 38 (32 to 38 accepted) and SQLite at 26.
