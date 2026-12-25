@@ -244,6 +244,19 @@ def test_the_size_of_a_report_is_limited_too(scope, actor):
     assert len(json.dumps(report)) < 3_000_000
 
 
+def test_a_shared_scope_is_read_once(monkeypatch):
+    calls, real = [], write_scope.declared
+    monkeypatch.setattr(write_scope, "declared", lambda contract: calls.append(contract) or real(contract))
+    rows = _rows([["src"], ["src"], ["docs"], ["src"]])
+    rows += [{**rows[0], "id": 90 + n, "acceptance_contract": contract}
+             for n, contract in enumerate([{}, {"write_scope": None}, {"write_scope": ""}, {}])]
+    report = write_scope.overlap_report(rows, home="h")
+    assert len(calls) == 5
+    assert report["reservations_compared"] == 4 and len(report["overlaps"]) == 3
+    assert [entry["reason"] for entry in report["unknown_scope"]] == [
+        "none-declared", "invalid-stored-scope", "invalid-stored-scope", "none-declared"]
+
+
 def test_a_hundred_reservations_that_all_overlap_fit():
     report = write_scope.overlap_report(
         _rows([["src/**", f"docs/{n}.md", "tests/**"] for n in range(100)]), home="h")

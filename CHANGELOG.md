@@ -1,10 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.38.0
+
+**Upgrade.** There is no migration: PostgreSQL stays at schema 38 (32 to 38 accepted) and SQLite at 26.
+
+1. Back up the database.
+2. Upgrade the server before the clients. `reservation overlaps` needs a 0.38.0 server.
+3. Upgrade everything that reads write scopes before you use a repository prefix in one.
+
+To roll back, reinstall 0.37.0; no restore is needed. But 0.37.0 reads a stored scope with a repository prefix as no declared scope. An appended history stays readable; only 0.38.0 can check or undo it.
+
+**Catalog.** One new operation, `work.read.write-scope-overlaps`. No other operation changed.
 
 - `remote-schema`, `migrate-to-remote` and `remote-backfill` recommend `SPRINTCTL_URL` over `--url`, in their help and when no URL is given: a password in an argument shows in the process list. `--url` still works.
 - `remote-backfill` reads its source from `SPRINTCTL_SOURCE_URL` if `--source-url` is not given.
-- `work.lease.report-outcome-v2` waits up to 3 seconds for its table locks, not 1. Autovacuum takes the same kind of lock and gives way only after a waiter's `deadlock_timeout`, 1 second by default, so a report failed for as long as autovacuum worked on one of those tables. Nothing was written, and a retry with the same key was safe. If `deadlock_timeout` is set to 3 seconds or more, this can still happen.
+- `work.lease.report-outcome-v2` waits up to 3 seconds for its table locks, not 1. Autovacuum takes the same kind of lock and gives way only after a waiter's `deadlock_timeout`, 1 second by default, so a report failed for as long as autovacuum worked on one of those tables. Nothing was written, and a retry with the same key was safe. If `deadlock_timeout` is set to 3 seconds or more, this can still happen. It can also happen while autovacuum prevents transaction ID wraparound, because it does not give way then. Row locks taken later in the same transaction wait up to 3 seconds too.
 - `reservation overlaps` (`work.read.write-scope-overlaps`, needs `work:read` and a server of this version) compares the declared write scopes of the active execution reservations of one tracker repository. It lists the pairs that can touch the same path and the reservations whose scope is unknown. It reads only and blocks nothing. It stops at a fixed amount of work and then counts the pairs it left out.
 - A write scope pattern may name its repository: `REPO//path/**`. **Upgrade order:** older versions refuse `//` and read a stored prefixed scope as no declared scope, so upgrade the server and the consumers of proposal exports and effect bases before using a prefix. Scopes without a prefix keep their bytes and digests.
 
