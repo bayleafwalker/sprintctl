@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from sprintctl import db, independent_checks, releases
+from sprintctl import db, releases
 
 SEPARATED = {"verification_profile": "identity-separated", "evidence_obligations": ["tests"]}
 
@@ -45,12 +45,10 @@ def test_a_local_store_refuses_to_accept_imported_work_that_needs_them(item):
     db.record_decision(conn, item_id, "withdraw", actor="a", rationale="not needed")
 
 
-@pytest.mark.parametrize("one,other,same", [
-    ("github:1:0", "github:1:9", True), ("github:1:0", "github:2:0", False),
-    ("github:1:0", "gitlab:1:0", False), ("worker-a", "worker-a", True), ("worker-a", "worker-b", False),
-])
-def test_a_new_sign_in_is_the_same_subject(one, other, same):
-    assert (independent_checks.subject(one) == independent_checks.subject(other)) is same
+@pytest.mark.parametrize("names", [["x" * 129], [f"check-{n}" for n in range(65)]])
+def test_checks_that_no_report_could_carry_are_refused(names):
+    with pytest.raises(ValueError, match="at most 64"):
+        releases.normalize_acceptance_contract({**SEPARATED, "evidence_obligations": names})
 
 
 def _cli(*args):

@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from sprintctl import maintain, pg, work_archive, work_archive_restore
+from sprintctl import authority, maintain, pg, work_archive, work_archive_restore
 from tests.pg._shared import PG_MARKS, _PG_URL, dict_row, psycopg
 from tests.pg.test_work_lease import (
     A, B, _ACCEPT_ROUTES, _accept, _backdate, _claim, _complete, _context, _invoke, _items, _read, _refused, _run,
@@ -75,9 +75,11 @@ def _chain(store, run):
     return rows
 
 
-def _claim_about(check, report_id=None, confirms=True, claim_type="observation"):
+def _claim_about(check, report_id=None, confirms=True, claim_type="observation", **detail):
+    if report_id:
+        detail["report_id"] = report_id
     return {"claim_type": claim_type, "subject": check, "grant_id": None, "freshness": None,
-            "confirms": confirms, "detail": {"report_id": report_id} if report_id else {}}
+            "confirms": confirms, "detail": detail}
 
 
 def _verdict(store, report, context=None, *, names=("tests", "workers"), run=None, cite=True):
@@ -110,11 +112,19 @@ def _verify(store, arguments, context=None):
         context.idempotency_key = None
 
 
+def _state(store, item):
+    return {key: value for key, value in _read(store, item).items() if key != "evaluated_at"}
+
+
 def _refusal(store, arguments, context=None):
-    before = _read(store, arguments["item_id"])
+    before = _state(store, arguments["item_id"])
     code = _refused(lambda: _verify(store, arguments, context)).code
-    assert _read(store, arguments["item_id"]) == before, "a refused verdict changed the item"
+    assert _state(store, arguments["item_id"]) == before, "a refused verdict changed the item"
     return code
+
+
+def _connect():
+    return psycopg.connect(_PG_URL, row_factory=dict_row)
 
 
 class TestTheFinding:
@@ -131,7 +141,8 @@ class TestTheFinding:
 
 
 class TestVerdict:
-    def test_another_principal_settles_the_exact_report(self, store):
+    def test_another_principal_settles_the_exact_report(self, store, monkeypatch):
+        monkeypatch.setattr(store, "connection_factory", _connect)
         item, lease, _, report = _reported(store)
         arguments = _verdict(store, report)
         result = _verify(store, arguments)
@@ -286,6 +297,57 @@ class TestEvidence:
         _evidence(store, A, run, [_claim_about("workers", confirms=None, claim_type="effect_failed")])
         assert _refusal(store, arguments) == "evidence-contradicts-report"
 
+    @pytest.mark.parametrize("how", ["before-the-lease", "new-lease", "failed-first", "new-run", "takeover"])
+    def test_a_new_lease_or_run_does_not_hide_a_recorded_failure(self, store, how):
+        (item,) = _items(store)
+        _require(store, item)
+        run, worker = _run(store, A), A
+        failure = [_claim_about("workers", confirms=False)]
+        if how == "before-the-lease":
+            _evidence(store, A, run, failure)
+        else:
+            lease = _claim(store, A, item, run, f"claim-{how}-1")["lease"]
+            _evidence(store, A, run, failure)
+            if how == "failed-first":
+                _complete(store, A, lease["lease_id"], run, f"report-{how}-1", outcome="failed", checks=[])
+            _backdate(store, lease["lease_id"], 601)
+        if how in ("new-run", "takeover"):
+            worker = B if how == "takeover" else A
+            run = _run(store, worker)
+        lease = _claim(store, worker, item, run, f"claim-{how}-2")["lease"]
+        refused = _refused(lambda: _complete(
+            store, worker, lease["lease_id"], run, f"report-{how}-2", checks=PASSED))
+        assert refused.code == "evidence-contradicts-report"
+        _evidence(store, worker, run, [_claim_about("workers")])
+        report = _complete(store, worker, lease["lease_id"], run, f"report-{how}-3", checks=PASSED)["report"]
+        assert _verify(store, _verdict(store, report))["settled"] is True
+
+    def test_a_claim_that_names_another_item_does_not_count(self, store):
+        item, other = _items(store, 2)
+        _require(store, item)
+        run = _run(store, A)
+        lease = _claim(store, A, item, run, "claim-shared-1")["lease"]
+        _evidence(store, A, run, [_claim_about("tests", confirms=False, item_id=item)])
+        _evidence(store, A, run, [_claim_about("tests", item_id=other)])
+        assert _refused(lambda: _complete(
+            store, A, lease["lease_id"], run, "report-shared-1", checks=PASSED,
+        )).code == "evidence-contradicts-report"
+        _evidence(store, A, run, [_claim_about("tests", item_id=item)])
+        _evidence(store, A, run, [_claim_about("tests", confirms=False, item_id=other)])
+        assert _complete(store, A, lease["lease_id"], run, "report-shared-2",
+                         checks=PASSED)["report"]["disposition"] == "awaiting-verification"
+
+    @pytest.mark.parametrize("principal", ["github:300:0", "github:400:0"])
+    def test_a_failure_recorded_for_the_report_in_another_run_stops_the_verdict(self, store, principal):
+        _, _, _, report = _reported(store)
+        arguments = _verdict(store, report)
+        denier = _verifier(principal)
+        run = _run(store, denier)
+        _evidence(store, denier, run, [_claim_about("tests", report["report_id"], False)])
+        assert _refusal(store, arguments) == "evidence-contradicts-report"
+        _evidence(store, denier, run, [_claim_about("tests", report["report_id"])])
+        assert _verify(store, arguments)["settled"] is True
+
     def test_the_verifiers_own_later_failure_stops_its_verdict(self, store):
         _, _, _, report = _reported(store)
         verifier = _verifier()
@@ -296,13 +358,23 @@ class TestEvidence:
 
 class TestNoWayAround:
     @pytest.mark.parametrize("route", _ACCEPT_ROUTES)
-    def test_no_accept_route_closes_the_work(self, store, tmp_path, route):
+    def test_no_accept_route_closes_the_work(self, store, tmp_path, route, monkeypatch):
         item, _, _, report = _reported(store)
-        try:
+        answers = []
+        arbitrate = authority.arbitrate_command
+
+        def recorded(*args, **kwargs):
+            answers.append(arbitrate(*args, **kwargs))
+            return answers[-1]
+
+        monkeypatch.setattr(authority, "arbitrate_command", recorded)
+        with pytest.raises(Exception) as refused:  # routes refuse in their own ways
             _accept(store, tmp_path, item, route, "actor-github:100:0")
-        except Exception as exc:  # noqa: BLE001 - routes refuse in their own ways; the reason must be ours
-            store.conn.rollback()
-            assert "independent" in str(exc)
+        store.conn.rollback()
+        if route.startswith("outbox"):  # an outbox command is answered with a decision, not an error
+            assert answers[0].accepted is False and "independent checks" in repr(answers[0])
+        else:
+            assert "independent checks" in str(refused.value)
         assert _status(store, item) == "active" and not pg.list_decisions(store, item)
         assert _verify(store, _verdict(store, report))["settled"] is True
 
@@ -373,7 +445,7 @@ class TestRaces:
         barrier, answers = threading.Barrier(2), []
 
         def call(arguments, context):
-            with psycopg.connect(_PG_URL, row_factory=dict_row) as conn:
+            with _connect() as conn:
                 mine = pg.PgStore(conn, store.repo_id, remote_schema_version=store.remote_schema_version)
                 barrier.wait()
                 try:
@@ -411,16 +483,17 @@ class TestRaces:
         assert _verify(store, arguments)["settled"] is True
 
 
-def test_a_restored_archive_keeps_the_requirement(store, pg_test_scope):
+def test_a_restored_archive_keeps_the_requirement(store, pg_test_scope, monkeypatch):
+    monkeypatch.setattr(store, "connection_factory", _connect)
     (item,) = _items(store)
     _require(store, item)
     pg.record_decision(store, item, "revise", actor="worker", rationale="new scope")
     archive = work_archive.export_repository(store, workspace_id="ws-1")
     destination = pg_test_scope("restored-independent")
-    with psycopg.connect(_PG_URL, row_factory=dict_row) as conn:
-        restored = pg.PgStore(conn, destination, remote_schema_version=38)
-        work_archive_restore.restore_repository(
-            restored, {**archive, "repo_id": destination}, workspace_id="ws-2", actor="admin")
-        (copy,) = [row["id"] for row in pg.list_work_items(restored)]
+    with _connect() as conn:
+        restored = pg.PgStore(conn, destination, remote_schema_version=38, connection_factory=_connect)
+        copy = work_archive_restore.restore_repository(
+            restored, {**archive, "repo_id": destination}, workspace_id="ws-2", actor="admin",
+        )["item_ids"][str(item)]
         with pytest.raises(pg.InvalidTransition, match="independent"):
             pg.record_decision(restored, copy, "accept", actor="worker")

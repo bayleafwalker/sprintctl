@@ -25,8 +25,9 @@ Do this before the work starts. If it is added while someone holds a lease,
 that lease can no longer settle the work and must be taken again.
 
 The requirement stays for the life of the item. A later contract, a `revise`
-decision, a carryover to another sprint or an archive restore does not remove
-it. `revise` can change which checks are needed.
+decision, a carryover to another sprint or an archive restore on the PostgreSQL
+authority does not remove it. `revise` can change which checks are needed. A
+contract takes at most 64 checks with names of at most 128 characters.
 
 The default is unchanged (`checked`). Turn this on per item: where every session
 signs in as the same principal, nobody could verify, and all work would wait.
@@ -57,20 +58,31 @@ A refusal changes nothing, and the report keeps waiting:
 | `report-not-found`, `run-not-found` | 404 | not in this workspace, or not the caller's run |
 | `verification-unsatisfied` | 422 | a required check, or one the worker reported, is not covered |
 | `evidence-missing` | 422 | a check cites no valid evidence, recorded after the report in the verifier's run, that confirms it for this report |
-| `evidence-contradicts-report` | 409 | the latest claim about a check, in the worker's or the verifier's run, says it failed |
+| `evidence-contradicts-report` | 409 | recorded evidence says a check failed, see below |
 | `verification-basis-stale` | 409 | the report, Release or lease changed, or the report has its verdict |
 | `independent-checks-not-required` | 409 | the work is verified another way |
 | `work-blocked` | 409 | the item has open blockers |
 
 Lease basis codes (`lease-basis-stale`, `lease-basis-unavailable`) apply as for a
-report. The worker's own report is refused with `evidence-contradicts-report`
-as well when its run already records a failure of a check it reports as passed.
-A failure is a claim about the check with `confirms: false`, or one of type
-`effect_failed`; a later claim with `confirms: true` clears it.
+report.
+
+A recorded failure is a claim about the check with `confirms: false`, or one of
+type `effect_failed`. Two kinds refuse a passing verdict:
+
+- **From the work:** the latest result of the check in all runs that ever held a
+  lease on the item. A new lease or run does not hide it; a later claim with
+  `confirms: true` from any of those runs clears it. The worker's own report is
+  refused for this reason too.
+- **About this report:** a claim naming the report in `detail.report_id`, from any
+  run in the workspace. Only a later claim in the same run clears it.
+
+If one run works on several items, name the item in `detail.item_id` (an
+integer). Without it, a claim counts for every item the run held a lease on.
 
 A plain `accept`, `done` or the matching outbox command is refused for such an
 item. `reject`, `withdraw`, `supersede` and `revise` still work and do not accept
-the work. An item that also needs a human browser review cannot be leased,
+the work. `supersede` by hand does free the items that wait for it, and its
+successor needs its own requirement; only a carryover copies it. An item that also needs a human browser review cannot be leased,
 because no operation satisfies both.
 
 ## What this proves
@@ -79,7 +91,8 @@ The authority takes identities from the authenticated principal, never from an
 argument. It compares issuer and subject, so a second session, another client or
 a new sign-in of the worker is still the worker. Everyone who ever held a lease on
 the item, or on an item carried over into it, counts as a worker. Handing the
-lease over or renewing it does not change that.
+lease over or renewing it does not change that. An archive restore does not bring
+leases back, so a restored item no longer knows its earlier workers.
 
 It does not prove:
 
@@ -91,7 +104,8 @@ It does not prove:
 
 **Local SQLite** authenticates nobody: an actor name is whatever the caller
 typed. It therefore refuses to write this contract, and refuses to accept an
-imported item that has it. Anyone who can write the file can still change it.
+imported item that has it. A local carryover does not copy the requirement, and
+anyone who can write the file can change it.
 
 **Older versions.** No migration is needed. Do not run a 0.36.0 or older server on
 a database with such items: it refuses to lease them, but it does let a plain

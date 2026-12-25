@@ -192,6 +192,13 @@ def normalize_acceptance_contract(contract: Mapping[str, Any] | None) -> dict[st
                 )
                 + "must be one of " + ", ".join(SUPPORTED_VERIFICATION_PROFILES)
             )
+        if profile == INDEPENDENT_PROFILE:
+            # A report and a verdict carry at most 64 checks with names this long.
+            names = set(contract.get("evidence_obligations") or [])
+            if len(names) > 64 or any(len(name) > 128 for name in names):
+                raise ValueError(
+                    "independent checks take at most 64 evidence_obligations of at most 128 characters"
+                )
         if profile == "self-reported" and contract.get("evidence_obligations"):
             # A holder's word alone cannot discharge an evidence obligation
             # (agentops#2529 n2): name ``checked`` to require the evidence.

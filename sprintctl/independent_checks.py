@@ -11,22 +11,19 @@ not read what the evidence refers to.
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Iterable, Mapping
 
 from . import blockers as _blockers
 from . import decisions as _decisions
 from . import releases as _releases
+from .principals import without_epoch
 
 OPERATION = "work.outcome.verify-v1"
 AUTHORITY = "work.outcome.verify"
 EVENT = "lease.outcome-verified"
 _REQUIREMENTS = {"checks", "verifier-identity"}
-
-
-def subject(principal_id: str) -> str:
-    """Issuer and subject: a later sign-in of one principal changes only its epoch."""
-    return principal_id.rsplit(":", 1)[0]
 
 
 def required(cur: Any, repo_id: str, item_id: int) -> bool:
@@ -75,7 +72,7 @@ def _workers(cur: Any, repo_id: str, item_id: int) -> set[str]:
         "WHERE l.repo_id=%s",
         (item_id, repo_id, repo_id),
     )
-    return {subject(row["principal_id"]) for row in cur.fetchall()}
+    return {without_epoch(row["principal_id"]) for row in cur.fetchall()}
 
 
 def _claims(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -83,30 +80,62 @@ def _claims(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [claim for claim in claims if isinstance(claim, Mapping)] if isinstance(claims, list) else []
 
 
-def denied(cur: Any, repo_id: str, run_id: str, since: Any, names: Iterable[str]) -> list[str]:
-    """The named checks whose latest recorded result in the run is a failure.
+def _results(rows: Iterable[Mapping[str, Any]], names: set[str], applies: Any) -> dict[tuple[str, str], tuple[Any, bool]]:
+    """The latest recorded result of each check in each run: ``(recorded at, failed)``.
 
     A claim's ``subject`` names the check.  ``confirms: false`` and an
-    ``effect_failed`` claim are failures, ``confirms: true`` clears an earlier
-    one, and anything else says nothing about the check.
+    ``effect_failed`` claim are failures, ``confirms: true`` is a pass, and
+    anything else says nothing.  ``rows`` are in chain order within a run.
     """
-    names = set(names)
-    failing: dict[str, bool] = {}
-    cur.execute(
-        "SELECT claims FROM evidence_item WHERE repo_id=%s AND run_id=%s AND created_at>=%s "
-        "ORDER BY chain_seq",
-        (repo_id, run_id, since),
-    )
-    for row in cur.fetchall():
+    latest: dict[tuple[str, str], tuple[Any, bool]] = {}
+    for row in rows:
         for claim in _claims(row):
             name = claim.get("subject")
-            if not isinstance(name, str) or name not in names:
+            detail = claim.get("detail")
+            if not isinstance(name, str) or name not in names or not applies(
+                detail if isinstance(detail, Mapping) else {}
+            ):
                 continue
             if claim.get("confirms") is False or claim.get("claim_type") == "effect_failed":
-                failing[name] = True
+                latest[name, row["run_id"]] = (row["created_at"], True)
             elif claim.get("confirms") is True:
-                failing[name] = False
-    return sorted(name for name, failed in failing.items() if failed)
+                latest[name, row["run_id"]] = (row["created_at"], False)
+    return latest
+
+
+def denied_in_work(cur: Any, repo_id: str, item_id: int, names: Iterable[str]) -> list[str]:
+    """Checks whose latest result in the runs that held a lease on the item is a failure.
+
+    All of those runs count, whatever lease or run the report comes from: taking
+    a new one must not hide a failure.  A claim that names another item in
+    ``detail.item_id`` is about that item.
+    """
+    cur.execute(
+        "SELECT run_id,claims,created_at FROM evidence_item WHERE repo_id=%s AND run_id IN "
+        "(SELECT run_id FROM work_lease WHERE repo_id=%s AND work_item_id=%s) ORDER BY run_id,chain_seq",
+        (repo_id, repo_id, item_id),
+    )
+    results = _results(cur.fetchall(), set(names), lambda detail: detail.get("item_id", item_id) == item_id)
+    newest: dict[str, tuple[Any, bool]] = {}
+    for (name, _run), result in results.items():
+        # At one instant a failure wins.
+        newest[name] = max(newest.get(name, result), result)
+    return sorted(name for name, (_at, failed) in newest.items() if failed)
+
+
+def denied_for_report(cur: Any, report: Mapping[str, Any], names: Iterable[str]) -> list[str]:
+    """Checks that some run of the workspace last recorded as failed for exactly this report."""
+    about = [{"detail": {"report_id": report["report_id"]}}]
+    cur.execute(
+        "SELECT e.run_id,e.claims,e.created_at FROM evidence_item e "
+        "JOIN run r ON r.repo_id=e.repo_id AND r.run_id=e.run_id "
+        "WHERE e.repo_id=%s AND r.workspace_id=%s AND e.claims @> %s::jsonb ORDER BY e.run_id,e.chain_seq",
+        (report["repo_id"], report["workspace_id"], json.dumps(about)),
+    )
+    results = _results(
+        cur.fetchall(), set(names), lambda detail: detail.get("report_id") == report["report_id"],
+    )
+    return sorted({name for (name, _run), (_at, failed) in results.items() if failed})
 
 
 def contradiction(names: list[str]) -> tuple[str, str]:
@@ -172,7 +201,7 @@ def verify(
     report = cur.fetchone()
     if item is None or report is None:
         raise pg.LeaseRefused("report-not-found", "No such outcome report in this workspace")
-    if subject(principal_id) in _workers(cur, repo_id, item_id) | {subject(report["principal_id"])}:
+    if without_epoch(principal_id) in _workers(cur, repo_id, item_id) | {without_epoch(report["principal_id"])}:
         raise pg.LeaseRefused(
             "independent-verifier-required",
             "a principal that held a lease on this work cannot verify it",
@@ -244,8 +273,7 @@ def _settle(
             f"these checks cite no current evidence, recorded after the report in run {run_id}, "
             f"that confirms them for it: {uncited}",
         )
-    failing = set(denied(cur, repo_id, report["run_id"], lease["acquired_at"], names))
-    failing |= set(denied(cur, repo_id, run_id, report["created_at"], names))
+    failing = {*denied_in_work(cur, repo_id, item_id, names), *denied_for_report(cur, report, names)}
     if failing:
         raise pg.LeaseRefused(*contradiction(sorted(failing)))
     # The owner settles, as for an ordinary report. This is not a human review.

@@ -8686,8 +8686,8 @@ def complete_lease(
             disposition, detail = _verification_verdict(config, checks)
             reason_code = "verification-unsatisfied" if disposition == "rejected" else None
             if disposition == "awaiting-verification" and "verifier-identity" in config["requirements"]:
-                failing = _independent.denied(
-                    cur, store.repo_id, run_id, lease["acquired_at"], [c["name"] for c in checks],
+                failing = _independent.denied_in_work(
+                    cur, store.repo_id, int(item["id"]), [c["name"] for c in checks],
                 )
                 if failing:
                     disposition = "rejected"
