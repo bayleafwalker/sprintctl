@@ -171,5 +171,6 @@ def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str])
             continue
         if is_connection_string(value):
             where = f"the value after {option}" if option else "an argument"
-            return f"{where} is a connection string; pass one only in SPRINTCTL_URL, or as --url of a PostgreSQL command"
+            return (f"{where} is a connection string; pass one only in SPRINTCTL_URL, or as --url of a PostgreSQL command, "
+                    "or for the source of remote-backfill in SPRINTCTL_SOURCE_URL or --source-url")
     return None

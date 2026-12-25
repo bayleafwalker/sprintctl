@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from sprintctl import pg, pg_migrations
+from sprintctl import connection_errors, db, pg, pg_migrations, project_deps
 from sprintctl.cli import cli
 
 
@@ -256,3 +256,81 @@ def test_served_mode_refuses_them_however_the_url_is_given(tmp_path, monkeypatch
     by_variable = runner.invoke(cli, args)
     assert by_option.exit_code == by_variable.exit_code == 1
     assert "s3cret" not in by_option.output + by_variable.output
+
+
+_OPTION_URL, _VARIABLE_URL = "postgresql://option.invalid/w", "postgresql://variable.invalid/w"
+
+
+def _connections(monkeypatch, tmp_path, fail=()):
+    """Every URL a command connects to, in order.  The ones in ``fail`` cannot be reached."""
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    for unset in ("SPRINTCTL_URL", "SPRINTCTL_SOURCE_URL", "SPRINTCTL_BACKEND"):
+        monkeypatch.delenv(unset, raising=False)
+    monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "local.db"))
+    local = db.get_connection(tmp_path / "local.db")
+    db.init_db(local)
+    local.close()
+    seen = []
+
+    def connect(url):
+        seen.append(url)
+        if url in fail:
+            raise OSError("unreachable")
+        return pg.PgStore(_Connection(), "r")
+
+    monkeypatch.setattr(pg, "get_connection", connect)
+    return seen
+
+
+@pytest.mark.parametrize("name", _URL_COMMANDS)
+def test_the_option_wins_over_the_variable(tmp_path, monkeypatch, runner, name):
+    args, variable, option = _URL_COMMANDS[name]
+    seen = _connections(monkeypatch, tmp_path, fail=(_OPTION_URL, _VARIABLE_URL))
+    monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
+    monkeypatch.setenv(variable, _VARIABLE_URL)
+    result = runner.invoke(cli, [*args, option, _OPTION_URL])
+    assert result.exit_code == 1
+    assert seen[-1] == _OPTION_URL and _VARIABLE_URL not in seen
+
+
+def test_a_missing_source_is_never_taken_from_the_destination(tmp_path, monkeypatch, runner):
+    seen = _connections(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPRINTCTL_URL", _VARIABLE_URL)
+    for args in ([], ["--url", _OPTION_URL]):
+        result = runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes", *args])
+        assert result.exit_code == 1 and "Set SPRINTCTL_SOURCE_URL, or pass --source-url" in result.output
+    monkeypatch.delenv("SPRINTCTL_URL")
+    monkeypatch.setenv("SPRINTCTL_SOURCE_URL", _VARIABLE_URL)
+    result = runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes"])
+    assert result.exit_code == 1 and "destination Postgres URL required. Set SPRINTCTL_URL" in result.output
+    assert seen == []
+
+
+def test_backfill_reads_the_source_and_asks_before_it_writes_the_destination(tmp_path, monkeypatch, runner):
+    seen = _connections(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPRINTCTL_SOURCE_URL", "postgresql://src.invalid/w")
+    monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
+    counts, written = iter([{"sprint": 1}, {"sprint": 0}] * 2), []
+    monkeypatch.setattr(pg, "backfill_repo_row_counts", lambda _conn, _repo: next(counts))
+    monkeypatch.setattr(project_deps, "count_active", lambda _conn, _repo: 0)
+    monkeypatch.setattr(pg, "export_from_postgres", lambda _conn, _repo: [])
+
+    def write(*_args, **_kwargs):
+        written.append(True)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(pg, "import_ndjson", write)
+    refused = runner.invoke(cli, ["remote-backfill", "--repo-id", "r"], input="n\n")
+    assert "Proceed?" in refused.output and "Aborted." in refused.output and written == []
+    runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes"])
+    assert written == [True]
+    assert seen == ["postgresql://src.invalid/w", "postgresql://dest.invalid/w"] * 2
+
+
+def test_a_misplaced_source_url_is_sent_to_the_right_place():
+    message = connection_errors.misplaced_connection_string(
+        ["remote-backfill", "--repo-id", "r", f"SPRINTCTL_SOURCE_URL={_SECRET_URL}"], {})
+    for place in ("SPRINTCTL_URL", "--url", "SPRINTCTL_SOURCE_URL", "--source-url"):
+        assert place in message.split("pass one only")[1]
+    assert "s3cret" not in message

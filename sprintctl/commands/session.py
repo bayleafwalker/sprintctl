@@ -1611,7 +1611,7 @@ def remote_backfill_cmd(
     source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
     omitted = _project_deps.count_active(source_store.conn, repo_id)
     if sum(source_counts.values()) == 0:
-        click.echo(f"Error: no rows found for repo_id '{repo_id}' at --source-url.", err=True)
+        click.echo(f"Error: no rows found for repo_id '{repo_id}' at the source.", err=True)
         source_store.conn.close()
         dest_store.conn.close()
         sys.exit(1)
