@@ -45,7 +45,7 @@ from .. import projection_reads as _projection_reads
 from .. import served as _served
 from .. import served_routes as _served_routes
 from .. import sync as _sync
-from ..cli_support import _redacted_postgres_error
+from ..cli_support import URL_ARGUMENT_WARNING, _redacted_postgres_error, postgres_url_advice
 from ..render import render_sprint_doc
 
 def _target(config) -> str:
@@ -1337,7 +1337,7 @@ def render_cmd(obj, sprint_id, output_path) -> None:
 # ---------------------------------------------------------------------------
 
 @click.command("migrate-to-remote")
-@click.option("--url", "pg_url", default=None, help="Postgres URL (default: $SPRINTCTL_URL)")
+@click.option("--url", "pg_url", default=None, help="Postgres URL (default: $SPRINTCTL_URL). " + URL_ARGUMENT_WARNING)
 @click.option("--db", "db_path_override", default=None, help="Source sqlite path (default: auto-detect)")
 @click.option("--repo-root", "repo_root_override", default=None, help="Repo root override")
 @click.option("--repo-id", "repo_id_assert", default=None, help="Assert this repo_id (must match path-derived value)")
@@ -1388,7 +1388,7 @@ def migrate_to_remote_cmd(
     # Resolve pg URL
     url = pg_url or os.environ.get("SPRINTCTL_URL")
     if not url:
-        click.echo("Error: Postgres URL required. Pass --url or set SPRINTCTL_URL.", err=True)
+        click.echo("Error: Postgres URL required. " + postgres_url_advice("SPRINTCTL_URL", "--url"), err=True)
         sys.exit(1)
 
     # Resolve sqlite source path
@@ -1556,8 +1556,8 @@ def migrate_to_remote_cmd(
 # ---------------------------------------------------------------------------
 
 @click.command("remote-backfill")
-@click.option("--source-url", required=True, help="Source PostgreSQL URL (a separate, already-deployed sprintctl authority)")
-@click.option("--url", "dest_url", default=None, help="Destination PostgreSQL URL (default: $SPRINTCTL_URL)")
+@click.option("--source-url", default=None, help="Source PostgreSQL URL, a separate, already-deployed sprintctl authority (default: $SPRINTCTL_SOURCE_URL). " + URL_ARGUMENT_WARNING)
+@click.option("--url", "dest_url", default=None, help="Destination PostgreSQL URL (default: $SPRINTCTL_URL). " + URL_ARGUMENT_WARNING)
 @click.option("--repo-id", "repo_id", required=True, help="Repository to copy (must be explicit -- this command is not run from inside a repo checkout)")
 @click.option("--dry-run", is_flag=True, default=False, help="Report source/destination row counts without writing")
 @click.option("--replace", is_flag=True, default=False, help="Delete existing destination rows for repo_id before import")
@@ -1585,15 +1585,21 @@ def remote_backfill_cmd(
     from .. import pg as _pg  # noqa: PLC0415
     from .. import project_deps as _project_deps  # noqa: PLC0415
 
+    source_url = source_url or os.environ.get("SPRINTCTL_SOURCE_URL")
+    if not source_url:
+        click.echo("Error: source Postgres URL required. "
+                   + postgres_url_advice("SPRINTCTL_SOURCE_URL", "--source-url"), err=True)
+        sys.exit(1)
     dest_url = dest_url or os.environ.get("SPRINTCTL_URL")
     if not dest_url:
-        click.echo("Error: destination Postgres URL required. Pass --url or set SPRINTCTL_URL.", err=True)
+        click.echo("Error: destination Postgres URL required. "
+                   + postgres_url_advice("SPRINTCTL_URL", "--url"), err=True)
         sys.exit(1)
 
     try:
         source_store = _pg.get_connection(source_url)
     except Exception as e:
-        click.echo(f"Error: could not connect to --source-url: {_redacted_postgres_error(e)}", err=True)
+        click.echo(f"Error: could not connect to the source: {_redacted_postgres_error(e)}", err=True)
         sys.exit(1)
     try:
         dest_store = _pg.get_connection(dest_url)

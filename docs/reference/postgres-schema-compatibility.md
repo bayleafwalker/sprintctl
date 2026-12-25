@@ -246,7 +246,9 @@ deployment job:
 sprintctl remote-schema migrate --json
 ```
 
-`SPRINTCTL_URL` supplies that job's PostgreSQL URL. The migrator takes the
+`SPRINTCTL_URL` supplies that job's PostgreSQL URL. Prefer it to `--url`, which
+[shows the password in the process list](../guides/remote-mode.md#explicit-legacy-administration-only).
+The migrator takes the
 stable global PostgreSQL transaction advisory lock before reading the ledger,
 applies each migration transactionally, and advances the single ledger row
 only after its DDL succeeds. Re-running a completed migration is a no-op. A

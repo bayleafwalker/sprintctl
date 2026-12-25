@@ -155,7 +155,7 @@ def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str])
     """
     for name, value in environ.items():
         if name.startswith("SPRINTCTL_") and not name.endswith("_URL") and is_connection_string(value):
-            return f"{name} holds a connection string, but expects another kind of value; only SPRINTCTL_URL takes one"
+            return f"{name} holds a connection string, but expects another kind of value; only SPRINTCTL_URL and SPRINTCTL_SOURCE_URL take one"
     command = _command(args)
     connecting = command[:1] and command[0] in _CONNECTING_COMMANDS
     prose = _TEXT_OPTIONS - {_NOT_TEXT.get(command)}
@@ -171,5 +171,5 @@ def misplaced_connection_string(args: Sequence[str], environ: Mapping[str, str])
             continue
         if is_connection_string(value):
             where = f"the value after {option}" if option else "an argument"
-            return f"{where} is a connection string; pass one only as --url of a PostgreSQL command or in SPRINTCTL_URL"
+            return f"{where} is a connection string; pass one only in SPRINTCTL_URL, or as --url of a PostgreSQL command"
     return None

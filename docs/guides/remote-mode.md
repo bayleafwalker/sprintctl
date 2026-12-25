@@ -107,6 +107,30 @@ normal work clients:
 - `sprintctl remote-backfill`
 - `SPRINTCTL_BACKEND=remote sprintctl db recover-from-remote --output recovery.db --verify`
 
+Supply the connection string in the environment, not as an argument. While a
+command runs, its arguments show in the process list, and with them a password
+in `--url` or `--source-url`. Both options still work.
+
+| Connection | Variable | Option |
+| --- | --- | --- |
+| PostgreSQL authority, or the destination of a copy | `SPRINTCTL_URL` | `--url` |
+| Source of `remote-backfill` | `SPRINTCTL_SOURCE_URL` | `--source-url` |
+
+Set the variable for one command, from a secret that is already in a shell
+variable:
+
+```bash
+SPRINTCTL_URL="$DATABASE_URL" sprintctl remote-schema check
+```
+
+Served mode refuses these commands. Where `SPRINTCTL_BACKEND=served` is set, put
+`SPRINTCTL_BACKEND=` in front of the command as well.
+
+`env SPRINTCTL_URL="$DATABASE_URL" sprintctl ...` does not help: the value is
+then an argument of `env`. The same holds for `sudo` and other programs that
+take `NAME=value` arguments. A password typed on the command line also ends up
+in the shell history.
+
 Treat these as explicitly authorized operational procedures. They are not a
 supported way to resume work, read work state, or mutate shared sprint state.
 `db recover-from-remote` is read-only against PostgreSQL and writes a new local
