@@ -100,7 +100,7 @@ tracker that stores the Release.
 - The path part follows the rules above and is normalised in the same way. The
   length limit covers the whole pattern.
 - A scope without a prefix keeps the same bytes and release digest as before.
-- Versions before this one refuse `//`. They read a stored prefixed scope as no
+- Versions before 0.38.0 refuse `//`. They read a stored prefixed scope as no
   declared scope, with the warning. `work.effect.export-proposal-v4` and
   `work.effect.basis-v2` carry the string unchanged, so upgrade their consumers
   before using a prefix on work that proposes effects.
