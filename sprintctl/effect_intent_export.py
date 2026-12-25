@@ -21,6 +21,9 @@ CONTRACT_KEYS = {"review_required", "verification_profile", "evidence_obligation
 
 #: Contract keys of the versions that carry a declared scope: export v4, basis v2.
 SCOPED_CONTRACT_KEYS = CONTRACT_KEYS | {"write_scope"}
+#: The verification profiles every published proposal and basis result can carry.
+#: Their schemas are closed, so a contract with another profile is refused.
+CONTRACT_PROFILES = ("checked", "self-reported")
 
 
 class ExportRefused(ValueError):
@@ -111,6 +114,8 @@ def export_proposal(backend, store, intent_id: str, revision: int,
             _require(type(contract) is dict
                      and set(contract) <= (SCOPED_CONTRACT_KEYS if version >= 4 else CONTRACT_KEYS),
                      "proposal-export-unsupported-contract")
+            _require(contract.get("verification_profile", "checked") in CONTRACT_PROFILES,
+                     "proposal-export-unsupported-contract")
             _require(releases.read_acceptance_contract(contract) == contract)
             if "review_required" in contract:
                 _require(type(contract["review_required"]) is bool)
@@ -180,7 +185,7 @@ _INT = {"type": "integer", "minimum": 1, "maximum": MAX_SAFE_INTEGER}
 _SHA = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "properties": {
     "review_required": {"type": "boolean"},
-    "verification_profile": {"enum": ["checked", "self-reported"]},
+    "verification_profile": {"enum": list(CONTRACT_PROFILES)},
     "evidence_obligations": {"type": "array", "maxItems": 64,
                              "items": {"type": "string", "minLength": 1, "maxLength": 200}},
     "effect_verification_required": {"const": False},

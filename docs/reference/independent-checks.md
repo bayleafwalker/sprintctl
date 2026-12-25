@@ -89,6 +89,13 @@ the work. `supersede` by hand does free the items that wait for it, and its
 successor needs its own requirement; only a carryover copies it. An item that also needs a human browser review cannot be leased,
 because no operation satisfies both.
 
+## Effects
+
+Do not combine this with effect proposals yet. The published results of
+`work.effect.export-proposal-v2` to `-v4` and `work.effect.basis-v1` and `-v2`
+cannot carry this profile, so they refuse such a Release
+(`proposal-export-unsupported-contract`, `effect-basis-invalid`), as 0.36.0 did.
+
 ## What this proves
 
 The authority takes identities from the authenticated principal, never from an
@@ -112,7 +119,11 @@ imported item that has it. A local carryover does not copy the requirement, and
 anyone who can write the file can change it.
 
 **Older versions.** No migration is needed. Do not run a 0.36.0 or older server on
-a database with such items: it refuses to lease them, but it does let a plain
-`accept` close them. Older clients refuse the contract when they read or write it.
-Items that still have an `identity-separated` contract from 0.9.0 could only be
-closed by a plain `accept` before; now they can be leased and need a verdict.
+a database with such items, because it does not enforce the requirement: a plain
+`accept` closes them, and after a `revise` a worker can lease and settle them
+alone. Settle, withdraw or reject them before you roll back. Older clients refuse the
+contract when they read or write it.
+
+Items that still have an `identity-separated` contract from 0.9.0 can be leased
+again and need a verdict. In 0.36.0 they could not be leased until a `revise`
+dropped the requirement, and a plain `accept` closed them.
