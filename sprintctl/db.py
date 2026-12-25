@@ -27,6 +27,7 @@ from . import trackcore as _trackcore
 from . import unbound as _unbound
 from . import obligationscore as _obligationscore
 from . import workitemcore as _workitemcore
+from . import write_scope as _write_scope
 from . import reservationcore as _reservationcore
 from . import reservation as _reservation
 from . import reservation_policy as _policy
@@ -2115,6 +2116,20 @@ def list_reservations(conn: sqlite3.Connection, work_item_id: int | None = None,
     clause = " WHERE " + " AND ".join(where) if where else ""
     rows = conn.execute(f"SELECT * FROM reservation{clause} ORDER BY last_activity_at DESC, id DESC", tuple(params)).fetchall()
     return [_reservation.display(dict(row)) for row in rows]
+
+
+def write_scope_overlaps(conn: sqlite3.Connection, *, home: str) -> dict:
+    """``write_scope.overlap_report`` over this store; one query, so one snapshot."""
+    rows = conn.execute(
+        "SELECT r.id, r.work_item_id AS item_id, r.actor, w.acceptance_contract FROM reservation r "
+        "LEFT JOIN work_release w ON w.work_item_id = r.work_item_id AND w.release_digest = r.release_digest "
+        "WHERE r.state = 'active' AND r.role = 'execution'"
+    ).fetchall()
+    return _write_scope.overlap_report(
+        [{**dict(row), "acceptance_contract": None if row["acceptance_contract"] is None
+          else json.loads(row["acceptance_contract"])} for row in rows],
+        home=home,
+    )
 
 
 def list_reservations_by_sprint(conn: sqlite3.Connection, sprint_id: int, *, active_only: bool = True) -> list[dict]:

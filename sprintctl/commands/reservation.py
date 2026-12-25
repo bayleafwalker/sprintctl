@@ -184,6 +184,63 @@ def show(obj, reservation_id, as_json) -> None:
     _echo(_releases.annotate_reservations([row], lambda digest: _db.get_release(conn, digest))[0], as_json)
 
 
+@reservation.command("overlaps")
+@click.option("--json", "as_json", is_flag=True, default=False)
+@click.pass_obj
+def overlaps(obj, as_json) -> None:
+    """Report active execution reservations whose declared write scopes overlap.
+
+    Compares the reservations of this tracker repository only, and lists the
+    ones whose scope is unknown. It reports and refuses nothing.
+    """
+    from ..cli_runtime import _served_config_or_none
+
+    config = _served_config_or_none(obj)
+    if config is None:
+        conn, _ = _db_store(obj)
+        result = _db.write_scope_overlaps(conn, home=obj["backend_config"].repo_id)
+    else:
+        from ..cli_runtime import _resolved_context, _run_served, _served_operation_unavailable
+
+        result = _run_served("reservation overlaps", _served.read_write_scope_overlaps, config.served_profile,
+                             repo_id=config.repo_id, resolved_context=_resolved_context(config))
+        if result is None:
+            _served_operation_unavailable(
+                "reservation overlaps",
+                replacement="The server is older than this command: it does not offer "
+                            "work.read.write-scope-overlaps.",
+            )
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+    click.echo(_render_overlaps(result))
+
+
+def _holder(holder: dict[str, Any]) -> str:
+    return f"reservation #{holder['id']} (item #{holder['item_id']}, {holder['actor']})"
+
+
+def _render_overlaps(result: dict[str, Any]) -> str:
+    lines = [f"Declared write scopes compared: {result['reservations_compared']} active execution "
+             f"reservation(s), {len(result['overlaps'])} overlapping pair(s)."]
+    for found in result["overlaps"]:
+        first, second = found["reservations"]
+        same = "  [same item]" if found["same_item"] else ""
+        lines.append(f"  {_holder(first)} and {_holder(second)}{same}")
+        lines += [f"    {a}  <>  {b}" for a, b in found["patterns"]]
+        more = found["pattern_pairs"] - len(found["patterns"])
+        if more:
+            lines.append(f"    and {more} more pattern pair(s)")
+    if result["pairs_not_compared"]:
+        lines.append(f"INCOMPLETE: {result['pairs_not_compared']} reservation pair(s) were not compared "
+                     "because the work limit was reached. They may overlap.")
+    if result["unknown_scope"]:
+        lines.append("Scope unknown, so not compared:")
+        lines += [f"  {_holder(holder)}: {holder['reason']}" for holder in result["unknown_scope"]]
+    lines.append("This reports declarations. It refuses nothing.")
+    return "\n".join(lines)
+
+
 def _db_store(obj):
     conn = obj.get("conn")
     if conn is None:

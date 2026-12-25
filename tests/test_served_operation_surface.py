@@ -130,6 +130,7 @@ PUBLISHED_OPERATIONS = (
         "work.read.sprint-detail",
         "work.read.sprints",
         "work.read.unbound",
+        "work.read.write-scope-overlaps",
         "work.request.attention-v1",
         "work.request.attest-v1",
         "work.request.continuation-receipt-v1",
