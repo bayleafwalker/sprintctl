@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from sprintctl import pg, pg_migrations
+from sprintctl import connection_errors, db, pg, pg_migrations, project_deps
 from sprintctl.cli import cli
 
 
@@ -187,3 +187,150 @@ def test_remote_schema_text_states_whether_historical_storage_is_installed(
             assert "historical_import_storage" not in result.output
         else:
             assert f"historical_import_storage={shown}\n" in result.output
+
+
+_SECRET_URL = "postgresql://u:s3cret@db.invalid/work"
+_URL_COMMANDS = {
+    "check": (["remote-schema", "check"], "SPRINTCTL_URL", "--url"),
+    "migrate": (["remote-schema", "migrate"], "SPRINTCTL_URL", "--url"),
+    "stage": (["remote-schema", "stage-maintenance-bridge"], "SPRINTCTL_URL", "--url"),
+    "to-remote": (["migrate-to-remote"], "SPRINTCTL_URL", "--url"),
+    "backfill": (["remote-backfill", "--repo-id", "r", "--source-url", "postgresql://src.invalid/w"],
+                 "SPRINTCTL_URL", "--url"),
+    "backfill source": (["remote-backfill", "--repo-id", "r"], "SPRINTCTL_SOURCE_URL", "--source-url"),
+}
+
+
+@pytest.mark.parametrize("name", _URL_COMMANDS)
+def test_a_missing_url_is_asked_for_in_the_environment_first(tmp_path, monkeypatch, runner, name):
+    args, variable, option = _URL_COMMANDS[name]
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    for unset in ("SPRINTCTL_URL", "SPRINTCTL_SOURCE_URL", "SPRINTCTL_BACKEND"):
+        monkeypatch.delenv(unset, raising=False)
+    monkeypatch.setattr(pg, "get_connection", lambda _url: pytest.fail("connected without a URL"))
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 1
+    assert f"Set {variable}, or pass {option} (its password then shows in the process list)." in result.output
+    shown = " ".join(runner.invoke(cli, [*args, "--help"]).output.split())
+    assert f"${variable}" in shown and "shows in the process list" in shown
+
+
+@pytest.mark.parametrize("backend", [None, "", "local"])
+@pytest.mark.parametrize("name", ["check", "migrate", "stage", "backfill", "backfill source"])
+def test_the_variable_and_the_option_reach_the_same_connection(tmp_path, monkeypatch, runner, name, backend):
+    args, variable, option = _URL_COMMANDS[name]
+    monkeypatch.chdir(tmp_path)
+    for unset in ("SPRINTCTL_URL", "SPRINTCTL_SOURCE_URL", "SPRINTCTL_BACKEND"):
+        monkeypatch.delenv(unset, raising=False)
+    if backend is not None:
+        monkeypatch.setenv("SPRINTCTL_BACKEND", backend)
+    seen = []
+
+    def connect(url):
+        seen.append(url)
+        if url == _SECRET_URL:
+            raise OSError(f"cannot reach {url}")
+        return pg.PgStore(_Connection(), "r")
+
+    monkeypatch.setattr(pg, "get_connection", connect)
+    if name == "backfill source":
+        monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
+    passed = runner.invoke(cli, [*args, option, _SECRET_URL])
+    by_option, seen[:] = list(seen), []
+    monkeypatch.setenv(variable, _SECRET_URL)
+    result = runner.invoke(cli, args)
+    assert seen == by_option and seen[-1] == _SECRET_URL
+    assert result.exit_code == passed.exit_code == 1 and result.output == passed.output
+    assert "s3cret" not in result.output
+
+
+@pytest.mark.parametrize("name", _URL_COMMANDS)
+def test_served_mode_refuses_them_however_the_url_is_given(tmp_path, monkeypatch, runner, name):
+    args, variable, option = _URL_COMMANDS[name]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SPRINTCTL_BACKEND", "served")
+    monkeypatch.setattr(pg, "get_connection", lambda _url: pytest.fail("connected in served mode"))
+    by_option = runner.invoke(cli, [*args, option, _SECRET_URL])
+    monkeypatch.setenv(variable, _SECRET_URL)
+    by_variable = runner.invoke(cli, args)
+    assert by_option.exit_code == by_variable.exit_code == 1
+    assert "s3cret" not in by_option.output + by_variable.output
+
+
+_OPTION_URL, _VARIABLE_URL = "postgresql://option.invalid/w", "postgresql://variable.invalid/w"
+
+
+def _connections(monkeypatch, tmp_path, fail=()):
+    """Every URL a command connects to, in order.  The ones in ``fail`` cannot be reached."""
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    for unset in ("SPRINTCTL_URL", "SPRINTCTL_SOURCE_URL", "SPRINTCTL_BACKEND"):
+        monkeypatch.delenv(unset, raising=False)
+    monkeypatch.setenv("SPRINTCTL_DB", str(tmp_path / "local.db"))
+    local = db.get_connection(tmp_path / "local.db")
+    db.init_db(local)
+    local.close()
+    seen = []
+
+    def connect(url):
+        seen.append(url)
+        if url in fail:
+            raise OSError("unreachable")
+        return pg.PgStore(_Connection(), "r")
+
+    monkeypatch.setattr(pg, "get_connection", connect)
+    return seen
+
+
+@pytest.mark.parametrize("name", _URL_COMMANDS)
+def test_the_option_wins_over_the_variable(tmp_path, monkeypatch, runner, name):
+    args, variable, option = _URL_COMMANDS[name]
+    seen = _connections(monkeypatch, tmp_path, fail=(_OPTION_URL, _VARIABLE_URL))
+    monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
+    monkeypatch.setenv(variable, _VARIABLE_URL)
+    result = runner.invoke(cli, [*args, option, _OPTION_URL])
+    assert result.exit_code == 1
+    assert seen[-1] == _OPTION_URL and _VARIABLE_URL not in seen
+
+
+def test_a_missing_source_is_never_taken_from_the_destination(tmp_path, monkeypatch, runner):
+    seen = _connections(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPRINTCTL_URL", _VARIABLE_URL)
+    for args in ([], ["--url", _OPTION_URL]):
+        result = runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes", *args])
+        assert result.exit_code == 1 and "Set SPRINTCTL_SOURCE_URL, or pass --source-url" in result.output
+    monkeypatch.delenv("SPRINTCTL_URL")
+    monkeypatch.setenv("SPRINTCTL_SOURCE_URL", _VARIABLE_URL)
+    result = runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes"])
+    assert result.exit_code == 1 and "destination Postgres URL required. Set SPRINTCTL_URL" in result.output
+    assert seen == []
+
+
+def test_backfill_reads_the_source_and_asks_before_it_writes_the_destination(tmp_path, monkeypatch, runner):
+    seen = _connections(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPRINTCTL_SOURCE_URL", "postgresql://src.invalid/w")
+    monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
+    counts, written = iter([{"sprint": 1}, {"sprint": 0}] * 2), []
+    monkeypatch.setattr(pg, "backfill_repo_row_counts", lambda _conn, _repo: next(counts))
+    monkeypatch.setattr(project_deps, "count_active", lambda _conn, _repo: 0)
+    monkeypatch.setattr(pg, "export_from_postgres", lambda _conn, _repo: [])
+
+    def write(*_args, **_kwargs):
+        written.append(True)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(pg, "import_ndjson", write)
+    refused = runner.invoke(cli, ["remote-backfill", "--repo-id", "r"], input="n\n")
+    assert "Proceed?" in refused.output and "Aborted." in refused.output and written == []
+    runner.invoke(cli, ["remote-backfill", "--repo-id", "r", "--yes"])
+    assert written == [True]
+    assert seen == ["postgresql://src.invalid/w", "postgresql://dest.invalid/w"] * 2
+
+
+def test_a_misplaced_source_url_is_sent_to_the_right_place():
+    message = connection_errors.misplaced_connection_string(
+        ["remote-backfill", "--repo-id", "r", f"SPRINTCTL_SOURCE_URL={_SECRET_URL}"], {})
+    for place in ("SPRINTCTL_URL", "--url", "SPRINTCTL_SOURCE_URL", "--source-url"):
+        assert place in message.split("pass one only")[1]
+    assert "s3cret" not in message
