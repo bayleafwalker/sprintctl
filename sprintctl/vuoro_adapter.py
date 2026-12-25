@@ -40,6 +40,7 @@ from . import delegation as _delegation
 from . import project_dep_schema as _project_dep_schema
 from . import releases as _releases
 from . import unbound as _unbound
+from . import write_scope as _write_scope
 from .application import (
     SUPPORTED_BATCH_TYPES,
     ApplicationRejection,
@@ -1355,6 +1356,11 @@ _PROJECT_DEP_RESULT: dict[str, Any] = {
     "blocked": _ITEM_REFERENCE,
 }
 
+_SCOPE_HOLDER_PROPERTIES = {
+    "id": {"type": "integer"}, "item_id": {"type": "integer"}, "actor": {"type": "string"},
+}
+
+
 WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
     WorkOperationContract(
         "work.identity.current",
@@ -2350,6 +2356,38 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
                         "additionalProperties": False,
                     },
                 },
+            },
+        ),
+        "work:read",
+        "read",
+        "not-allowed",
+    ),
+    WorkOperationContract(
+        "work.read.write-scope-overlaps",
+        _object_schema({}),
+        _result_schema(
+            ("reservations_compared", "overlaps", "unknown_scope", "pairs_not_compared"),
+            {
+                "reservations_compared": {"type": "integer", "minimum": 0},
+                "pairs_not_compared": {"type": "integer", "minimum": 0},
+                "overlaps": {"type": "array", "items": _object_schema(
+                    {
+                        "reservations": {"type": "array", "minItems": 2, "maxItems": 2, "items": _object_schema(
+                            _SCOPE_HOLDER_PROPERTIES, required=("id", "item_id", "actor"))},
+                        "same_item": {"type": "boolean"},
+                        "patterns": {
+                            "type": "array", "minItems": 1, "maxItems": _write_scope.MAX_REPORTED_PAIRS,
+                            "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}},
+                        },
+                        "pattern_pairs": {"type": "integer", "minimum": 1},
+                    },
+                    required=("reservations", "same_item", "patterns", "pattern_pairs"),
+                )},
+                "unknown_scope": {"type": "array", "items": _object_schema(
+                    {**_SCOPE_HOLDER_PROPERTIES,
+                     "reason": {"enum": ["none-declared", "invalid-stored-scope", "no-release"]}},
+                    required=("id", "item_id", "actor", "reason"),
+                )},
             },
         ),
         "work:read",

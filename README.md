@@ -78,6 +78,8 @@ sprintctl next-work --json --explain
 
 # 3. Reserve, then explicitly start work
 sprintctl reservation reserve --item-id 1 --actor codex-session-1 --json
+# Which declared write scopes overlap, and which are unknown (refuses nothing)
+sprintctl reservation overlaps
 
 # Reservations are advisory; activation is a separate CAS transition.
 REV=$(sprintctl item show --id 1 --json | jq -r '.item.status_revision')

@@ -53,7 +53,7 @@ def test_pattern_grammar(pattern, path, covered):
 
 
 @pytest.mark.parametrize("pattern", [
-    "", "/", "/abs", "./src", "src/./a", "../up", "src/../etc", "src//a", "src//", "!src",
+    "", "/", "/abs", "./src", "src/./a", "../up", "src/../etc", "src//a//b", "src///a", "src//", "//a", "s c//a", "-src//a", "src//!a", "src//../a", "!src",
     "src\\a", "a\0b", "a**", "src/**.py", "x" * 1025, 3, None,
 ])
 def test_invalid_patterns_are_refused(pattern):

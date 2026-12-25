@@ -374,6 +374,18 @@ def read_repositories(served_profile: ServedProfile, *, repo_id: str) -> dict[st
     )
 
 
+def read_write_scope_overlaps(served_profile: ServedProfile, *, repo_id: str) -> dict[str, Any] | None:
+    """Invoke ``work.read.write-scope-overlaps``; None when the server does not offer it."""
+    try:
+        return asyncio.run(
+            _invoke_operation(served_profile, "work.read.write-scope-overlaps", {}, repo_id=repo_id)
+        )
+    except Exception as exc:  # the client's error type needs the served extra
+        if type(exc).__name__ != "OperationNotFoundError":
+            raise
+        return None
+
+
 def read_context(
     served_profile: ServedProfile, *, repo_id: str, sprint_id: int | None = None
 ) -> dict[str, Any]:
@@ -1005,6 +1017,7 @@ __all__ = [
     "read_repositories",
     "read_sprint",
     "read_sprints",
+    "read_write_scope_overlaps",
     "sprint_create",
     "sprint_kind",
 ]
