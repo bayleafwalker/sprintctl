@@ -29,9 +29,9 @@ from sprintctl.historical_source import (
     _fields,
     _need,
     _sha,
-    prepare_index_gap,
     prepare_raw_line,
 )
+from sprintctl.index_source_material import prepare_index_material_batch
 
 MAPPING_REVISION = "s4-shard-material/v1"
 SHARD = re.compile(r"_artifacts/(?:[^/]+/)*audit/[^/]+\.ndjson")
@@ -154,8 +154,12 @@ def _load(directory: Path, manifest_sha256: str):
     return records, report, _sha(raw_report)
 
 
-def _class(row: dict) -> str:
+def _class(raw: bytes, row: dict) -> str:
     if row["event_id"] is None:
+        return UNSUPPORTED
+    # The store keeps this key as text; auditctl's strict preflight wants a non-empty string.
+    key = json.loads(raw).get("idempotency_key", "none")
+    if not isinstance(key, str) or not key.strip():
         return UNSUPPORTED
     if row["validation"] == "empty-runtime-session" and row["origin_stream_id"] is not None:
         return INCOMPATIBLE
@@ -164,21 +168,46 @@ def _class(row: dict) -> str:
     return UNSUPPORTED
 
 
-def review(directory: Path, manifest_sha256: str, index_gaps: list[dict]) -> tuple[bytes, dict]:
-    """What a reviewer must accept. The same inputs always give the same bytes."""
+def _cited(manifest_sha256: str, report_sha256: str, review_ref: str) -> dict:
+    return {
+        "manifest_sha256": manifest_sha256, "source_report_sha256": report_sha256,
+        "mapping_revision": MAPPING_REVISION, "review_ref": review_ref,
+    }
+
+
+def _index_materials(index, manifest_sha256: str, review_ref: str) -> list[bytes]:
+    """Surviving index rows with every stored value, each citing its own auditctl report."""
+    return [
+        material
+        for repo_id, report, carrier in index
+        for material in prepare_index_material_batch(
+            carrier_raw=carrier, expected_carrier_sha256=_sha(carrier),
+            report_raw=report, expected_report_sha256=_sha(report), source_repo_id=repo_id,
+            review=_cited(manifest_sha256, _sha(report), review_ref),
+        )
+    ]
+
+
+def review(directory: Path, manifest_sha256: str, index: Sequence[tuple]) -> tuple[bytes, dict]:
+    """What a reviewer must accept. The same inputs always give the same bytes.
+
+    `index` holds (repo_id, report, material): auditctl's index-source-preflight
+    report and the index-source-material made from it.
+    """
     records, report, report_sha256 = _load(directory, manifest_sha256)
+    index = sorted(index, key=lambda entry: (entry[0], _sha(entry[1])))
     gaps = report["stream_gaps"]
     seen = set()
-    for entry in index_gaps:
-        _fields(entry, {"binding", "source_row"})
-        position = entry["source_row"]["origin_stream_id"], entry["source_row"]["origin_seq"]
+    for material in _index_materials(index, manifest_sha256, "not reviewed yet"):
+        row = json.loads(material)["source_row"]
+        position = row["origin_stream_id"], row["origin_seq"]
         _need(
             position not in seen
             and any(
                 gap["origin_stream_id"] == position[0] and gap["after"] < position[1] < gap["before"]
                 for gap in gaps
             ),
-            "index gap is repeated or its position is not missing",
+            "index row is repeated or its position is not missing",
         )
         seen.add(position)
     value = {
@@ -187,7 +216,7 @@ def review(directory: Path, manifest_sha256: str, index_gaps: list[dict]) -> tup
         "source_manifest_sha256": manifest_sha256,
         "source_report_sha256": report_sha256,
         "lines": len(records),
-        "classes": dict(Counter(_class(row) for _, _, row, _ in records)),
+        "classes": dict(Counter(_class(raw, row) for raw, _, row, _ in records)),
         "exact_duplicate_copies": report["exact_duplicate_copies"],
         "conflicts": {
             key: report[key]
@@ -196,15 +225,29 @@ def review(directory: Path, manifest_sha256: str, index_gaps: list[dict]) -> tup
             )
         },
         "stream_gaps": gaps,
-        "index_gaps": index_gaps,
+        "index_rows": [
+            {
+                "source_repo_id": repo_id, "report_sha256": _sha(preflight),
+                "material_sha256": _sha(carrier), "rows": len(json.loads(carrier)["rows"]),
+            }
+            for repo_id, preflight, carrier in index
+        ],
     }
     summary = {
-        **{k: v for k, v in value.items() if k not in ("stream_gaps", "index_gaps")},
+        **value,
         "stream_gaps": len(gaps),
         "missing_positions": sum(gap["before"] - gap["after"] - 1 for gap in gaps),
-        "index_gaps": len(index_gaps),
+        "index_rows": len(seen),
     }
     return _canonical(value), summary
+
+
+def keep_index(directory: Path, index: Sequence[tuple]) -> None:
+    """Keep the auditctl files by digest; review.json names them."""
+    (directory / "index").mkdir(mode=0o700, exist_ok=True)
+    for _, *artifacts in index:
+        for data in artifacts:
+            _private(directory / "index" / f"{_sha(data)}.json", data)
 
 
 def _build_sha256() -> str:
@@ -217,21 +260,22 @@ def _build_sha256() -> str:
 def prepare(
     directory: Path, manifest_sha256: str, review_sha256: str, target: dict
 ) -> tuple[list[bytes], bytes, str]:
-    """Material in source order, then index gaps, plus the import manifest."""
+    """Material in source order, then index rows, plus the import manifest."""
     reviewed = (directory / "review.json").read_bytes()
     _need(_sha(reviewed) == review_sha256, "review digest mismatch")
-    index_gaps = json.loads(reviewed)["index_gaps"]
-    expected, summary = review(directory, manifest_sha256, index_gaps)
+    index = [
+        (entry["source_repo_id"], *(
+            (directory / "index" / f"{entry[key]}.json").read_bytes()
+            for key in ("report_sha256", "material_sha256")
+        ))
+        for entry in json.loads(reviewed)["index_rows"]
+    ]
+    expected, summary = review(directory, manifest_sha256, index)
     _need(expected == reviewed, "review does not match the frozen source")
     _need(UNSUPPORTED not in summary["classes"], "source has lines without a supported class")
     _need(not any(summary["conflicts"].values()), "source has conflicting identities")
     _fields(target, TARGET_FIELDS)
-    binding = {
-        "manifest_sha256": manifest_sha256,
-        "source_report_sha256": summary["source_report_sha256"],
-        "mapping_revision": MAPPING_REVISION,
-        "review_ref": f"sha256:{review_sha256}",
-    }
+    binding = _cited(manifest_sha256, summary["source_report_sha256"], f"sha256:{review_sha256}")
     records, _, _ = _load(directory, manifest_sha256)
     materials = [
         prepare_raw_line(
@@ -239,7 +283,7 @@ def prepare(
         )
         for raw, where, row, domain in records
     ]
-    materials += [prepare_index_gap(review=binding, **entry) for entry in index_gaps]
+    materials += _index_materials(index, manifest_sha256, binding["review_ref"])
     manifest, digest = historical_import.prepare_manifest(
         basis={
             **target,
@@ -282,7 +326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         step = commands.add_parser(name)
         step.add_argument("--source-manifest-sha256", required=True)
         if name == "review":
-            step.add_argument("--index-gaps", type=Path, help="JSON list of {binding, source_row}")
+            step.add_argument("--index", nargs=3, action="append", default=[],
+                              metavar=("REPO_ID", "REPORT", "MATERIAL"))
         else:
             step.add_argument("--review-sha256", required=True)
             step.add_argument("--target", type=Path, required=True, help="JSON import target")
@@ -292,8 +337,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "freeze":
             result = freeze(args.source, args.directory, args.record_digest_domain)
         elif args.command == "review":
-            index_gaps = json.loads(args.index_gaps.read_bytes()) if args.index_gaps else []
-            data, result = review(args.directory, args.source_manifest_sha256, index_gaps)
+            index = [
+                (repo_id, Path(report).read_bytes(), Path(material).read_bytes())
+                for repo_id, report, material in args.index
+            ]
+            data, result = review(args.directory, args.source_manifest_sha256, index)
+            keep_index(args.directory, index)
             _private(args.directory / "review.json", data)
             result = {"review_sha256": _sha(data), **result}
         else:
