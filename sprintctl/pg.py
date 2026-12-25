@@ -8478,7 +8478,10 @@ def _lock_outcome_basis_tables(cur: Any) -> None:
     # Fixed order before item/lease rows. SUE permits ordinary DML and blocks
     # constraint/trigger DDL, including on FK source tables used by imports.
     # Respect stricter caller settings; every lock/statement remains bounded.
-    for setting, milliseconds in (("lock_timeout", 1000), ("statement_timeout", 5000)):
+    # Autovacuum holds the same lock mode on a table it works on. It is told to
+    # give way only after a waiter's deadlock_timeout (1 s by default), so a
+    # shorter wait here would fail until autovacuum has finished.
+    for setting, milliseconds in (("lock_timeout", 3000), ("statement_timeout", 5000)):
         cur.execute(
             "SELECT set_config(%s, CASE WHEN current_setting(%s)::interval = interval '0' "
             "OR current_setting(%s)::interval > %s * interval '1 millisecond' "
