@@ -111,6 +111,26 @@ def _fill_source(conn):
     conn.commit()
 
 
+#: Integer id columns outside the copied tables that name something else.
+NOT_A_COPIED_ROW = {
+    ("agent_observation", "observation_id"), ("ingest_record", "ingest_id"), ("session_note", "note_id"),  # own keys
+    ("terminal_recovery_ledger", "claim_id"),  # a live claim; an append writes only claim history
+    ("work_outcome_report", "decision_id"),  # an append that brought decisions cannot be undone
+}
+REQUEST = "req_" + "0" * 26
+
+
+def _attach_request(conn, item_id):
+    """A request that depends on an item: the table has no foreign key to it."""
+    conn.execute(
+        "INSERT INTO operator_request (repo_id, workspace_id, request_id, requester_principal_id, revision, "
+        "material_revision, state, packet, packet_digest, publish_digest, created_at, updated_at) "
+        "VALUES (%s, 'w', %s, 'p', 1, 1, 'open', '{}', 'd', 'd', now(), now())", (REPO, REQUEST))
+    conn.execute(
+        "INSERT INTO operator_request_dependant (repo_id, workspace_id, request_id, work_item_id, session_id, "
+        "work_revision, state, attached_at) VALUES (%s, 'w', %s, %s, 's', 'v', 'active', now())",
+        (REPO, REQUEST, item_id))
+
 SOURCE_COUNTS = {"sprint": 2, "track": 2, "work_item": 3, "event": 2, "ref": 1, "dep": 1, "claim_history": 1}
 
 
@@ -271,8 +291,13 @@ def test_an_export_file_stands_in_for_the_source(world, tmp_path):
 
     before = world.everything()
     damaged = tmp_path / "damaged.json"
-    damaged.write_text(path.read_text().replace("item 11", "item 1l"))
-    assert "damaged" in run("--append", file=damaged).output
+    text = path.read_text()
+    for change in (("item 11", "item 1l"), ('"ingest_repo_cursor": 1', ""), ('"sprint": 2', '"sprint": 999'),
+                   (f'"repo_id": "{REPO}", "source_counts"', '"source_counts"'), ("{", "")):
+        assert change[0] in text
+        damaged.write_text(text.replace(*change, 1))
+        refused = run("--append", "--dry-run", file=damaged)
+        assert refused.exit_code == 1 and "damaged" in refused.output, change
     assert world.everything() == before
     report = json.loads(run("--append").output)
     # The file and the database are the same source, whichever is used next.
@@ -357,6 +382,135 @@ def test_undo_refuses_while_another_table_names_an_appended_item(current):
     after = current.everything()
     assert "project_dep (1)" in current.run("--undo-append", report["import_id"], ok=False)
     assert current.everything() == after
+
+
+def test_undo_sees_a_request_that_names_an_item_without_a_foreign_key(current):
+    report = current.run("--append")
+    _attach_request(current.conn, current.item(11)["id"])
+    current.conn.commit()
+    after = current.everything()
+    assert "operator_request_dependant (1)" in current.run("--undo-append", report["import_id"], ok=False)
+    assert current.everything() == after
+
+
+def test_every_column_that_can_name_an_appended_row_is_known(current):
+    """A new integer id column must be recognised by the undo, or be added here on purpose."""
+    with current.store.conn.cursor() as cur:
+        seen = {(link["child"].split(".")[-1], link["column_name"]) for link in history_append._outside_links(cur)}
+    current.store.conn.rollback()
+    columns = {(r["relname"], r["attname"]) for r in current.query(
+        "SELECT c.relname, a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid "
+        "WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND a.attnum > 0 "
+        "AND NOT a.attisdropped AND a.atttypid IN ('int8'::regtype, 'int4'::regtype) "
+        "AND a.attname ~ '_id$' AND c.relname <> ALL(%s)", list(pg._EXPORT_TABLES))}
+    assert ("operator_request_dependant", "work_item_id") in seen
+    assert columns - seen == NOT_A_COPIED_ROW
+
+
+@pytest.mark.parametrize("attached", ["event", "request"])
+def test_undo_gives_way_to_an_open_transaction_and_then_refuses(current, attached):
+    report = current.run("--append")
+    item = current.item(11)
+    writer = current.new_store().conn
+    if attached == "event":
+        writer.execute(
+            "INSERT INTO event (repo_id, sprint_id, work_item_id, source_type, actor, event_type) "
+            "VALUES (%s, %s, %s, 'actor', 'a', 'note')", (REPO, item["sprint_id"], item["id"]))
+    else:
+        _attach_request(writer, item["id"])
+    assert "another session is writing" in current.run("--undo-append", report["import_id"], ok=False)
+    writer.commit()
+    assert "nothing was deleted" in current.run("--undo-append", report["import_id"], ok=False)
+    assert current.item(11)["id"] == item["id"]
+
+
+def test_a_writer_that_would_deadlock_with_an_undo_is_not_ended(current, monkeypatch):
+    report = current.run("--append")
+    item = current.item(11)
+    writer = current.new_store().conn
+    writer.execute("SELECT 1 FROM work_item WHERE id = %s FOR UPDATE", (item["id"],))
+    real, failures = history_append._hold_outside_tables, []
+
+    def attach():
+        try:
+            _attach_request(writer, item["id"])
+            writer.commit()
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            failures.append(exc)
+
+    thread = threading.Thread(target=attach)
+
+    def hold_then_let_the_writer_wait(cur):
+        links = real(cur)
+        thread.start()
+        thread.join(0.2)
+        assert thread.is_alive()
+        return links
+
+    monkeypatch.setattr(history_append, "_hold_outside_tables", hold_then_let_the_writer_wait)
+    assert "another session is writing" in current.run("--undo-append", report["import_id"], ok=False)
+    thread.join(30)
+    assert failures == []
+    assert current.item(11)["id"] == item["id"]
+
+
+@pytest.mark.parametrize("action", ["append", "undo"])
+def test_a_lost_answer_to_the_commit_is_not_called_a_failure(current, monkeypatch, action):
+    report = current.run("--append") if action == "undo" else None
+    real = history_append._commit
+
+    class Dropped:
+        """Commits at the server, then loses the connection before the answer."""
+
+        def __init__(self, conn):
+            self.conn = conn
+
+        def commit(self):
+            self.conn.commit()
+            self.conn.close()
+            raise pg.psycopg.OperationalError("server closed the connection unexpectedly")
+
+    monkeypatch.setattr(history_append, "_commit", lambda conn, what: real(Dropped(conn), what))
+    command = ["--append"] if action == "append" else ["--undo-append", report["import_id"]]
+    assert "its result is unknown; run the same command again" in current.run(*command, ok=False)
+    monkeypatch.setattr(history_append, "_commit", real)
+    if action == "append":
+        assert current.run(*command)["state"] == "already-appended"
+    else:
+        assert "no append" in current.run(*command, ok=False)
+
+
+@pytest.mark.parametrize("payload", ["[1]", "[]", "null", '{"n": 0.12345678901234567890123}'])
+def test_a_payload_that_would_change_on_the_way_is_refused(current, payload):
+    current.source_conn.execute("UPDATE event SET payload = %s::jsonb WHERE id = 21", (payload,))
+    current.source_conn.commit()
+    before = current.everything()
+    for args in (["--append", "--dry-run"], ["--append"]):
+        assert "payload of event 21 cannot be copied exactly" in current.run(*args, ok=False)
+    assert current.everything() == before
+
+
+def test_large_and_foreign_payloads_arrive_as_they_are(current):
+    payload = '{"big": 123456789012345678901234567890, "f": 0.1, "e": 1e300, "t": "\u00e9\U0001d11e", "l": [1, null]}'
+    current.source_conn.execute("UPDATE event SET payload = %s::jsonb WHERE id = 21", (payload,))
+    current.source_conn.commit()
+    current.run("--append")
+    [same] = current.query("SELECT payload = %s::jsonb AS same FROM event WHERE event_type = 'backlog-refinement'",
+                           payload)
+    assert same["same"] is True
+
+
+def test_an_ordinary_copy_that_may_not_read_the_claims_says_so(schemas):
+    make, connect = schemas
+    source, dest = make("src"), make("dst")
+    source_conn, conn = connect(source), connect(dest)
+    _fill_source(source_conn)
+    source_conn.execute("REVOKE SELECT ON claim FROM CURRENT_USER")
+    source_conn.commit()
+    pg_migrations.migrate_schema(pg.PgStore(conn, REPO))
+    result = CliRunner().invoke(cli, ["remote-backfill", "--repo-id", REPO, "--source-url", _url(source),
+                                     "--url", _url(dest), "--yes"])
+    assert result.exit_code == 1 and "could not read the source" in result.output
 
 
 def test_the_check_names_a_changed_and_a_missing_row(current):

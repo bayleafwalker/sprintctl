@@ -59,29 +59,57 @@ def read_source(conn: Any, repo_id: str) -> dict:
     counts = pg.backfill_repo_row_counts(conn, repo_id)
     if sum(counts.values()) != len(records):
         raise HistoryAppendError("the rows read from the source do not add up to its row counts")
+    _check_payloads(conn, repo_id, records)
     return {"format": SOURCE_FORMAT, "repo_id": repo_id, "source_counts": counts,
             "not_copied": pg.uncopied_row_counts(conn, repo_id),
             "source_digest": _digest(records), "records": records}
 
 
+def _check_payloads(conn: Any, repo_id: str, records: list[dict]) -> None:
+    """Refuse an event payload that would not arrive as it is.
+
+    The database compares: it keeps numbers that Python rounds when it reads
+    them. An import also turns an empty list and null into an empty object.
+    """
+    events = [record["data"] for record in records if record["table"] == "event"]
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT e.id FROM event e JOIN unnest(%s::bigint[], %s::text[]) AS r(id, payload) ON r.id = e.id "
+            "WHERE e.repo_id = %s AND (e.payload IS DISTINCT FROM r.payload::jsonb "
+            "OR jsonb_typeof(e.payload) <> 'object') ORDER BY e.id",
+            ([event["id"] for event in events], [json.dumps(event["payload"]) for event in events], repo_id),
+        )
+        altered = [str(row["id"]) for row in cur.fetchall()]
+    if altered:
+        raise HistoryAppendError(
+            f"the payload of event {', '.join(altered[:10])} cannot be copied exactly "
+            f"({len(altered)} in total): it is not an object, or has a number with too many digits"
+        )
+
+
 def write_source_file(source: dict, path: str) -> None:
     """Store a source where its database cannot be reached. The file holds record contents."""
+    document = _plain(source)
+    document["file_digest"] = _digest(document)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as out:
-        json.dump(_plain(source), out, ensure_ascii=False)
+        json.dump(document, out, ensure_ascii=False)
         out.flush()
         os.fsync(out.fileno())
 
 
 def read_source_file(path: str, repo_id: str) -> dict:
-    with open(path, encoding="utf-8") as stream:
-        source = json.load(stream)
+    try:
+        with open(path, encoding="utf-8") as stream:
+            source = json.load(stream)
+    except ValueError as exc:
+        raise HistoryAppendError("the source file is damaged: it is not valid JSON") from exc
     if not isinstance(source, dict) or source.get("format") != SOURCE_FORMAT:
         raise HistoryAppendError("the source file is not one that remote-backfill --export-file wrote")
+    if source.pop("file_digest", None) != _digest(source):
+        raise HistoryAppendError("the source file is damaged: its content digest differs")
     if source["repo_id"] != repo_id:
         raise HistoryAppendError(f"the source file holds {source['repo_id']!r}, not {repo_id!r}")
-    if _digest(source["records"]) != source["source_digest"]:
-        raise HistoryAppendError("the source file is damaged: its content digest differs")
     return source
 
 
@@ -264,9 +292,9 @@ def append(store: Any, records: list[dict]) -> dict:
             receipt_id = _add_event(cur, repo_id, receipt_sprint, None,
                                     contracts.HISTORY_APPENDED_EVENT_TYPE, payload)
             cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
-        conn.commit()
+        _commit(conn, "append")
     except Exception:
-        conn.rollback()
+        _rollback(conn)
         raise
     return {"state": "appended", "import_id": import_id, "receipt_event_id": receipt_id,
             "appended": counts, "origin_events": origin_events, "open_items": _open_items(records, id_maps)}
@@ -278,6 +306,21 @@ def _open_items(records: list[dict], id_maps: dict[str, dict[int, int]]) -> dict
         str(record["data"]["id"]): id_maps["work_item"][int(record["data"]["id"])]
         for record in records if record["table"] == "work_item" and record["data"]["status"] != "done"
     }
+
+
+def _rollback(conn: Any) -> None:
+    if not conn.closed:  # a lost connection has nothing left to roll back
+        conn.rollback()
+
+
+def _commit(conn: Any, what: str) -> None:
+    try:
+        conn.commit()
+    except pg.psycopg.OperationalError as exc:
+        raise HistoryAppendError(
+            f"the connection failed while the {what} was being stored, so its result is unknown; "
+            "run the same command again to find out"
+        ) from exc
 
 
 def _add_event(cur: Any, repo_id: str, sprint_id: int, item_id: int | None, kind: str, payload: dict) -> int:
@@ -420,37 +463,64 @@ def _footprint(cur: Any, repo_id: str, id_maps: dict, *, receipt: dict | None = 
     return columns, _digest(rows)
 
 
-def _outside_references(cur: Any, repo_id: str, id_maps: dict) -> dict[str, int]:
-    """Rows of other tables that name an appended row; a delete would take them along."""
+#: What an integer column points at, by its name. Not every such column has a foreign key.
+_NAMED_PARENTS = {
+    "work_item": r"(^|_)item_id$", "sprint": r"(^|_)sprint_id$",
+    "track": r"(^|_)track_id$", "event": r"(^|_)event_id$",
+}
+
+
+def _outside_links(cur: Any) -> list[dict]:
+    """Columns outside the copied tables that name a sprint, track, item or event."""
+    cur.execute(
+        "SELECT c.oid::regclass::text AS child, a.attname::text AS column_name, p.parent "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+        "AND a.atttypid IN ('int8'::regtype, 'int4'::regtype) "
+        "JOIN unnest(%s::text[], %s::text[]) AS p(parent, pattern) ON a.attname ~ p.pattern "
+        "OR EXISTS (SELECT 1 FROM pg_constraint k JOIN pg_class t ON t.oid = k.confrelid "
+        "  WHERE k.contype = 'f' AND k.conrelid = c.oid AND t.relname = p.parent "
+        "  AND t.relnamespace = c.relnamespace AND EXISTS (SELECT 1 FROM unnest(k.conkey, k.confkey) AS f(own, their) "
+        "  JOIN pg_attribute x ON x.attrelid = k.confrelid AND x.attnum = f.their AND x.attname = 'id' "
+        "  WHERE f.own = a.attnum)) "
+        "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND c.relname <> ALL(%s) "
+        "ORDER BY 1, 2, 3",
+        (list(_NAMED_PARENTS), list(_NAMED_PARENTS.values()), [*pg._EXPORT_TABLES, "claim"]),
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
+def _hold_outside_tables(cur: Any) -> list[dict]:
+    """Let no new outside reference appear until the undo has ended.
+
+    A row lock on an item does not hold back a table that names it without a
+    foreign key, so writers to these tables wait for the moment an undo takes.
+    The undo gives up before PostgreSQL looks for a deadlock (after 1 s), so no
+    other session's transaction is ended because of it.
+    """
+    cur.execute("SET LOCAL lock_timeout = '500ms'")
+    links = _outside_links(cur)
+    for child in sorted({link["child"] for link in links}):
+        cur.execute(f"LOCK TABLE {child} IN SHARE MODE")
+    return links
+
+
+def _outside_references(cur: Any, repo_id: str, id_maps: dict, links: list[dict]) -> dict[str, int]:
+    """Rows of other tables that name an appended row; they would be lost or left dangling."""
     cur.execute(
         f"SELECT id FROM event WHERE repo_id = %(repo)s AND ({_FOOTPRINT['event']})",  # noqa: S608
         {"repo": repo_id, "sprint": list(id_maps["sprint"].values()),
          "work_item": list(id_maps["work_item"].values())},
     )
-    events = [row["id"] for row in cur.fetchall()]
-    cur.execute(
-        "SELECT c.conrelid::regclass::text AS child, p.relname AS parent, "
-        " (SELECT array_agg(a.attname::text ORDER BY k.n) FROM unnest(c.conkey) WITH ORDINALITY k(num, n) "
-        "  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.num) AS child_columns, "
-        " (SELECT array_agg(a.attname::text ORDER BY k.n) FROM unnest(c.confkey) WITH ORDINALITY k(num, n) "
-        "  JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.num) AS parent_columns "
-        "FROM pg_constraint c JOIN pg_class p ON p.oid = c.confrelid "
-        "JOIN pg_class ch ON ch.oid = c.conrelid "
-        "WHERE c.contype = 'f' AND c.confrelid = ANY(ARRAY(SELECT to_regclass(t)::oid FROM unnest(%s::text[]) t)) "
-        "AND ch.relname <> ALL(%s)",
-        # An undo has already been refused if the append wrote to an append-only table.
-        ([table for table in pg._EXPORT_TABLES if table not in _APPEND_ONLY], list(pg._EXPORT_TABLES)),
-    )
+    ids = {table: list(id_maps[table].values()) for table in _NAMED_PARENTS}
+    ids["event"] = [row["id"] for row in cur.fetchall()]
     found: dict[str, int] = {}
-    for link in cur.fetchall():
-        ids = events if link["parent"] == "event" else list(id_maps[link["parent"]].values())
-        pairs = dict(zip(link["parent_columns"], link["child_columns"]))
-        if "id" not in pairs:
-            raise HistoryAppendError(f"cannot tell whether {link['child']} uses an appended {link['parent']}")
-        where, params = f'"{pairs["id"]}" = ANY(%s)', [ids]
-        if "repo_id" in pairs:
-            where, params = where + f' AND "{pairs["repo_id"]}" = %s', [ids, repo_id]
-        cur.execute(f"SELECT count(*) AS n FROM {link['child']} WHERE {where}", params)  # noqa: S608
+    for link in links:
+        # Ids are unique in the whole database, so the repository does not matter.
+        cur.execute(
+            f'SELECT count(*) AS n FROM {link["child"]} WHERE "{link["column_name"]}" = ANY(%s)',  # noqa: S608
+            (ids[link["parent"]],),
+        )
         count = int(cur.fetchone()["n"])
         if count:
             found[link["child"]] = found.get(link["child"], 0) + count
@@ -468,13 +538,14 @@ def undo(store: Any, import_id: str, *, dry_run: bool = False) -> dict:
             held = [table for table in _APPEND_ONLY if id_maps[table]]
             if held:
                 raise HistoryAppendError(f"the append wrote {', '.join(held)}, which are append-only; it cannot be undone")
+            links = _hold_outside_tables(cur)
             _columns, now = _footprint(cur, repo_id, id_maps, receipt=receipt)
             if now != receipt["payload"]["footprint_digest"]:
                 raise HistoryAppendError(
                     "the appended sprints or items have changed since the append, or something was added to "
                     "them; nothing was deleted. Close items that are not wanted instead"
                 )
-            outside = _outside_references(cur, repo_id, id_maps)
+            outside = _outside_references(cur, repo_id, id_maps, links)
             if outside:
                 raise HistoryAppendError(
                     "other records name the appended rows: "
@@ -496,8 +567,14 @@ def undo(store: Any, import_id: str, *, dry_run: bool = False) -> dict:
         if dry_run:
             conn.rollback()
         else:
-            conn.commit()
+            _commit(conn, "undo")
+    except pg.psycopg.errors.LockNotAvailable as exc:
+        _rollback(conn)
+        raise HistoryAppendError(
+            "another session is writing to the appended items or to a table that can name them; "
+            "nothing was deleted. Run the command again"
+        ) from exc
     except Exception:
-        conn.rollback()
+        _rollback(conn)
         raise
     return {"import_id": import_id, "state": "would-undo" if dry_run else "undone", "removed": removed}

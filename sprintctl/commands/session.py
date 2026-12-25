@@ -1644,9 +1644,15 @@ def remote_backfill_cmd(
                           dry_run=dry_run, skip_confirm=skip_confirm, as_json=as_json)
         return
 
-    source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
-    not_copied = _pg.uncopied_row_counts(source_store.conn, repo_id)
-    omitted = _project_deps.count_active(source_store.conn, repo_id)
+    try:
+        source_counts = _pg.backfill_repo_row_counts(source_store.conn, repo_id)
+        not_copied = _pg.uncopied_row_counts(source_store.conn, repo_id)
+        omitted = _project_deps.count_active(source_store.conn, repo_id)
+    except _pg.psycopg.Error as e:
+        click.echo(f"Error: could not read the source: {_redacted_postgres_error(e)}", err=True)
+        source_store.conn.close()
+        dest_store.conn.close()
+        sys.exit(1)
     if sum(source_counts.values()) == 0:
         click.echo(f"Error: no rows found for repo_id '{repo_id}' at the source.", err=True)
         source_store.conn.close()

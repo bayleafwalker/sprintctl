@@ -150,6 +150,8 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
   not rewritten.
 - The append is one transaction and compares every stored row with its source
   before it commits. Other sessions can keep working.
+- An event payload that would not arrive exactly as it is, such as a number with
+  too many digits, is refused before anything is written.
 - A repeat with the same source writes nothing. If the source has changed since,
   or only part of it is there, the command refuses.
 - `not copied` lists the source tables that have rows but are not part of a copy.
@@ -161,9 +163,12 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
 - The check compares by UUID and content. It also names appended rows that were
   changed on purpose afterwards, so run it directly after the append.
 - The undo deletes only what the append added. It refuses if an appended sprint
-  or item has changed, or anything was added to one; close unwanted items with a
-  reason instead. It also refuses if the append brought decisions or releases,
-  which are append-only; `--dry-run` says so beforehand.
+  or item has changed, anything was added to one, or another record names one;
+  close unwanted items with a reason instead. It also refuses if the append
+  brought decisions or releases, which are append-only; `--dry-run` says so
+  beforehand. While the undo runs, writes to tables that can name an item wait
+  for a moment; if another session is writing already, the undo stops and can be
+  run again.
 
 Treat these as explicitly authorized operational procedures. They are not a
 supported way to resume work, read work state, or mutate shared sprint state.
