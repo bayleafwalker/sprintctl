@@ -26,6 +26,10 @@ ACCEPTED_RESULT_IMPORTED_EVENT_TYPE = "accepted-result-imported"
 #: The owner's record of a refused redemption of an expired authorization.
 ATTEMPT_EXPIRED_EVENT_TYPE = "effect-attempt-redeem-expired"
 ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE = "effect-attempt-redeem-expired-imported"
+# Written by ``remote-backfill --append`` only: where an appended item came
+# from, and the receipt that a check or an undo of the append reads.
+ITEM_APPENDED_EVENT_TYPE = "item-history-appended"
+HISTORY_APPENDED_EVENT_TYPE = "repository-history-appended"
 # Request-scoped fields of an ``item-decided`` event.  They name a decision
 # row and a request of the source database, so imported history drops them.
 _ITEM_DECIDED_SOURCE_ONLY_FIELDS = ("idempotency_key", "decision_id")
@@ -41,6 +45,8 @@ _IMPORT_ONLY_EVENT_TYPES = {
     ITEM_EDITED_IMPORTED_EVENT_TYPE,
     ACCEPTED_RESULT_IMPORTED_EVENT_TYPE,
     ATTEMPT_EXPIRED_IMPORTED_EVENT_TYPE,
+    ITEM_APPENDED_EVENT_TYPE,
+    HISTORY_APPENDED_EVENT_TYPE,
 }
 
 # A generic event is a note: it can describe a decision but never be one.

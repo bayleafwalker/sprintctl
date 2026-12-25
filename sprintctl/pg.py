@@ -5879,7 +5879,75 @@ def export_from_postgres(
                 data = dict(row)
                 data.pop("repo_id", None)
                 records.append({"table": table, "repo_id": repo_id, "data": data})
+    # Dependants of nothing: claims may follow every other table.
+    records.extend(
+        {"table": "claim_history", "repo_id": repo_id, "data": row}
+        for row in _unarchived_claims(source_conn, repo_id)
+    )
     return records
+
+
+def _unarchived_claims(conn: Any, repo_id: str) -> list[dict]:
+    """Claims of a source older than schema 10, as migration 10 would archive them.
+
+    Such a source keeps them in ``claim``. The token is not read: it is a
+    credential, and the archive holds none.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT to_regclass('claim') IS NOT NULL AS live, "
+            "to_regclass('claim_history') IS NOT NULL AS archived"
+        )
+        tables = cur.fetchone()
+        if not tables["live"]:
+            return []
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = 'claim' AND column_name NOT IN ('repo_id', 'claim_token') "
+            "ORDER BY ordinal_position"
+        )
+        columns = ", ".join(f"c.{row['column_name']}" for row in cur.fetchall())
+        unarchived = (
+            " AND NOT EXISTS (SELECT 1 FROM claim_history h WHERE h.repo_id = c.repo_id AND h.id = c.id)"
+            if tables["archived"] else ""
+        )
+        cur.execute(
+            f"SELECT {columns} FROM claim c WHERE c.repo_id = %s{unarchived} ORDER BY c.id",  # noqa: S608
+            (repo_id,),
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
+def uncopied_row_counts(conn: Any, repo_id: str) -> dict[str, int | None]:
+    """Rows a repository copy leaves behind, per table, so that none is dropped silently.
+
+    A table without ``repo_id`` belongs to no repository; its whole count is
+    given. ``None`` marks a table this role may not read. Empty tables are left
+    out. The catalog is read directly: ``information_schema`` hides such tables.
+    """
+    counts: dict[str, int | None] = {}
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT c.relname::text AS name, has_table_privilege(c.oid, 'SELECT') AS readable, "
+            "EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'repo_id' "
+            "AND NOT a.attisdropped) AS scoped FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition "
+            "ORDER BY c.relname"
+        )
+        for table in cur.fetchall():
+            name = table["name"]
+            if name in _EXPORT_TABLES or name in ("claim", "schema_version"):
+                continue
+            if not table["readable"]:
+                counts[name] = None
+                continue
+            where, params = (" WHERE repo_id = %s", (repo_id,)) if table["scoped"] else ("", ())
+            cur.execute(f'SELECT count(*) AS n FROM "{name}"{where}', params)  # noqa: S608
+            count = int(cur.fetchone()["n"])
+            if count:
+                counts[name] = count
+    return counts
 
 
 def backfill_repo_row_counts(conn: Any, repo_id: str) -> dict[str, int]:
@@ -5895,6 +5963,7 @@ def backfill_repo_row_counts(conn: Any, repo_id: str) -> dict[str, int]:
             cur.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE repo_id = %s", (repo_id,))  # noqa: S608
             row = cur.fetchone()
             counts[table] = row["n"] if row else 0
+    counts["claim_history"] += len(_unarchived_claims(conn, repo_id))
     return counts
 
 
@@ -6114,6 +6183,43 @@ def _import_row(
     preserve_typed_authority: bool = False,
 ) -> int | None:
     """Insert one row into the named table, using OVERRIDING SYSTEM VALUE for identity columns."""
+    row = _prepare_import_row(
+        table, repo_id, data, source_event_id=source_event_id,
+        preserve_typed_authority=preserve_typed_authority,
+    )
+
+    cols = list(row.keys())
+    col_names = ", ".join(cols)
+    placeholders = ", ".join(["%s"] * len(cols))
+    values = [row[c] for c in cols]
+    suffix = " RETURNING id" if returning_id else ""
+
+    if "id" in row:
+        cur.execute(
+            f"INSERT INTO {table} ({col_names}) OVERRIDING SYSTEM VALUE VALUES ({placeholders}){suffix}",
+            values,
+        )
+    else:
+        cur.execute(
+            f"INSERT INTO {table} ({col_names}) VALUES ({placeholders}){suffix}",
+            values,
+        )
+
+    if returning_id:
+        result = cur.fetchone()
+        return result["id"] if result else None
+    return None
+
+
+def _prepare_import_row(
+    table: str,
+    repo_id: str,
+    data: dict,
+    *,
+    source_event_id: int | None = None,
+    preserve_typed_authority: bool = False,
+) -> dict:
+    """The row an import stores for one source row; ids and foreign keys are the caller's."""
     row = dict(data)
     row["repo_id"] = repo_id
 
@@ -6161,27 +6267,7 @@ def _import_row(
             if column in row and not isinstance(row[column], str):
                 row[column] = json.dumps(row[column])
 
-    cols = list(row.keys())
-    col_names = ", ".join(cols)
-    placeholders = ", ".join(["%s"] * len(cols))
-    values = [row[c] for c in cols]
-    suffix = " RETURNING id" if returning_id else ""
-
-    if "id" in row:
-        cur.execute(
-            f"INSERT INTO {table} ({col_names}) OVERRIDING SYSTEM VALUE VALUES ({placeholders}){suffix}",
-            values,
-        )
-    else:
-        cur.execute(
-            f"INSERT INTO {table} ({col_names}) VALUES ({placeholders}){suffix}",
-            values,
-        )
-
-    if returning_id:
-        result = cur.fetchone()
-        return result["id"] if result else None
-    return None
+    return row
 
 
 # ---------------------------------------------------------------------------

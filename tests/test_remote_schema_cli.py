@@ -315,6 +315,7 @@ def test_backfill_reads_the_source_and_asks_before_it_writes_the_destination(tmp
     monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
     counts, written = iter([{"sprint": 1}, {"sprint": 0}] * 2), []
     monkeypatch.setattr(pg, "backfill_repo_row_counts", lambda _conn, _repo: next(counts))
+    monkeypatch.setattr(pg, "uncopied_row_counts", lambda _conn, _repo: {})
     monkeypatch.setattr(project_deps, "count_active", lambda _conn, _repo: 0)
     monkeypatch.setattr(pg, "export_from_postgres", lambda conn, _repo: [conn.url])
 
@@ -336,3 +337,49 @@ def test_a_misplaced_source_url_is_sent_to_the_right_place():
     for place in ("SPRINTCTL_URL", "--url", "SPRINTCTL_SOURCE_URL", "--source-url"):
         assert place in message.split("pass one only")[1]
     assert "s3cret" not in message
+
+
+@pytest.mark.parametrize("args", [
+    ["--append", "--replace"], ["--append", "--undo-append", "x"], ["--verify-append", "x", "--undo-append", "x"],
+    ["--append", "--export-file", "x"],
+])
+def test_backfill_modes_exclude_each_other(tmp_path, monkeypatch, runner, args):
+    seen = _connections(monkeypatch, tmp_path)
+    result = runner.invoke(cli, ["remote-backfill", "--repo-id", "r", *args])
+    assert result.exit_code == 2 and "cannot be combined" in result.output
+    assert seen == []
+
+
+def test_an_undo_needs_only_the_destination_and_asks_first(tmp_path, monkeypatch, runner):
+    from sprintctl import history_append
+
+    seen, undone = _connections(monkeypatch, tmp_path), []
+    monkeypatch.setattr(history_append, "undo", lambda store, import_id, dry_run: undone.append(
+        (store.repo_id, import_id, dry_run)) or {"import_id": import_id, "state": "undone", "removed": {"ref": 2}})
+    command = ["remote-backfill", "--repo-id", "r", "--undo-append", "the-id"]
+    missing = runner.invoke(cli, command)
+    assert missing.exit_code == 1 and "Set SPRINTCTL_URL" in missing.output
+    monkeypatch.setenv("SPRINTCTL_URL", "postgresql://dest.invalid/w")
+    refused = runner.invoke(cli, command, input="n\n")
+    assert "Aborted." in refused.output and undone == []
+    done = runner.invoke(cli, [*command, "--yes"])
+    assert done.exit_code == 0 and "ref: 2 rows" in done.output
+    assert undone == [("r", "the-id", False)]
+    assert seen == ["postgresql://dest.invalid/w"] * 2
+
+
+def test_history_events_cannot_be_written_as_notes():
+    from sprintctl import contracts
+
+    for kind in (contracts.ITEM_APPENDED_EVENT_TYPE, contracts.HISTORY_APPENDED_EVENT_TYPE):
+        assert contracts.is_archive_only_event_type(kind)
+
+
+def test_a_source_file_goes_only_with_an_append_or_its_check(tmp_path, monkeypatch, runner):
+    seen = _connections(monkeypatch, tmp_path)
+    (tmp_path / "f.json").write_text("{}")
+    base = ["remote-backfill", "--repo-id", "r", "--source-file", "f.json"]
+    for args in ([], ["--replace"], ["--append", "--source-url", _OPTION_URL]):
+        result = runner.invoke(cli, [*base, *args])
+        assert result.exit_code == 2 and "--source-file goes with" in result.output
+    assert seen == []
