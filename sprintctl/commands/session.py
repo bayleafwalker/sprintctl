@@ -1889,6 +1889,9 @@ def _append_or_verify(source_store, source_file, dest_store, repo_id, verify_id,
         click.echo(f"Appended to '{repo_id}' as {result['import_id']}:" if done else f"Dry run: would append to '{repo_id}':")
         _echo_counts(source_counts)
         _echo_not_copied(not_copied)
+        if result["payloads_changed"]:
+            click.echo(f"  event payloads stored with new ids or in today's form: {result['payloads_changed']}"
+                       + (" (originals in the receipt)" if done else ""))
         for old, new in result.get("open_items", {}).items():
             click.echo(f"  open item: old #{old} is now #{new}")
         if not done and not result["can_be_undone"]:

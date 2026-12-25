@@ -298,6 +298,9 @@ def test_an_export_file_stands_in_for_the_source(world, tmp_path):
         damaged.write_text(text.replace(*change, 1))
         refused = run("--append", "--dry-run", file=damaged)
         assert refused.exit_code == 1 and "damaged" in refused.output, change
+    damaged.write_text("[" * 200_000)
+    refused = run("--append", "--dry-run", file=damaged)
+    assert refused.exit_code == 1 and "damaged" in refused.output
     assert world.everything() == before
     report = json.loads(run("--append").output)
     # The file and the database are the same source, whichever is used next.
@@ -408,7 +411,8 @@ def test_every_column_that_can_name_an_appended_row_is_known(current):
 
 
 @pytest.mark.parametrize("attached", ["event", "request"])
-def test_undo_gives_way_to_an_open_transaction_and_then_refuses(current, attached):
+def test_undo_gives_way_to_an_open_transaction_and_then_refuses(current, attached, monkeypatch):
+    monkeypatch.setattr(history_append, "UNDO_PATIENCE_SECONDS", 0.3)
     report = current.run("--append")
     item = current.item(11)
     writer = current.new_store().conn
@@ -418,18 +422,35 @@ def test_undo_gives_way_to_an_open_transaction_and_then_refuses(current, attache
             "VALUES (%s, %s, %s, 'actor', 'a', 'note')", (REPO, item["sprint_id"], item["id"]))
     else:
         _attach_request(writer, item["id"])
-    assert "another session is writing" in current.run("--undo-append", report["import_id"], ok=False)
+    assert "Run the command again" in current.run("--undo-append", report["import_id"], ok=False)
     writer.commit()
     assert "nothing was deleted" in current.run("--undo-append", report["import_id"], ok=False)
     assert current.item(11)["id"] == item["id"]
 
 
-def test_a_writer_that_would_deadlock_with_an_undo_is_not_ended(current, monkeypatch):
+@pytest.mark.parametrize("table", ["sprint", "track", "work_item", "event", "ref", "dep", "claim_history"])
+def test_undo_waits_for_no_row_that_another_session_holds(current, monkeypatch, table):
+    monkeypatch.setattr(history_append, "UNDO_PATIENCE_SECONDS", 0.2)
+    report = current.run("--append")
+    holder = current.new_store().conn
+    holder.execute("SET lock_timeout = '10s'")
+    [receipt] = current.query("SELECT payload FROM event WHERE event_type = %s", contracts.HISTORY_APPENDED_EVENT_TYPE)
+    held = list(receipt["payload"]["id_maps"][table].values())
+    holder.execute(f"SELECT id FROM {table} WHERE id = ANY(%s) FOR UPDATE", (held,))
+    started = time.monotonic()
+    assert "Run the command again" in current.run("--undo-append", report["import_id"], ok=False)
+    assert time.monotonic() - started < 5
+    holder.rollback()
+    assert current.run("--undo-append", report["import_id"])["state"] == "undone"
+
+
+def test_undo_never_waits_so_a_writer_behind_it_is_not_ended(current, monkeypatch):
+    """The writer holds an item and wants a table that the undo holds: a deadlock if the undo waited."""
     report = current.run("--append")
     item = current.item(11)
     writer = current.new_store().conn
     writer.execute("SELECT 1 FROM work_item WHERE id = %s FOR UPDATE", (item["id"],))
-    real, failures = history_append._hold_outside_tables, []
+    real, failures, attempts = history_append._hold_tables, [], []
 
     def attach():
         try:
@@ -441,17 +462,118 @@ def test_a_writer_that_would_deadlock_with_an_undo_is_not_ended(current, monkeyp
     thread = threading.Thread(target=attach)
 
     def hold_then_let_the_writer_wait(cur):
-        links = real(cur)
-        thread.start()
-        thread.join(0.2)
-        assert thread.is_alive()
-        return links
+        real(cur)
+        attempts.append(1)
+        if len(attempts) == 1:
+            thread.start()
+            thread.join(1.5)  # longer than the 1 s after which PostgreSQL looks for a deadlock
+            assert thread.is_alive()
 
-    monkeypatch.setattr(history_append, "_hold_outside_tables", hold_then_let_the_writer_wait)
-    assert "another session is writing" in current.run("--undo-append", report["import_id"], ok=False)
+    monkeypatch.setattr(history_append, "_hold_tables", hold_then_let_the_writer_wait)
+    assert "operator_request_dependant (1)" in current.run("--undo-append", report["import_id"], ok=False)
     thread.join(30)
-    assert failures == []
+    assert failures == [] and len(attempts) > 1
     assert current.item(11)["id"] == item["id"]
+
+
+def _source_event(world, number, kind, payload, item=11):
+    with world.source_conn.cursor() as cur:
+        _event(cur, REPO, number, 7, item, kind, payload)
+    world.source_conn.commit()
+
+
+def _appended_event(world, report, old):
+    [receipt] = world.query("SELECT payload FROM event WHERE payload->>'import_id' = %s AND event_type = %s",
+                            report["import_id"], contracts.HISTORY_APPENDED_EVENT_TYPE)
+    new = receipt["payload"]["id_maps"]["event"][str(old)]
+    [row] = world.query("SELECT * FROM event WHERE id = %s", new)
+    return row, receipt["payload"]
+
+
+def test_ids_in_payloads_are_translated_and_the_originals_kept(world):
+    payload = {
+        "source_item_id": 11, "item_ids": [11, 12, 999], "evidence_event_id": 24, "event_id": "21",
+        "nested": [{"sprint_id": 7, "claim_id": 51}], "elsewhere": {"repo_id": OTHER, "item_id": 11},
+        "blocked_repo_id": OTHER, "blocked_item_id": 12, "track_id": 777, "run_id": 11, "pid": 11, "git_id": True,
+    }
+    _source_event(world, 23, "note", payload)
+    _source_event(world, 24, "note", {"summary": "comes later"})
+    _source_event(world, 25, "decision", {"summary": "s", "tags": "a"})
+    assert world.run("--append", "--dry-run")["payloads_changed"] == 2
+    report = world.run("--append")
+    assert report["payloads_changed"] == 2
+    row, receipt = _appended_event(world, report, 23)
+    maps = receipt["id_maps"]
+    a, b = maps["work_item"]["11"], maps["work_item"]["12"]
+    assert row["payload"] == {
+        **payload, "source_item_id": a, "item_ids": [a, b, None], "evidence_event_id": maps["event"]["24"],
+        "event_id": str(maps["event"]["21"]), "track_id": None,
+        "nested": [{"sprint_id": maps["sprint"]["7"], "claim_id": maps["claim_history"]["51"]}],
+    }
+    decision, _ = _appended_event(world, report, 25)
+    assert decision["payload"]["tags"] == ["a"]
+    assert receipt["source_payloads"] == {
+        str(row["id"]): payload, str(decision["id"]): {"summary": "s", "tags": "a"}}
+    checked = world.run("--verify-append", report["import_id"])
+    assert (checked["differences"], checked["payloads_changed"]) == ([], 2)
+    assert world.run("--undo-append", report["import_id"])["state"] == "undone"
+
+
+def test_the_check_notices_a_lost_original(current):
+    _source_event(current, 23, "note", {"item_id": 11})
+    report = current.run("--append")
+    current.conn.execute("UPDATE event SET payload = payload || '{\"source_payloads\": {}}' WHERE event_type = %s",
+                         (contracts.HISTORY_APPENDED_EVENT_TYPE,))
+    current.conn.commit()
+    assert "original of every changed payload" in current.run("--verify-append", report["import_id"], ok=False)
+
+
+@pytest.mark.parametrize("names_a_copied_takeup", [True, False])
+def test_an_old_release_ends_no_current_takeup(current, names_a_copied_takeup):
+    sprint = current.query("SELECT sprint_id FROM work_item WHERE id = %s", current.current_item)[0]["sprint_id"]
+    taken = pg.create_event(current.store, sprint, "me", "sprint-taken-up", source_type="actor", payload={})
+    assert [t["taken_up_event_id"] for t in pg.list_active_takeups(current.store)] == [taken]
+    if names_a_copied_takeup:
+        _source_event(current, 90, "sprint-taken-up", {}, item=None)
+    # The number means nothing here, but a current takeup has it.
+    named = 90 if names_a_copied_takeup else taken
+    _source_event(current, 91, "sprint-released", {"matched_takeup_event_id": named}, item=None)
+    current.run("--append")
+    assert [t["taken_up_event_id"] for t in pg.list_active_takeups(current.store)] == [taken]
+
+
+def test_undo_sees_work_seeded_from_the_appended_history(current):
+    _source_event(current, 23, "lesson-learned", {"summary": "learned", "detail": "d", "tags": []})
+    report = current.run("--append")
+    target = current.query("SELECT sprint_id FROM work_item WHERE id = %s", current.current_item)[0]["sprint_id"]
+    assert pg.backlog_seed_from_candidates(current.store, current.item(11)["sprint_id"], target, "a")
+    after = current.everything()
+    assert "other records name the appended rows: event (1)" in current.run(
+        "--undo-append", report["import_id"], ok=False)
+    assert current.everything() == after
+
+
+def test_undo_sees_a_name_in_another_json_column(current):
+    report = current.run("--append")
+    named = current.item(11)["id"]
+    _attach_request(current.conn, current.current_item)
+    current.conn.execute("UPDATE operator_request SET packet = %s",
+                         (json.dumps({"links": [{"repo_id": REPO, "item_id": named}]}),))
+    current.conn.commit()
+    assert "operator_request (1)" in current.run("--undo-append", report["import_id"], ok=False)
+
+
+def test_a_token_in_a_payload_is_not_copied_and_counted(current, tmp_path):
+    _source_event(current, 23, "claim-handoff", {"claim_id": 51, "to_identity": {"claim_token": "payload-token"}})
+    report = current.run("--append")
+    assert report["not_copied"]["claim_token in event payloads"] == 1
+    assert "payload-token" not in str(current.everything())
+    assert current.run("--verify-append", report["import_id"])["differences"] == []
+
+
+def test_a_source_that_holds_an_append_is_refused(current):
+    _source_event(current, 23, contracts.HISTORY_APPENDED_EVENT_TYPE, {"import_id": "x"}, item=None)
+    assert "its receipt cannot be copied" in current.run("--append", "--dry-run", ok=False)
 
 
 @pytest.mark.parametrize("action", ["append", "undo"])

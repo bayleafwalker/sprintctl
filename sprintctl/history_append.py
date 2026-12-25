@@ -5,9 +5,13 @@ rows. ``--append`` is for the other case: the repository moved without its
 history and has been in use since. Every row gets a new id and keeps its dates;
 sprints and items also keep their UUIDs, which is how a repeat is recognised.
 
+An id field in an event payload is translated like a column. One that names
+nothing in the copy is cleared, because its number may belong to another row
+here.
+
 Two kinds of event are added. Each appended item gets one that gives its old
-number. One receipt gives the old and new id of every row, for the later check
-and for the undo.
+number. One receipt gives the old and new id of every row, and the original of
+every payload that was stored differently, for the later check and for the undo.
 
 Unlike ``import_ndjson`` this never sets an identity sequence. The destination
 is in use, and a value read before another session commits would move the
@@ -18,14 +22,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import time
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, Callable
 from uuid import UUID, uuid4
 
 from . import contracts, pg
 
 ACTOR = "remote-backfill"
 SOURCE_FORMAT = "sprintctl-repository-history/v1"
+UNDO_PATIENCE_SECONDS = 5
 # These reject a DELETE, so an append that wrote one cannot be undone.
 _APPEND_ONLY = ("work_release", "release_commit", "work_decision", "work_legacy_evidence")
 
@@ -51,6 +58,53 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+#: Payload fields that hold the id of a row, by name.
+_ID_FIELD = re.compile(r"^(.*_)?(item|sprint|track|event|ref|dep|claim|decision|reservation|release)_ids?$")
+_ID_TABLES = {"item": "work_item", "claim": "claim_history", "decision": "work_decision", "release": "work_release"}
+
+
+def _with_ids(value: Any, lookup: Callable[[str, int], int | None], home: str | None) -> Any:
+    """``value`` with every id field replaced by what ``lookup(table, id)`` gives.
+
+    With ``home``, a field that names a row of another repository stays as it is.
+    """
+    def replace(table: str, item: Any) -> Any:
+        if isinstance(item, list):
+            return [replace(table, entry) for entry in item]
+        if isinstance(item, str) and re.fullmatch(r"[0-9]{1,18}", item):
+            new = lookup(table, int(item))
+            return None if new is None else str(new)
+        if isinstance(item, int) and not isinstance(item, bool):
+            return lookup(table, item)
+        return _with_ids(item, lookup, home)
+
+    if isinstance(value, list):
+        return [_with_ids(item, lookup, home) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        field = _ID_FIELD.match(key)
+        if field is None:
+            result[key] = _with_ids(item, lookup, home)
+            continue
+        named = value.get(f"{field[1] or ''}repo_id", value.get("repo_id"))
+        if home is not None and named is not None and named != home:
+            result[key] = item
+        else:
+            result[key] = replace(_ID_TABLES.get(field[2], field[2]), item)
+    return result
+
+
+def _without_tokens(value: Any, found: list[str]) -> Any:
+    if isinstance(value, list):
+        return [_without_tokens(item, found) for item in value]
+    if not isinstance(value, dict):
+        return value
+    found += [key for key, item in value.items() if key == "claim_token" and item is not None]
+    return {key: None if key == "claim_token" else _without_tokens(item, found) for key, item in value.items()}
+
+
 def read_source(conn: Any, repo_id: str) -> dict:
     """One repository's rows from one read-only snapshot, with what a copy leaves out."""
     conn.read_only = True
@@ -60,13 +114,19 @@ def read_source(conn: Any, repo_id: str) -> dict:
     if sum(counts.values()) != len(records):
         raise HistoryAppendError("the rows read from the source do not add up to its row counts")
     _check_payloads(conn, repo_id, records)
-    return {"format": SOURCE_FORMAT, "repo_id": repo_id, "source_counts": counts,
-            "not_copied": pg.uncopied_row_counts(conn, repo_id),
+    tokens: list[str] = []
+    for record in records:
+        if record["table"] == "event":
+            record["data"]["payload"] = _without_tokens(record["data"]["payload"], tokens)
+    not_copied = pg.uncopied_row_counts(conn, repo_id)
+    if tokens:
+        not_copied["claim_token in event payloads"] = len(tokens)
+    return {"format": SOURCE_FORMAT, "repo_id": repo_id, "source_counts": counts, "not_copied": not_copied,
             "source_digest": _digest(records), "records": records}
 
 
 def _check_payloads(conn: Any, repo_id: str, records: list[dict]) -> None:
-    """Refuse an event payload that would not arrive as it is.
+    """Refuse an event payload that cannot be read exactly.
 
     The database compares: it keeps numbers that Python rounds when it reads
     them. An import also turns an empty list and null into an empty object.
@@ -102,7 +162,7 @@ def read_source_file(path: str, repo_id: str) -> dict:
     try:
         with open(path, encoding="utf-8") as stream:
             source = json.load(stream)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HistoryAppendError("the source file is damaged: it is not valid JSON") from exc
     if not isinstance(source, dict) or source.get("format") != SOURCE_FORMAT:
         raise HistoryAppendError("the source file is not one that remote-backfill --export-file wrote")
@@ -198,14 +258,28 @@ def _presence(cur: Any, repo_id: str, records: list[dict], source_digest: str) -
 def _source(store: Any, records: list[dict]) -> tuple[list[dict], str]:
     if not any(record["table"] == "sprint" for record in records):
         raise HistoryAppendError(f"no sprints found for repo_id {store.repo_id!r} at the source")
+    if any(record["data"].get("event_type") == contracts.HISTORY_APPENDED_EVENT_TYPE for record in records):
+        raise HistoryAppendError("the source holds an appended history itself; its receipt cannot be copied")
     _check_references(records)
+    id_maps = _trial_maps(records)
     for record in records:  # so that a dry run also finds a row that cannot be stored
         old_id = record["data"].get("id")
         try:
-            pg._prepare_import_row(record["table"], store.repo_id, record["data"], source_event_id=old_id)
+            pg._prepare_import_row(record["table"], store.repo_id, _remapped(record, id_maps, store.repo_id),
+                                   source_event_id=old_id)
         except ValueError as exc:
             raise HistoryAppendError(f"{record['table']} {old_id} cannot be stored: {exc}") from exc
     return records, _digest(records)
+
+
+def _trial_maps(records: list[dict]) -> dict[str, dict[int, int]]:
+    """New ids that no row has, to see what an append would do before it takes real ones."""
+    maps: dict[str, dict[int, int]] = {table: {} for table in pg._EXPORT_TABLES}
+    for record in records:
+        if record["data"].get("id") is not None:
+            old = int(record["data"]["id"])
+            maps[record["table"]][old] = old + 10**12
+    return maps
 
 
 def plan(store: Any, records: list[dict]) -> dict:
@@ -222,12 +296,40 @@ def plan(store: Any, records: list[dict]) -> dict:
         "import_id": None if receipt is None else receipt["payload"]["import_id"],
         "source_digest": source_digest,
         "can_be_undone": not held,
+        "payloads_changed": len(_changed_payloads(store.repo_id, records, _trial_maps(records))),
         "open_items": {} if receipt is None else _open_items(records, _maps(receipt)),
     }
 
 
-def _remapped(record: dict, id_maps: dict[str, dict[int, int]]) -> dict:
+def _translated_payload(data: dict, id_maps: dict[str, dict[int, int]], repo_id: str) -> Any:
+    kind, payload = data["event_type"], data["payload"]
+    if kind.endswith("-imported") or kind == contracts.ITEM_APPENDED_EVENT_TYPE:
+        return payload  # it gives numbers of an earlier database, and says so
+    stored_as, _payload = contracts.canonicalize_event_for_archive_import(kind, payload, int(data["id"]))
+    if stored_as != kind:
+        return payload  # the import keeps the original inside, as ``source_payload``
+    return _with_ids(payload, lambda table, old: id_maps[table].get(old), repo_id)
+
+
+def _changed_payloads(repo_id: str, records: list[dict], id_maps: dict[str, dict[int, int]]) -> dict[str, Any]:
+    """The original payload of every event that is stored with another one, by new event id."""
+    changed = {}
+    for record in records:
+        if record["table"] != "event":
+            continue
+        original, old_id = record["data"]["payload"], int(record["data"]["id"])
+        row = pg._prepare_import_row(
+            "event", repo_id, _remapped(record, id_maps, repo_id), source_event_id=old_id)
+        stored = json.loads(row["payload"])
+        if not _same(original, stored) and not _same(original, stored.get("source_payload")):
+            changed[str(id_maps["event"][old_id])] = original
+    return changed
+
+
+def _remapped(record: dict, id_maps: dict[str, dict[int, int]], repo_id: str) -> dict:
     data = dict(record["data"])
+    if record["table"] == "event":
+        data["payload"] = _translated_payload(data, id_maps, repo_id)
     for column, parent in pg._IMPORT_FK_COLUMNS.get(record["table"], []):
         if data.get(column) is not None:
             data[column] = id_maps[parent][int(data[column])]
@@ -255,22 +357,17 @@ def append(store: Any, records: list[dict]) -> dict:
             _check_sequences(cur)
 
             id_maps: dict[str, dict[int, int]] = {table: {} for table in pg._EXPORT_TABLES}
-            for record in records:
-                if record["table"] == "work_decision":  # items name them before they are inserted
-                    cur.execute("SELECT nextval(pg_get_serial_sequence('work_decision', 'id')) AS id")
-                    id_maps["work_decision"][int(record["data"]["id"])] = int(cur.fetchone()["id"])
+            for record in records:  # all ids first: a row can name one that comes later
+                if record["data"].get("id") is not None:
+                    cur.execute("SELECT nextval(pg_get_serial_sequence(%s, 'id')) AS id", (record["table"],))
+                    id_maps[record["table"]][int(record["data"]["id"])] = int(cur.fetchone()["id"])
             counts = {table: 0 for table in pg._EXPORT_TABLES}
             for record in records:
-                table, data = record["table"], _remapped(record, id_maps)
-                old_id = data.pop("id", None)
-                if table == "work_decision":
-                    data["id"] = id_maps[table][int(old_id)]
-                new_id = pg._import_row(
-                    cur, table, repo_id, data, returning_id=table in pg._IDENTITY_TABLES,
-                    source_event_id=old_id if table == "event" else None,
-                )
+                table, data = record["table"], _remapped(record, id_maps, repo_id)
+                old_id = data.get("id")
                 if old_id is not None:
-                    id_maps[table][int(old_id)] = int(new_id)
+                    data["id"] = id_maps[table][int(old_id)]
+                pg._import_row(cur, table, repo_id, data, source_event_id=old_id if table == "event" else None)
                 counts[table] += 1
 
             differences = _compare(cur, repo_id, records, id_maps)
@@ -281,11 +378,13 @@ def append(store: Any, records: list[dict]) -> dict:
             origin_events = _record_origins(cur, repo_id, records, id_maps, import_id)
             receipt_sprint = id_maps["sprint"][min(id_maps["sprint"])]
             columns, footprint = _footprint(cur, repo_id, id_maps)
+            changed = _changed_payloads(repo_id, records, id_maps)
             payload = {
                 "summary": f"Older history appended: {counts['work_item']} items in {counts['sprint']} sprints",
                 "import_id": import_id,
                 "source_digest": source_digest,
                 "id_maps": {t: {str(old): new for old, new in ids.items()} for t, ids in id_maps.items() if ids},
+                "source_payloads": changed,
                 "columns": columns,
                 "footprint_digest": footprint,
             }
@@ -297,7 +396,8 @@ def append(store: Any, records: list[dict]) -> dict:
         _rollback(conn)
         raise
     return {"state": "appended", "import_id": import_id, "receipt_event_id": receipt_id,
-            "appended": counts, "origin_events": origin_events, "open_items": _open_items(records, id_maps)}
+            "appended": counts, "origin_events": origin_events,
+            "payloads_changed": len(changed), "open_items": _open_items(records, id_maps)}
 
 
 def _open_items(records: list[dict], id_maps: dict[str, dict[int, int]]) -> dict[str, int]:
@@ -372,7 +472,7 @@ def _compare(cur: Any, repo_id: str, records: list[dict], id_maps: dict) -> list
         for record in rows:
             old_id = int(record["data"][key])
             new_id = ids.get(old_id)
-            data = _remapped(record, id_maps)
+            data = _remapped(record, id_maps, repo_id)
             data[key] = new_id
             expected = pg._prepare_import_row(
                 table, repo_id, data, source_event_id=old_id if table == "event" else None)
@@ -412,12 +512,16 @@ def verify(store: Any, records: list[dict], import_id: str) -> dict:
         if receipt["payload"]["source_digest"] != source_digest:
             raise HistoryAppendError("the source is not the one that was appended: its content digest differs")
         differences = _compare(cur, store.repo_id, records, id_maps)
+        changed = _changed_payloads(store.repo_id, records, id_maps)
+        if receipt["payload"]["source_payloads"] != _plain(changed):
+            raise HistoryAppendError("the receipt does not hold the original of every changed payload")
     store.conn.rollback()
     checked: dict[str, int] = {}
     for record in records:
         checked[record["table"]] = checked.get(record["table"], 0) + 1
     return {"import_id": import_id, "source_digest": source_digest, "checked": checked,
-            "matched": sum(checked.values()) - len(differences), "differences": differences}
+            "matched": sum(checked.values()) - len(differences), "payloads_changed": len(changed),
+            "differences": differences}
 
 
 # Every row that belongs to the appended sprints and items, also rows added later.
@@ -449,8 +553,8 @@ def _footprint(cur: Any, repo_id: str, id_maps: dict, *, receipt: dict | None = 
     rows = {}
     for table, condition in _FOOTPRINT.items():
         order = pg._ORDER_COLUMN.get(table, "id")
-        # A row lock on a parent also holds back every insert that names it.
-        lock = " FOR UPDATE" if receipt and table in ("sprint", "track", "work_item", "event") else ""
+        # With the tables held, this makes sure that the delete need not wait for any row.
+        lock = " FOR UPDATE NOWAIT" if receipt else ""
         cur.execute(
             f"SELECT * FROM {table} WHERE repo_id = %(repo)s AND ({condition}) ORDER BY {order}{lock}",  # noqa: S608
             params,
@@ -490,22 +594,59 @@ def _outside_links(cur: Any) -> list[dict]:
     return [dict(row) for row in cur.fetchall()]
 
 
-def _hold_outside_tables(cur: Any) -> list[dict]:
-    """Let no new outside reference appear until the undo has ended.
+def _hold_tables(cur: Any) -> None:
+    """Let nothing be written until the undo has ended.
 
-    A row lock on an item does not hold back a table that names it without a
-    foreign key, so writers to these tables wait for the moment an undo takes.
-    The undo gives up before PostgreSQL looks for a deadlock (after 1 s), so no
-    other session's transaction is ended because of it.
+    A new record can name an appended row in a payload or in a column without a
+    foreign key, which a lock on that row does not hold back. The undo never
+    waits for a lock, so it cannot be part of a deadlock.
     """
-    cur.execute("SET LOCAL lock_timeout = '500ms'")
-    links = _outside_links(cur)
-    for child in sorted({link["child"] for link in links}):
-        cur.execute(f"LOCK TABLE {child} IN SHARE MODE")
-    return links
+    cur.execute("SELECT c.oid::regclass::text AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY 1")
+    tables = ", ".join(row["name"] for row in cur.fetchall())
+    cur.execute(f"LOCK TABLE {tables} IN SHARE MODE NOWAIT")
 
 
-def _outside_references(cur: Any, repo_id: str, id_maps: dict, links: list[dict]) -> dict[str, int]:
+def _naming_payloads(conn: Any, cur: Any, id_maps: dict) -> dict[str, int]:
+    """Rows that name an appended row in a JSON column."""
+    ids = {table: set(numbers.values()) for table, numbers in id_maps.items()}
+    cur.execute("SELECT id FROM event WHERE work_item_id = ANY(%s) OR sprint_id = ANY(%s)",
+                (list(ids["work_item"]), list(ids["sprint"])))
+    own = [row["id"] for row in cur.fetchall()]
+    ids["event"].update(own)
+    cur.execute(
+        "SELECT c.oid::regclass::text AS child, c.relname::text AS name, a.attname::text AS column_name "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+        "AND a.atttypid IN ('jsonb'::regtype, 'json'::regtype) "
+        "WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') ORDER BY 1, 3"
+    )
+    found: dict[str, int] = {}
+    for link in cur.fetchall():
+        column = f'"{link["column_name"]}"'
+        where, params = "true", []
+        if link["name"] == "event":
+            # Ids only rise, so an event that knows an appended row has a higher one.
+            where, params = "id > %s AND id <> ALL(%s)", [min(own), own]
+        if not _ID_FIELD.match(link["column_name"]):
+            where += f" AND {column}::text ~ '_ids?\"'"
+        with conn.cursor(name="undo_payloads") as rows:
+            rows.execute(f"SELECT {column} AS value FROM {link['child']} WHERE {where}", params)  # noqa: S608
+            for row in rows:
+                hits: list[int] = []
+
+                def seen(table: str, number: int) -> int:
+                    if number in ids[table]:
+                        hits.append(number)
+                    return number
+
+                _with_ids({link["column_name"]: row["value"]}, seen, None)
+                if hits:
+                    found[link["child"]] = found.get(link["child"], 0) + 1
+    return found
+
+
+def _outside_references(cur: Any, repo_id: str, id_maps: dict) -> dict[str, int]:
     """Rows of other tables that name an appended row; they would be lost or left dangling."""
     cur.execute(
         f"SELECT id FROM event WHERE repo_id = %(repo)s AND ({_FOOTPRINT['event']})",  # noqa: S608
@@ -515,7 +656,7 @@ def _outside_references(cur: Any, repo_id: str, id_maps: dict, links: list[dict]
     ids = {table: list(id_maps[table].values()) for table in _NAMED_PARENTS}
     ids["event"] = [row["id"] for row in cur.fetchall()]
     found: dict[str, int] = {}
-    for link in links:
+    for link in _outside_links(cur):
         # Ids are unique in the whole database, so the repository does not matter.
         cur.execute(
             f'SELECT count(*) AS n FROM {link["child"]} WHERE "{link["column_name"]}" = ANY(%s)',  # noqa: S608
@@ -528,7 +669,21 @@ def _outside_references(cur: Any, repo_id: str, id_maps: dict, links: list[dict]
 
 
 def undo(store: Any, import_id: str, *, dry_run: bool = False) -> dict:
-    """Delete exactly what one append added, if nothing has touched it since."""
+    """Delete exactly what one append added, if nothing has touched or named it since."""
+    until = time.monotonic() + UNDO_PATIENCE_SECONDS
+    while True:
+        try:
+            return _undo(store, import_id, dry_run=dry_run)
+        except pg.psycopg.errors.LockNotAvailable as exc:
+            if time.monotonic() > until:
+                raise HistoryAppendError(
+                    "another session, or autovacuum, is using the tables; nothing was deleted. "
+                    "Run the command again"
+                ) from exc
+            time.sleep(0.05)
+
+
+def _undo(store: Any, import_id: str, *, dry_run: bool) -> dict:
     conn, repo_id = store.conn, store.repo_id
     try:
         with conn.cursor() as cur:
@@ -538,14 +693,16 @@ def undo(store: Any, import_id: str, *, dry_run: bool = False) -> dict:
             held = [table for table in _APPEND_ONLY if id_maps[table]]
             if held:
                 raise HistoryAppendError(f"the append wrote {', '.join(held)}, which are append-only; it cannot be undone")
-            links = _hold_outside_tables(cur)
+            _hold_tables(cur)
             _columns, now = _footprint(cur, repo_id, id_maps, receipt=receipt)
             if now != receipt["payload"]["footprint_digest"]:
                 raise HistoryAppendError(
                     "the appended sprints or items have changed since the append, or something was added to "
                     "them; nothing was deleted. Close items that are not wanted instead"
                 )
-            outside = _outside_references(cur, repo_id, id_maps, links)
+            outside = _outside_references(cur, repo_id, id_maps)
+            for table, count in _naming_payloads(conn, cur, id_maps).items():
+                outside[table] = outside.get(table, 0) + count
             if outside:
                 raise HistoryAppendError(
                     "other records name the appended rows: "
@@ -568,12 +725,6 @@ def undo(store: Any, import_id: str, *, dry_run: bool = False) -> dict:
             conn.rollback()
         else:
             _commit(conn, "undo")
-    except pg.psycopg.errors.LockNotAvailable as exc:
-        _rollback(conn)
-        raise HistoryAppendError(
-            "another session is writing to the appended items or to a table that can name them; "
-            "nothing was deleted. Run the command again"
-        ) from exc
     except Exception:
         _rollback(conn)
         raise

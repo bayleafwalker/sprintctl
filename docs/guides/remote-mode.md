@@ -146,16 +146,23 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
 ```
 
 - Rows get new ids and keep their dates. Sprints and items keep their UUIDs. An
-  event on each item gives its old number; text that mentions an old number is
-  not rewritten.
+  event on each item gives its old number.
+- Fields such as `item_id` or `matched_takeup_event_id` in an event payload get
+  the new id. If the field names nothing in the copy, it is cleared, because
+  another row may have that number here. Fields that name another repository are
+  kept. Numbers in text are not rewritten.
+- Payloads of a few event types are stored in today's form, for example with
+  default fields. The receipt event keeps the original of every payload that
+  changed, and the output counts them.
 - The append is one transaction and compares every stored row with its source
   before it commits. Other sessions can keep working.
-- An event payload that would not arrive exactly as it is, such as a number with
-  too many digits, is refused before anything is written.
+- An event payload that cannot be read exactly, such as a number with too many
+  digits, is refused before anything is written.
 - A repeat with the same source writes nothing. If the source has changed since,
   or only part of it is there, the command refuses.
 - `not copied` lists the source tables that have rows but are not part of a copy.
-  Claims go to the read-only claim history, without their tokens.
+  Claims go to the read-only claim history. Claim tokens are never copied, also
+  not from event payloads.
 - If no single place reaches both databases, write the source to a file with
   `--export-file PATH` and pass it as `--source-file PATH` to the append and the
   check. The file holds record contents, without claim tokens. It is readable
@@ -163,12 +170,13 @@ sprintctl remote-backfill --repo-id NAME --undo-append IMPORT_ID   # the way bac
 - The check compares by UUID and content. It also names appended rows that were
   changed on purpose afterwards, so run it directly after the append.
 - The undo deletes only what the append added. It refuses if an appended sprint
-  or item has changed, anything was added to one, or another record names one;
-  close unwanted items with a reason instead. It also refuses if the append
-  brought decisions or releases, which are append-only; `--dry-run` says so
-  beforehand. While the undo runs, writes to tables that can name an item wait
-  for a moment; if another session is writing already, the undo stops and can be
-  run again.
+  or item has changed, anything was added to one, or another record names one in
+  an id field; it does not search text. Close unwanted items with a reason
+  instead. It also refuses if the append brought decisions or releases, which
+  are append-only; `--dry-run` says so beforehand.
+- While the undo runs, nothing else can write. It never waits for a lock: if
+  another session or autovacuum is in the way, it tries again for 5 seconds and
+  then stops without a change.
 
 Treat these as explicitly authorized operational procedures. They are not a
 supported way to resume work, read work state, or mutate shared sprint state.
