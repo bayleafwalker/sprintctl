@@ -118,6 +118,8 @@ commits.
   those events before. `approve` prints them as `event_ids_elsewhere`; pass that with
   `--allow-event-ids` to accept exactly these counts. A count cannot tell one row from
   another, so read the rows if work went on in between.
+  Keep the output of the first `approve`, from before the import: running it again
+  later prints the counts of that moment, with rows added since then included.
 - It searches the `work` schema only. References in other schemas, in files, in
   tickets or in abbreviated form are not found.
 - It takes its locks before it searches, on every table of Work, all at once and
