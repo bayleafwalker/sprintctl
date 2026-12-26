@@ -1186,6 +1186,84 @@ _EVALUATION_RESULT_PROPERTIES = {
 _EVALUATION_RESULT_SCHEMA = _result_schema(
     tuple(_EVALUATION_RESULT_PROPERTIES), _EVALUATION_RESULT_PROPERTIES
 )
+_EVALUATION_REQUEST_PROPERTIES = {
+    "run_id": _RUN_ID_SCHEMA,
+    "subject": {"type": "string", "minLength": 1, "maxLength": 512},
+    "basis": _object_schema(
+        {
+            "item_id": {"type": "integer", "minimum": 1},
+            "expected_revision": {
+                "type": "string",
+                "pattern": _releases._RELEASE_REVISION_RE.pattern,
+            },
+            "release_digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+            },
+        },
+        required=("item_id", "expected_revision", "release_digest"),
+    ),
+    "as_of": {"type": "string", "minLength": 1},
+    "current_input_digests": _EVALUATION_INPUTS_SCHEMA,
+    "expected_tail": {
+        "anyOf": [
+            {"type": "null"},
+            _object_schema(
+                {
+                    "item_id": {"type": "string", "minLength": 1},
+                    "chain_seq": {"type": "integer", "minimum": 0},
+                    "entry_digest": {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}$",
+                    },
+                },
+                required=("item_id", "chain_seq", "entry_digest"),
+            ),
+        ]
+    },
+}
+_ATTEMPT_ID_SCHEMA = {"type": "string", "pattern": "^attempt_[0-9A-HJKMNP-TV-Z]{26}$"}
+_EFFECT_STATE_SCHEMA = {"enum": ["unknown", "effect_uncertain", "effect_recorded_applied"]}
+_EFFECT_STATE_REASON_SCHEMA = {
+    "enum": [
+        "authorization-use-not-established",
+        "authorization-used-outcome-unproven",
+        "unchecked-independent-statement",
+    ],
+    "description": "unchecked-independent-statement: another identity than the proposer and the "
+    "applier recorded the application; nobody checked the target.",
+}
+# One entry per authorization. The attempt's own facts are not in it: they stay
+# behind work.effect.attempt-get-v1.
+_DERIVED_EFFECTS_PROPERTIES = {
+    "provider_operation": {"enum": ["push_branch", "open_pull_request"]},
+    "effect_state": _EFFECT_STATE_SCHEMA,
+    "reason_code": _EFFECT_STATE_REASON_SCHEMA,
+}
+_DERIVED_EFFECTS_SCHEMA = {
+    "type": "array",
+    "maxItems": 2,
+    "items": _object_schema(_DERIVED_EFFECTS_PROPERTIES, required=tuple(_DERIVED_EFFECTS_PROPERTIES)),
+}
+# The caller names the effect by exactly one of these; the owner enforces that.
+_EVALUATED_EFFECT_PROPERTIES = {
+    "attempt_id": _ATTEMPT_ID_SCHEMA,
+    "intent_id": _EFFECT_ID_SCHEMA,
+}
+_EVALUATION_RESULT_V2_PROPERTIES = {
+    **_EVALUATION_RESULT_PROPERTIES,
+    "schema_version": {"const": "evidence-evaluation/v2"},
+    "evaluator_revision": {"const": "s4-evidence-evaluation/v2"},
+    **{name: {"anyOf": [schema, {"type": "null"}]} for name, schema in _EVALUATED_EFFECT_PROPERTIES.items()},
+    "authority_coverage": {"const": "named-effect"},
+    "effects": _DERIVED_EFFECTS_SCHEMA,
+    "effect_state": _EFFECT_STATE_SCHEMA,
+    "effect_reason_code": _EFFECT_STATE_REASON_SCHEMA,
+    "recommendation": {"enum": ["reconcile", "none"]},
+}
+_EVALUATION_RESULT_V2_SCHEMA = _result_schema(
+    tuple(_EVALUATION_RESULT_V2_PROPERTIES), _EVALUATION_RESULT_V2_PROPERTIES
+)
 
 _COMPLETION_BASIS_SCHEMA = _object_schema(
     {
@@ -1696,52 +1774,20 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
     WorkOperationContract(
         "work.evidence.evaluate-v1",
         _object_schema(
-            {
-                "run_id": _RUN_ID_SCHEMA,
-                "subject": {"type": "string", "minLength": 1, "maxLength": 512},
-                "basis": _object_schema(
-                    {
-                        "item_id": {"type": "integer", "minimum": 1},
-                        "expected_revision": {
-                            "type": "string",
-                            "pattern": _releases._RELEASE_REVISION_RE.pattern,
-                        },
-                        "release_digest": {
-                            "type": "string",
-                            "pattern": "^[0-9a-f]{64}$",
-                        },
-                    },
-                    required=("item_id", "expected_revision", "release_digest"),
-                ),
-                "as_of": {"type": "string", "minLength": 1},
-                "current_input_digests": _EVALUATION_INPUTS_SCHEMA,
-                "expected_tail": {
-                    "anyOf": [
-                        {"type": "null"},
-                        _object_schema(
-                            {
-                                "item_id": {"type": "string", "minLength": 1},
-                                "chain_seq": {"type": "integer", "minimum": 0},
-                                "entry_digest": {
-                                    "type": "string",
-                                    "pattern": "^sha256:[0-9a-f]{64}$",
-                                },
-                            },
-                            required=("item_id", "chain_seq", "entry_digest"),
-                        ),
-                    ]
-                },
-            },
-            required=(
-                "run_id",
-                "subject",
-                "basis",
-                "as_of",
-                "current_input_digests",
-                "expected_tail",
-            ),
+            _EVALUATION_REQUEST_PROPERTIES, required=tuple(_EVALUATION_REQUEST_PROPERTIES)
         ),
         _EVALUATION_RESULT_SCHEMA,
+        "work:read",
+        "read",
+        "not-allowed",
+    ),
+    WorkOperationContract(
+        "work.evidence.evaluate-v2",
+        _object_schema(
+            {**_EVALUATION_REQUEST_PROPERTIES, **_EVALUATED_EFFECT_PROPERTIES},
+            required=tuple(_EVALUATION_REQUEST_PROPERTIES),
+        ),
+        _EVALUATION_RESULT_V2_SCHEMA,
         "work:read",
         "read",
         "not-allowed",
@@ -3332,7 +3378,7 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
 
 def _attempt_operation_contracts() -> tuple[WorkOperationContract, ...]:
     """Additive attempt descriptors; legacy operation bytes stay unchanged."""
-    attempt_id = {"type": "string", "pattern": "^attempt_[0-9A-HJKMNP-TV-Z]{26}$"}
+    attempt_id = _ATTEMPT_ID_SCHEMA
     branch = {"type": "string", "minLength": 1, "maxLength": 200}
     revision = {"type": "string", "pattern": _releases._RELEASE_REVISION_RE.pattern}
     common_target = {"branch": branch, "commit_sha": _EFFECT_COMMIT_SCHEMA}
@@ -3392,6 +3438,8 @@ def _attempt_operation_contracts() -> tuple[WorkOperationContract, ...]:
         (_attempt.OPERATION_REPORT, {**consume_fields, "commit_sha": _EFFECT_COMMIT_SCHEMA,
                                    "pr_url": _EFFECT_PR_URL_SCHEMA}, receipt_fields, "write"),
         (_attempt.OPERATION_GET, {"attempt_id": attempt_id}, get_result, "read"),
+        (_attempt.OPERATION_STATE, {"intent_id": _EFFECT_ID_SCHEMA},
+         {"repo_id": {"type": "string"}, "intent_id": _EFFECT_ID_SCHEMA, "effects": _DERIVED_EFFECTS_SCHEMA}, "read"),
     )
     return tuple(WorkOperationContract(name, _object_schema(
             inputs, required=tuple(k for k in inputs if k != "ttl_seconds")),

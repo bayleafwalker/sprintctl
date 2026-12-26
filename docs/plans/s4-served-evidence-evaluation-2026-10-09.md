@@ -72,3 +72,7 @@ independent terminal/non-invocation authority resolves them; expiry or lease los
 cannot erase occurrence or uncertainty. A caller cannot nominate a trusted source.
 Adding such authority requires its own concrete source contract and qualification;
 this read must not silently grow a second Decision writer or execution driver.
+
+`work.evidence.evaluate-v2` (December 2026) adds the derived state of one named effect from
+the owner's attempt and intent records; v1 is unchanged. See
+[Derived effect state](../reference/effect-attempts.md#derived-effect-state).

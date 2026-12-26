@@ -13,9 +13,11 @@ import hashlib
 import json
 from typing import Any
 import re
-from . import releases
+from . import effect_attempt, releases
+from .principals import same_principal
 
 EVALUATOR_REVISION = "s4-evidence-evaluation/v1"
+EVALUATOR_REVISION_V2 = "s4-evidence-evaluation/v2"
 MAX_CHAIN_ITEMS = 100_000
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 MAX_INPUTS = 256
@@ -347,4 +349,76 @@ def evaluate(
         "supporting_ids": [],
         "conflicting_ids": [],
         "authorizes_execution": False,
+    }
+
+
+def validate_request_v2(arguments: dict) -> tuple[dict, dict]:
+    """The v1 request plus the effect to evaluate: its intent or one attempt."""
+    named = {k: arguments[k] for k in ("attempt_id", "intent_id") if k in arguments}
+    if len(named) != 1:
+        raise EvaluationError("invalid-arguments", "name exactly one of attempt_id and intent_id")
+    pattern = effect_attempt._ATTEMPT if "attempt_id" in named else effect_attempt._INTENT
+    ((field, value),) = named.items()
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise EvaluationError("invalid-arguments", f"invalid {field}")
+    evidence = {k: v for k, v in arguments.items() if k not in named}
+    validate_request(evidence)
+    return named, evidence
+
+
+def effect_state(attempt: dict, intent: dict) -> tuple[str, str]:
+    """Derive one effect's state from owner records: (state, reason code).
+
+    There is no clock here on purpose. A lapsed reservation, an expired
+    authorization or a silent harness proves nothing about the effect, so time
+    alone never changes the answer.
+
+    An application record (work.effect.mark-applied) counts only from someone who
+    neither proposed the effect nor held its authorization, and only for the
+    exact prepared commit. It is still a statement: nobody here checked the
+    target. The applier's own report, early or late, resolves nothing.
+    """
+    parties = (attempt["principal_id"], intent["proposer_principal"])
+    if (
+        intent["state"] == "applied"
+        and not any(same_principal(intent["applier_principal"], p) for p in parties)
+        and intent["applied_commit_sha"] == attempt["target"]["commit_sha"]
+    ):
+        return "effect_recorded_applied", "unchecked-independent-statement"
+    if attempt["state"] == "redeemed":
+        return "effect_uncertain", "authorization-used-outcome-unproven"
+    # Also when the authorization was sealed: that closes this authorization,
+    # it does not prove that nobody acted.
+    return "unknown", "authorization-use-not-established"
+
+
+def with_effects(result: dict, named: dict, effects: list[dict]) -> dict:
+    """Turn a v1 result into v2. Attempt facts stay with their own read.
+
+    The overall state is that of the least settled authorization.
+    """
+    order = ("effect_uncertain", "unknown", "effect_recorded_applied")
+    overall = min(
+        effects,
+        key=lambda effect: order.index(effect["effect_state"]),
+        default={"effect_state": "unknown", "reason_code": "authorization-use-not-established"},
+    )
+    state, reason = overall["effect_state"], overall["reason_code"]
+    # A recorded application needs no reconciliation; a stale basis or lapsed evidence still does.
+    open_reasons = [r for r in result["reason_codes"] if r != "execution-authority-unsupported"]
+    settled = state == "effect_recorded_applied" and not open_reasons
+    asked = {"attempt_id": None, "intent_id": None, **named}
+    return {
+        **result,
+        **asked,
+        "schema_version": "evidence-evaluation/v2",
+        "evaluator_revision": EVALUATOR_REVISION_V2,
+        "snapshot_digest": digest({"evidence": result["snapshot_digest"], "effects": effects, **asked}),
+        "authority_coverage": "named-effect",
+        "effects": effects,
+        "effect_state": state,
+        "effect_reason_code": reason,
+        "recommendation": "none" if settled else "reconcile",
+        # First and always present, so "none" never hides what it rests on.
+        "reason_codes": [reason, *open_reasons],
     }

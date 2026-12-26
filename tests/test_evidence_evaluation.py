@@ -114,7 +114,7 @@ def test_authored_accepted_used_terminal_and_trusted_labels_never_establish_exec
             "claim_type": kind,
             "detail": {"trusted": True, "attempt_accepted": True, "grant_used": True},
         }
-        for kind in ["effect_completed", "effect_not_invoked", "observation"]
+        for kind in ["effect_recorded_applied", "effect_not_invoked", "observation"]
     ]
     original["provenance"] = {"authority": "owner", "trusted": True}
     before = deepcopy(original)
@@ -138,7 +138,7 @@ def test_authored_accepted_used_terminal_and_trusted_labels_never_establish_exec
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("claims", [{"subject": "effect", "claim_type": "effect_completed"}]),
+        ("claims", [{"subject": "effect", "claim_type": "effect_recorded_applied"}]),
         ("provenance", {"source": "other"}),
         ("validity", {"basis": "forged"}),
     ],
@@ -192,3 +192,70 @@ def test_snapshot_byte_bound_forces_failure(monkeypatch):
 
 def test_repeated_fixed_clock_evaluation_is_exact():
     assert evaluate([item()]) == evaluate([item()])
+
+
+INDEPENDENT = {"state": "applied", "proposer_principal": "github:8:0", "applier_principal": "github:9:0", "applied_commit_sha": "b" * 40}
+
+
+@pytest.mark.parametrize("attempt_state", ["accepted", "redeemed", "sealed_unused"])
+@pytest.mark.parametrize(
+    "intent",
+    [
+        {**INDEPENDENT, "state": "accepted", "applier_principal": None, "applied_commit_sha": None},
+        INDEPENDENT,
+        {**INDEPENDENT, "applier_principal": "github:7:1"},
+        {**INDEPENDENT, "applier_principal": "github:8:1"},
+        {**INDEPENDENT, "applied_commit_sha": "c" * 40},
+    ],
+)
+def test_effect_state_for_every_owner_state(attempt_state, intent):
+    attempt = {"principal_id": "github:7:0", "state": attempt_state, "target": {"commit_sha": "b" * 40}}
+    # An independent record outranks both use and sealing; nothing else resolves.
+    expected = (
+        "effect_recorded_applied" if intent is INDEPENDENT
+        else "effect_uncertain" if attempt_state == "redeemed"
+        else "unknown"
+    )
+    assert e.effect_state(attempt, intent)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "operation,arguments",
+    [("work.evidence.evaluate-v2", {}), ("work.effect.state-v1", {"intent_id": "intent_" + "0" * 26})],
+)
+def test_effect_states_are_refused_by_the_local_sqlite_owner(tmp_path, operation, arguments):
+    from types import SimpleNamespace
+    from sprintctl import db
+    from sprintctl.application import ApplicationRejection, WorkApplication
+
+    conn = db.get_connection(tmp_path / "local.db")
+    db.init_db(conn)
+    app = WorkApplication(
+        repo_id="fixture", store=conn, backend=db,
+        ingest_records=lambda rows: [], arbitrate_command=lambda *a: None,
+        list_records=lambda *a: [], list_decisions=lambda *a: [],
+    )
+    context = SimpleNamespace(identity=SimpleNamespace(
+        principal_id="reader", workspace_id="fixture", authorities={"work:read", "work:evidence", "work.effect.mark-applied"}))
+    with pytest.raises(ApplicationRejection) as caught:
+        app.invoke(operation, arguments, context)
+    assert (caught.value.code, caught.value.http_status) == ("unsupported-backend", 501)
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "states,overall",
+    [
+        ([], "unknown"),
+        (["effect_recorded_applied", "effect_uncertain"], "effect_uncertain"),
+        (["effect_recorded_applied", "unknown"], "unknown"),
+        (["unknown", "effect_uncertain"], "effect_uncertain"),
+        (["effect_recorded_applied", "effect_recorded_applied"], "effect_recorded_applied"),
+    ],
+)
+def test_the_least_settled_authorization_decides(states, overall):
+    result = evaluate([])
+    effects = [{"provider_operation": "x", "effect_state": s, "reason_code": "why-" + s} for s in states]
+    v2 = e.with_effects(result, {"intent_id": "i"}, effects)
+    assert v2["effect_state"] == overall and v2["effects"] == effects
+    assert v2["effect_reason_code"] == v2["reason_codes"][0]

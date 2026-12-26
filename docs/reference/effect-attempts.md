@@ -13,8 +13,9 @@ permission. The owner does not invoke, queue, schedule or retry provider work.
 | `work.effect.attempt-seal-unused-v1` | Same as redeem | Close an authorization that was never redeemed. |
 | `work.effect.attempt-report-applied-v1` | Same as redeem, plus `commit_sha`, `pr_url` | Attribute the applier's report to an already redeemed PR authorization. |
 | `work.effect.attempt-get-v1` | `attempt_id` | Read its current state and verified complete event chain in one read-only snapshot. |
+| `work.effect.state-v1` | `intent_id` | Read the derived state of each authorization; see [Derived effect state](#derived-effect-state). |
 
-All operations bind repository, workspace, principal, client and grant from
+All operations except `state-v1` bind repository, workspace, principal, client and grant from
 the authenticated context. An applier does not need a proposer run. The intent
 must belong to its workspace. Another identity cannot adopt an authorization,
 including through a previously committed idempotency key.
@@ -82,8 +83,46 @@ or unrelated actors may still act. A report is an authenticated applier claim,
 not an independent completion observation, and it does not transition the
 legacy intent to `applied`. Independent provider evidence and a separately
 qualified evaluator are still required. `work.evidence.evaluate-v1` retains
-its existing unsupported execution-fact result; instrumentation and an
-additive evaluator remain subsequent work.
+its existing unsupported execution-fact result.
+
+## Derived effect state
+
+Two reads derive, for each authorization of an effect, its `provider_operation`,
+`effect_state` and `reason_code`. Nothing is stored.
+
+| Operation | Who may ask | Names the effect by |
+|---|---|---|
+| `work.effect.state-v1` | holders of `work.effect.mark-applied` in the intent's workspace; no run needed | `intent_id` |
+| `work.evidence.evaluate-v2` | the run that proposed the effect, for its own work item, with `work:read` and `work:evidence` | `intent_id` or `attempt_id`, plus the arguments of `evaluate-v1` |
+
+If the proposing run is gone, `state-v1` still answers. It returns no evidence and
+no run or applier identity.
+
+| Owner records | `effect_state` | `reason_code` |
+|---|---|---|
+| authorization not used, or sealed | `unknown` | `authorization-use-not-established` |
+| authorization used | `effect_uncertain` | `authorization-used-outcome-unproven` |
+| application recorded independently | `effect_recorded_applied` | `unchecked-independent-statement` |
+
+- **Time decides nothing.** An expired authorization, a lapsed reservation or a
+  silent harness does not change the state. The state does not say whether the
+  harness is alive.
+- **What settles it.** Only `work.effect.mark-applied-v1`, called by a principal
+  that neither proposed the effect nor held the authorization, for exactly the
+  prepared commit. That is a statement; nobody here checks the target. The
+  applier's own report is kept, but settles nothing and never replaces a
+  recorded application.
+- **`evaluate-v2` overall.** `effects` lists every authorization asked about.
+  `effect_state` and `effect_reason_code` are those of the least settled one, and
+  `unknown` if there is none. `recommendation` is `reconcile`, except for
+  `effect_recorded_applied` with a current Release and valid evidence, where it
+  is `none`. `reason_codes` always starts with the reason, so `none` still shows
+  that it rests on an unchecked statement. `authorizes_execution` is always false.
+- **Refusals.** An effect of another workspace, run or work item is refused
+  exactly like an unknown one: `effect-not-found` or `effect-attempt-not-found`,
+  404. Neither read says that an authorization was sealed or that a report
+  arrived; that stays with `work.effect.attempt-get-v1`.
+- PostgreSQL only; the local SQLite backend answers `unsupported-backend` (501).
 
 The deployment-owned migrator installs schema22 atomically under its existing
 global migration lock. It refuses foreign names. Immutable guards prevent

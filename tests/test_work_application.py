@@ -2406,6 +2406,7 @@ _ADDITIONAL_READ_HANDLERS = {
     "work.effect.preview-v1": "_effect_preview",
     "work.effect.list-accepted-v1": "_effect_list_accepted",
     "work.effect.attempt-get-v1": "_effect_attempt_get",
+    "work.effect.state-v1": "_effect_state",
     "work.run.delegation-get-v1": "_run_delegation_get",
 }
 
