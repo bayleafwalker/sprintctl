@@ -9530,39 +9530,69 @@ def mark_effect_intent_applied(
         guard=lambda cur, row: _effect_application_guard(cur, store, row),
     )
 
-def _evaluated_effect_state(
-    cur: Any, store: PgStore, attempt_id: str, *, run_id: str, item_id: int
-) -> tuple[str, str]:
-    """Derived state of one attempt, for the run that proposed its effect.
+_EFFECT_STATES_SQL = (
+    "SELECT a.attempt_id, a.provider_operation, a.principal_id, a.workspace_id, a.client_id, a.grant_id, "
+    "a.state, a.target, i.state AS intent_state, i.proposer_principal, i.applier_principal, i.applied_commit_sha "
+    "FROM work_effect_intent i LEFT JOIN work_effect_attempt a "
+    "ON a.repo_id=i.repo_id AND a.intent_id=i.intent_id WHERE i.repo_id=%s "
+)
 
-    The caller has already resolved ``run_id`` to its own run and workspace; an
-    attempt can only be opened in the workspace of its intent. An attempt of
+
+def _derived_effects(cur: Any, store: PgStore, rows: list[Mapping[str, Any]]) -> list[dict]:
+    """State and reason of each attempt; none of its facts and no identity."""
+    from . import effect_attempt_pg, evidence_evaluation
+
+    effects = []
+    for row in rows:
+        if row["attempt_id"] is None:  # an intent without any authorization
+            continue
+        # The owner's own check of authorization and event chain.
+        effect_attempt_pg.get_in_transaction(
+            cur, store, row["attempt_id"],
+            {name: row[name] for name in ("principal_id", "workspace_id", "client_id", "grant_id")},
+        )
+        state, reason = evidence_evaluation.effect_state(
+            row, {**{name: row[name] for name in ("proposer_principal", "applier_principal", "applied_commit_sha")},
+                  "state": row["intent_state"]},
+        )
+        effects.append({"provider_operation": row["provider_operation"], "effect_state": state, "reason_code": reason})
+    return effects
+
+
+def _evaluated_effects(cur: Any, store: PgStore, named: Mapping[str, str], *, run_id: str, item_id: int) -> list[dict]:
+    """Derived states for the run that proposed the effect.
+
+    The caller has already resolved ``run_id`` to its own run. An effect of
     another item or run gets the same answer as an unknown one: that it exists,
     or was used, is not this caller's to know.
     """
-    from . import effect_attempt_pg, evidence_evaluation
-
+    by_attempt = "attempt_id" in named
     cur.execute(
-        "SELECT a.principal_id, a.workspace_id, a.client_id, a.grant_id, a.state, a.target, "
-        "i.state AS intent_state, i.proposer_principal, i.applier_principal, i.applied_commit_sha "
-        "FROM work_effect_attempt a JOIN work_effect_intent i "
-        "ON i.repo_id=a.repo_id AND i.intent_id=a.intent_id "
-        "WHERE a.repo_id=%s AND a.attempt_id=%s AND a.work_item_id=%s "
-        "AND i.run_id=%s",
-        (store.repo_id, attempt_id, item_id, run_id),
+        _EFFECT_STATES_SQL + "AND i.run_id=%s AND i.work_item_id=%s "
+        + ("AND a.attempt_id=%s" if by_attempt else "AND i.intent_id=%s ORDER BY a.provider_operation"),
+        (store.repo_id, run_id, item_id, *named.values()),
     )
-    row = cur.fetchone()
-    if row is None:
-        raise EffectRefused("effect-attempt-not-found", "no such attempt for this run and work item")
-    # The owner's own check of authorization and event chain; its facts are not returned.
-    effect_attempt_pg.get_in_transaction(
-        cur, store, attempt_id,
-        {name: row[name] for name in ("principal_id", "workspace_id", "client_id", "grant_id")},
-    )
-    return evidence_evaluation.effect_state(
-        row, {**{name: row[name] for name in ("proposer_principal", "applier_principal", "applied_commit_sha")},
-              "state": row["intent_state"]},
-    )
+    rows = cur.fetchall()
+    if not rows:
+        kind = "attempt" if by_attempt else "intent"
+        raise EffectRefused("effect-attempt-not-found" if by_attempt else "effect-not-found",
+                            f"no such {kind} for this run and work item")
+    return _derived_effects(cur, store, rows)
+
+
+def effect_states_snapshot(store: PgStore, intent_id: str, *, workspace_id: str) -> list[dict]:
+    """Derived states of one intent's attempts, for its workspace only.
+
+    Needs no run, so it still answers when the proposing run is gone.
+    """
+    with repeatable_read_snapshot(store) as snapshot, snapshot.conn.cursor() as cur:
+        cur.execute("SET LOCAL statement_timeout='5s'")
+        cur.execute(_EFFECT_STATES_SQL + "AND i.intent_id=%s AND i.workspace_id=%s ORDER BY a.provider_operation",
+                    (store.repo_id, intent_id, workspace_id))
+        rows = cur.fetchall()
+        if not rows:
+            raise EffectRefused("effect-not-found", "no such effect intent in this workspace")
+        return _derived_effects(cur, store, rows)
 
 
 def evaluate_evidence_snapshot(
@@ -9575,11 +9605,12 @@ def evaluate_evidence_snapshot(
     as_of: str,
     current_input_digests: dict,
     expected_tail: dict | None,
-    attempt_id: str | None = None,
+    named_effect: Mapping[str, str] | None = None,
 ) -> dict:
     """Complete authenticated run chain/current Release in one readonly snapshot.
 
-    ``attempt_id`` adds that attempt's derived effect state (evaluate-v2).
+    ``named_effect`` (one attempt_id or intent_id) adds the derived effect
+    state (evaluate-v2).
     """
     from . import evidence_evaluation as evaluation
 
@@ -9600,12 +9631,12 @@ def evaluate_evidence_snapshot(
                 )
             },
         }
-        effect = None
+        effects = None
         with snapshot.conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '5s'")
-            if attempt_id is not None:
-                effect = _evaluated_effect_state(
-                    cur, store, attempt_id, run_id=run_id, item_id=basis["item_id"]
+            if named_effect is not None:
+                effects = _evaluated_effects(
+                    cur, store, named_effect, run_id=run_id, item_id=basis["item_id"]
                 )
             cur.execute("SELECT transaction_timestamp() AS observed_at")
             observed_at = _iso(cur.fetchone()["observed_at"])
@@ -9671,7 +9702,7 @@ def evaluate_evidence_snapshot(
             current_input_digests=current_input_digests,
             observed_at=observed_at,
         )
-        return result if effect is None else evaluation.with_effect(result, attempt_id, *effect)
+        return result if effects is None else evaluation.with_effects(result, named_effect, effects)
 
 
 class CompletionItemNotFound(LookupError):

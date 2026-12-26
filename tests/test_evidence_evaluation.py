@@ -114,7 +114,7 @@ def test_authored_accepted_used_terminal_and_trusted_labels_never_establish_exec
             "claim_type": kind,
             "detail": {"trusted": True, "attempt_accepted": True, "grant_used": True},
         }
-        for kind in ["effect_applied", "effect_not_invoked", "observation"]
+        for kind in ["effect_recorded_applied", "effect_not_invoked", "observation"]
     ]
     original["provenance"] = {"authority": "owner", "trusted": True}
     before = deepcopy(original)
@@ -138,7 +138,7 @@ def test_authored_accepted_used_terminal_and_trusted_labels_never_establish_exec
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("claims", [{"subject": "effect", "claim_type": "effect_applied"}]),
+        ("claims", [{"subject": "effect", "claim_type": "effect_recorded_applied"}]),
         ("provenance", {"source": "other"}),
         ("validity", {"basis": "forged"}),
     ],
@@ -212,7 +212,7 @@ def test_effect_state_for_every_owner_state(attempt_state, intent):
     attempt = {"principal_id": "github:7:0", "state": attempt_state, "target": {"commit_sha": "b" * 40}}
     # An independent record outranks both use and sealing; nothing else resolves.
     expected = (
-        "effect_applied" if intent is INDEPENDENT
+        "effect_recorded_applied" if intent is INDEPENDENT
         else "effect_uncertain" if attempt_state == "redeemed"
         else "unknown"
     )
@@ -237,3 +237,21 @@ def test_v2_is_refused_by_the_local_sqlite_owner(tmp_path):
         app.invoke("work.evidence.evaluate-v2", {}, context)
     assert (caught.value.code, caught.value.http_status) == ("unsupported-backend", 501)
     conn.close()
+
+
+@pytest.mark.parametrize(
+    "states,overall",
+    [
+        ([], "unknown"),
+        (["effect_recorded_applied", "effect_uncertain"], "effect_uncertain"),
+        (["effect_recorded_applied", "unknown"], "unknown"),
+        (["unknown", "effect_uncertain"], "effect_uncertain"),
+        (["effect_recorded_applied", "effect_recorded_applied"], "effect_recorded_applied"),
+    ],
+)
+def test_the_least_settled_authorization_decides(states, overall):
+    result = evaluate([])
+    effects = [{"provider_operation": "x", "effect_state": s, "reason_code": "why-" + s} for s in states]
+    v2 = e.with_effects(result, {"intent_id": "i"}, effects)
+    assert v2["effect_state"] == overall and v2["effects"] == effects
+    assert v2["effect_reason_code"] == v2["reason_codes"][0]

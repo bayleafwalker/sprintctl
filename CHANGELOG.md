@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- New read `work.evidence.evaluate-v2`: `evaluate-v1` plus the derived state of one named effect attempt. An authorization that was used, without an independent record of the application, is `effect_uncertain`; time alone never changes that. `evaluate-v1` is unchanged and there is no schema change. See `docs/reference/effect-attempts.md`.
+- Two new reads derive the state of an effect whose authorization was opened. An authorization that was used, without an independent record of the application, is `effect_uncertain`; time alone never changes that. `work.effect.state-v1` answers holders of `work.effect.mark-applied` by `intent_id`, also when the proposing run is gone. `work.evidence.evaluate-v2` adds the state to `evaluate-v1` for the proposing run. `evaluate-v1` is unchanged and there is no schema change. See `docs/reference/effect-attempts.md`.
 - `scripts/s4_shard_import.py` approves, imports and undoes one prepared shard manifest, each in one transaction and each with `--dry-run`. `undo` removes exactly one import and restores the state from before its approval. `approve` refuses events that another import already holds, and `scripts/s4_shard_compare.py` now reports such events. No schema change. See `docs/guides/s4-evidence-rehearsal.md`.
 
 ## 0.38.0

@@ -56,6 +56,7 @@ PUBLISHED_OPERATIONS = (
         "work.effect.propose-bound-v1",
         "work.effect.propose-v1",
         "work.effect.reject-v1",
+        "work.effect.state-v1",
         "work.event.add",
         "work.evidence.append-v1",
         "work.evidence.entry-v1",

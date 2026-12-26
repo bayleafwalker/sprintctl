@@ -22,8 +22,9 @@ OPERATION_REDEEM = "work.effect.attempt-redeem-v1"
 OPERATION_SEAL_UNUSED = "work.effect.attempt-seal-unused-v1"
 OPERATION_REPORT = "work.effect.attempt-report-applied-v1"
 OPERATION_GET = "work.effect.attempt-get-v1"
+OPERATION_STATE = "work.effect.state-v1"
 OPERATION_AUTHORITIES = {operation: AUTHORITY for operation in (
-    OPERATION_OPEN, OPERATION_REDEEM, OPERATION_SEAL_UNUSED, OPERATION_REPORT, OPERATION_GET,
+    OPERATION_OPEN, OPERATION_REDEEM, OPERATION_SEAL_UNUSED, OPERATION_REPORT, OPERATION_GET, OPERATION_STATE,
 )}
 #: Longest and default lifetime of an authorization, on the owner's clock.
 MAX_TTL_SECONDS = 24 * 60 * 60
@@ -56,14 +57,17 @@ def validate_arguments(operation: str, value: Any) -> dict[str, Any]:
     fields = {
         OPERATION_OPEN: _OPEN_FIELDS, OPERATION_REDEEM: _CONSUME_FIELDS,
         OPERATION_SEAL_UNUSED: _CONSUME_FIELDS, OPERATION_REPORT: _REPORT_FIELDS,
-        OPERATION_GET: frozenset({"attempt_id"}),
+        OPERATION_GET: frozenset({"attempt_id"}), OPERATION_STATE: frozenset({"intent_id"}),
     }.get(operation)
     optional = frozenset({"ttl_seconds"}) if operation == OPERATION_OPEN else frozenset()
     if fields is None or not isinstance(value, dict) or not fields <= set(value) <= fields | optional:
         raise ValueError("attempt arguments must match the exact operation shape")
-    if operation == OPERATION_OPEN:
+    if "intent_id" in fields:
         if not isinstance(value["intent_id"], str) or not _INTENT.fullmatch(value["intent_id"]):
             raise ValueError("invalid intent identifier")
+    if operation == OPERATION_STATE:
+        return dict(value)
+    if operation == OPERATION_OPEN:
         if type(value["revision"]) is not int or value["revision"] < 1:
             raise ValueError("intent revision must be a positive integer")
         for field in ("canonical_intent_digest", "release_digest"):

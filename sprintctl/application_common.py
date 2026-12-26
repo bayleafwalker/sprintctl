@@ -126,6 +126,7 @@ _ADMIN_SHUTDOWN_READ_OPERATIONS = frozenset(
         "work.effect.acceptance-snapshot-v1",
         "work.effect.preview-v1",
         "work.effect.attempt-get-v1",
+        "work.effect.state-v1",
         # Agent directory and inbox reads only select.
         "work.agent.list-v1",
         "work.agent.describe-v1",

@@ -142,7 +142,7 @@ def test_catalog_attempt_capability_and_outer_idempotency_are_exact():
         descriptor = operations[name]
         assert descriptor.required_authority == "work.effect.mark-applied"
         assert descriptor.idempotency == "not-allowed"
-        assert descriptor.execution_semantics == ("read" if name == contract.OPERATION_GET else "write")
+        assert descriptor.execution_semantics == ("read" if name in (contract.OPERATION_GET, contract.OPERATION_STATE) else "write")
 
 
 @pytest.mark.parametrize("ttl", [0, -1, contract.MAX_TTL_SECONDS + 1, True, 1.0, "60", None])

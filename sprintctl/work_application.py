@@ -902,6 +902,7 @@ class WorkApplication:
             _attempt.OPERATION_SEAL_UNUSED: target._effect_attempt_seal_unused,
             _attempt.OPERATION_REPORT: target._effect_attempt_report,
             _attempt.OPERATION_GET: target._effect_attempt_get,
+            _attempt.OPERATION_STATE: target._effect_state,
             **{name: target._agent_inbox for name in _inbox.OPERATIONS},
             **{name: target._operator_request for name in _operator_request_contract.OPERATIONS},
             _approval.OPERATION_RECORD: target._approval_record,
@@ -2773,10 +2774,10 @@ class WorkApplication:
             raise ApplicationRejection(
                 "unsupported-backend", "evidence evaluation requires the PostgreSQL owner", 501
             )
-        return self._evidence_evaluate(arguments, context, with_attempt=True)
+        return self._evidence_evaluate(arguments, context, with_effect=True)
 
     def _evidence_evaluate(
-        self, arguments: dict[str, Any], context: InvocationContext, *, with_attempt: bool = False
+        self, arguments: dict[str, Any], context: InvocationContext, *, with_effect: bool = False
     ) -> dict[str, Any]:
         from . import evidence_evaluation as evaluation
         from . import pg as _pg
@@ -2797,15 +2798,15 @@ class WorkApplication:
         principal_id, workspace_id = _identity_binding(context)
         client_id, grant_id = _grant_binding(context)
         try:
-            attempt = {}
-            if with_attempt:
-                attempt_id, arguments = evaluation.validate_request_v2(arguments)
-                attempt = {"attempt_id": attempt_id}
+            effect = {}
+            if with_effect:
+                named, arguments = evaluation.validate_request_v2(arguments)
+                effect = {"named_effect": named}
             else:
                 evaluation.validate_request(arguments)
             return self.backend.evaluate_evidence_snapshot(
                 self.store,
-                **attempt,
+                **effect,
                 binding={
                     "principal_id": principal_id,
                     "workspace_id": workspace_id,
@@ -3612,6 +3613,23 @@ class WorkApplication:
 
     def _effect_attempt_get(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
         return self._effect_attempt_call(_attempt.OPERATION_GET, arguments, context)
+
+    def _effect_state(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+        from . import pg
+        if getattr(context, "idempotency_key", None) is not None:
+            raise ApplicationRejection("invalid-arguments", "effect reads prohibit an idempotency key", 422)
+        try:
+            intent_id = _attempt.validate_arguments(_attempt.OPERATION_STATE, arguments)["intent_id"]
+        except ValueError as exc:
+            raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
+        _principal, workspace = _identity_binding(context)
+        if not isinstance(self.store, pg.PgStore):
+            raise ApplicationRejection("unsupported-backend", "effect states require the PostgreSQL owner", 501)
+        try:
+            effects = pg.effect_states_snapshot(self.store, intent_id, workspace_id=workspace)
+        except pg.EffectRefused as exc:
+            raise self._effect_refused(exc) from exc
+        return {"repo_id": self.repo_id, "intent_id": intent_id, "effects": effects}
 
     def _effect_attempt_call(self, operation: str, arguments: dict[str, Any],
                              context: InvocationContext) -> dict[str, Any]:

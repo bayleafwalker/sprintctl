@@ -1223,22 +1223,42 @@ _EVALUATION_REQUEST_PROPERTIES = {
     },
 }
 _ATTEMPT_ID_SCHEMA = {"type": "string", "pattern": "^attempt_[0-9A-HJKMNP-TV-Z]{26}$"}
-# v2 names one attempt and derives its effect state. The attempt's own facts are
-# not in the result: they stay behind work.effect.attempt-get-v1.
+_EFFECT_STATE_SCHEMA = {"enum": ["unknown", "effect_uncertain", "effect_recorded_applied"]}
+_EFFECT_STATE_REASON_SCHEMA = {
+    "enum": [
+        "authorization-use-not-established",
+        "authorization-used-outcome-unproven",
+        "unchecked-independent-statement",
+    ],
+    "description": "unchecked-independent-statement: another identity than the proposer and the "
+    "applier recorded the application; nobody checked the target.",
+}
+# One entry per authorization. The attempt's own facts are not in it: they stay
+# behind work.effect.attempt-get-v1.
+_DERIVED_EFFECTS_PROPERTIES = {
+    "provider_operation": {"enum": ["push_branch", "open_pull_request"]},
+    "effect_state": _EFFECT_STATE_SCHEMA,
+    "reason_code": _EFFECT_STATE_REASON_SCHEMA,
+}
+_DERIVED_EFFECTS_SCHEMA = {
+    "type": "array",
+    "maxItems": 2,
+    "items": _object_schema(_DERIVED_EFFECTS_PROPERTIES, required=tuple(_DERIVED_EFFECTS_PROPERTIES)),
+}
+# The caller names the effect by exactly one of these; the owner enforces that.
+_EVALUATED_EFFECT_PROPERTIES = {
+    "attempt_id": _ATTEMPT_ID_SCHEMA,
+    "intent_id": _EFFECT_ID_SCHEMA,
+}
 _EVALUATION_RESULT_V2_PROPERTIES = {
     **_EVALUATION_RESULT_PROPERTIES,
     "schema_version": {"const": "evidence-evaluation/v2"},
     "evaluator_revision": {"const": "s4-evidence-evaluation/v2"},
-    "attempt_id": _ATTEMPT_ID_SCHEMA,
-    "authority_coverage": {"const": "named-attempt"},
-    "effect_state": {"enum": ["unknown", "effect_uncertain", "effect_applied"]},
-    "effect_reason_code": {
-        "enum": [
-            "authorization-use-not-established",
-            "authorization-used-outcome-unproven",
-            "independent-application-recorded",
-        ]
-    },
+    **{name: {"anyOf": [schema, {"type": "null"}]} for name, schema in _EVALUATED_EFFECT_PROPERTIES.items()},
+    "authority_coverage": {"const": "named-effect"},
+    "effects": _DERIVED_EFFECTS_SCHEMA,
+    "effect_state": _EFFECT_STATE_SCHEMA,
+    "effect_reason_code": _EFFECT_STATE_REASON_SCHEMA,
     "recommendation": {"enum": ["reconcile", "none"]},
 }
 _EVALUATION_RESULT_V2_SCHEMA = _result_schema(
@@ -1764,8 +1784,8 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
     WorkOperationContract(
         "work.evidence.evaluate-v2",
         _object_schema(
-            {**_EVALUATION_REQUEST_PROPERTIES, "attempt_id": _ATTEMPT_ID_SCHEMA},
-            required=(*_EVALUATION_REQUEST_PROPERTIES, "attempt_id"),
+            {**_EVALUATION_REQUEST_PROPERTIES, **_EVALUATED_EFFECT_PROPERTIES},
+            required=tuple(_EVALUATION_REQUEST_PROPERTIES),
         ),
         _EVALUATION_RESULT_V2_SCHEMA,
         "work:read",
@@ -3418,6 +3438,8 @@ def _attempt_operation_contracts() -> tuple[WorkOperationContract, ...]:
         (_attempt.OPERATION_REPORT, {**consume_fields, "commit_sha": _EFFECT_COMMIT_SCHEMA,
                                    "pr_url": _EFFECT_PR_URL_SCHEMA}, receipt_fields, "write"),
         (_attempt.OPERATION_GET, {"attempt_id": attempt_id}, get_result, "read"),
+        (_attempt.OPERATION_STATE, {"intent_id": _EFFECT_ID_SCHEMA},
+         {"repo_id": {"type": "string"}, "intent_id": _EFFECT_ID_SCHEMA, "effects": _DERIVED_EFFECTS_SCHEMA}, "read"),
     )
     return tuple(WorkOperationContract(name, _object_schema(
             inputs, required=tuple(k for k in inputs if k != "ttl_seconds")),
