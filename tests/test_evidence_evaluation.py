@@ -219,7 +219,11 @@ def test_effect_state_for_every_owner_state(attempt_state, intent):
     assert e.effect_state(attempt, intent)[0] == expected
 
 
-def test_v2_is_refused_by_the_local_sqlite_owner(tmp_path):
+@pytest.mark.parametrize(
+    "operation,arguments",
+    [("work.evidence.evaluate-v2", {}), ("work.effect.state-v1", {"intent_id": "intent_" + "0" * 26})],
+)
+def test_effect_states_are_refused_by_the_local_sqlite_owner(tmp_path, operation, arguments):
     from types import SimpleNamespace
     from sprintctl import db
     from sprintctl.application import ApplicationRejection, WorkApplication
@@ -232,9 +236,9 @@ def test_v2_is_refused_by_the_local_sqlite_owner(tmp_path):
         list_records=lambda *a: [], list_decisions=lambda *a: [],
     )
     context = SimpleNamespace(identity=SimpleNamespace(
-        principal_id="reader", workspace_id="fixture", authorities={"work:read", "work:evidence"}))
+        principal_id="reader", workspace_id="fixture", authorities={"work:read", "work:evidence", "work.effect.mark-applied"}))
     with pytest.raises(ApplicationRejection) as caught:
-        app.invoke("work.evidence.evaluate-v2", {}, context)
+        app.invoke(operation, arguments, context)
     assert (caught.value.code, caught.value.http_status) == ("unsupported-backend", 501)
     conn.close()
 
