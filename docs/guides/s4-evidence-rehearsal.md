@@ -112,10 +112,21 @@ commits.
 - `state_before` is a digest over every imported row in every table. With
   `--expect-state`, any other result is rolled back. To undo several imports, start
   with the last. Without the option, an earlier import can be removed on its own.
-- It refuses while another record in Work names an imported record. The message
-  gives the tables and counts.
-- It stops after 3 seconds if another session holds a lock. Nothing is changed; run
-  it again. While it runs, writers of evidence wait.
+- It refuses while a row in Work names the import: an item id, a content or entry
+  digest, or the manifest digest. The message gives the tables and counts.
+- It also refuses while a row names an event id in the import. Rows may have named
+  those events before. `approve` prints them as `event_ids_elsewhere`; pass that with
+  `--allow-event-ids` to accept exactly these counts. A count cannot tell one row from
+  another, so read the rows if work went on in between.
+- It searches the `work` schema only. References in other schemas, in files, in
+  tickets or in abbreviated form are not found.
+- It takes its locks before it searches, on every table of Work, all at once and
+  without waiting. If the database stays busy for 5 seconds it refuses and nothing is
+  changed; run it again. While it runs, reads go on and every write to Work waits,
+  so use a quiet moment. With 7,603 imported records and 50,000 other rows that took
+  about 4 seconds on a disposable database. A service write with a shorter lock
+  timeout fails in that time and can be repeated. No single statement of the undo may
+  take longer than 10 seconds.
 - The registered import run stays, as an empty run. It is an ordinary Work row from
   before the approval.
 - The database keeps no trace of the undone import. Keep the printed result with the

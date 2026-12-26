@@ -16,10 +16,13 @@ import argparse
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
 from scripts.s4_shard_material import import_all
 from sprintctl import historical_import_schema as schema
+
+PATIENCE_SECONDS = 5
 
 
 class Refused(Exception):
@@ -79,7 +82,8 @@ def approve(conn, manifest: bytes, digest: str, *, dry_run: bool = False) -> dic
         approved = _one(
             conn, "SELECT work_evidence.approve_historical_manifest(%s,%s)", (manifest, digest)
         )[0]
-        return {**approved, "state_before": before, "state_after": state(conn)}
+        return {**approved, "state_before": before, "state_after": state(conn),
+                "event_ids_elsewhere": _cited(conn, digest)[1]}
 
 
 def run_import(conn, digest: str, materials: list[bytes], *, dry_run: bool = False) -> dict:
@@ -92,51 +96,98 @@ def run_import(conn, digest: str, materials: list[bytes], *, dry_run: bool = Fal
     return {"records": len(receipts), "already_imported": repeat, "receipts": receipts}
 
 
-def _cited(conn, digest: str, repo_id: str, run_id: str) -> dict:
-    """Tables with rows outside this import that hold a digest of its records, with counts."""
+def _cited(conn, digest: str) -> tuple[dict, dict]:
+    """Rows of Work that name this import, and rows that name an event id in it.
+
+    Two counts for each table. An event id belongs to the event, so rows may have
+    named it before the import. Everything else exists only because of the import.
+    """
     from psycopg import sql
 
-    found = {}
+    imported, events = {}, {}
     for (table,) in _all(
-        conn, "SELECT relname FROM pg_class WHERE relkind='r' "
+        conn, "SELECT relname FROM pg_class WHERE relkind IN ('r','p') "
         "AND relnamespace='work'::regnamespace ORDER BY relname"
     ):
         rows = sql.SQL("SELECT * FROM work.{}").format(sql.Identifier(table))
-        if table == "evidence_item":
-            rows += sql.SQL(" WHERE (repo_id,run_id)<>({},{})").format(repo_id, run_id)
-        count = _one(conn, sql.SQL(
-            "SELECT count(*) FROM ({}) t WHERE EXISTS(SELECT 1 FROM "
-            "regexp_matches(to_jsonb(t)::text,'[0-9a-f]{{64}}','g') m "
-            "JOIN work_evidence.historical_receipt r ON r.manifest_sha256={} "
-            "AND m[1] IN (split_part(r.item_id,':',2),split_part(r.content_digest,':',2),"
-            "split_part(r.entry_digest,':',2)))"
-        ).format(rows, digest))[0]
-        if count:
-            found[table] = count
-    return found
+        if table == "evidence_item":  # not the import's own items
+            rows += sql.SQL(
+                " WHERE (repo_id,run_id) NOT IN (SELECT repo_id,run_id FROM "
+                "work_evidence.historical_manifest WHERE manifest_sha256={})"
+            ).format(digest)
+        found = dict(_all(conn, sql.SQL(
+            "WITH ours(token,event) AS MATERIALIZED ("
+            "SELECT event_id,true FROM work_evidence.historical_expected WHERE manifest_sha256={0} "
+            "UNION SELECT split_part(content_digest,':',2),false "
+            "FROM work_evidence.historical_expected WHERE manifest_sha256={0} "
+            "UNION SELECT split_part(v,':',2),false FROM work_evidence.historical_receipt, "
+            "unnest(ARRAY[item_id,entry_digest]) v WHERE manifest_sha256={0} "
+            "UNION SELECT {0},false) "
+            "SELECT o.event,count(DISTINCT t.n) FROM (SELECT row_number() OVER () AS n,"
+            "to_jsonb(r)::text AS body FROM ({1}) r) t CROSS JOIN LATERAL "
+            "regexp_matches(t.body,'[0-9a-f]{{64}}|ad:[0-9A-HJKMNP-TV-Z]{{26}}','g') m "
+            "JOIN ours o ON o.token=m[1] GROUP BY o.event"
+        ).format(digest, rows)))
+        if found.get(False):
+            imported[table] = found[False]
+        if found.get(True):
+            events[table] = found[True]
+    return imported, events
 
 
-def undo(conn, digest: str, *, expect_state: str | None = None, dry_run: bool = False) -> dict:
-    """Remove one approved manifest and everything imported under it, or nothing.
+def _hold_tables(conn) -> None:
+    """Let nothing in Work or the import storage be written until the undo has ended.
 
-    The storage refuses every deletion, so its owner suspends those guards inside
+    All or nothing and without waiting, so this cannot be part of a deadlock.
+    """
+    tables = ", ".join(row[0] for row in _all(
+        conn, "SELECT c.oid::regclass::text FROM pg_class c JOIN pg_namespace n "
+        "ON n.oid=c.relnamespace WHERE n.nspname IN ('work','work_evidence') "
+        "AND c.relkind IN ('r','p') ORDER BY n.nspname,c.relname"
+    ))
+    conn.execute(f"LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+
+
+def undo(conn, digest: str, **options) -> dict:
+    """Remove one approved manifest and everything imported under it, or nothing."""
+    from psycopg.errors import LockNotAvailable
+
+    until = time.monotonic() + PATIENCE_SECONDS
+    while True:
+        try:
+            return _undo(conn, digest, **options)
+        except LockNotAvailable:
+            _need(time.monotonic() < until, "the database is busy; run the command again")
+            time.sleep(0.05)
+
+
+def _undo(conn, digest: str, *, expect_state: str | None = None,
+          allow_event_ids: dict | None = None, dry_run: bool = False) -> dict:
+    """The storage refuses every deletion, so its owner suspends those guards inside
     this transaction. Nobody else ever sees them suspended.
     """
     with conn.transaction(force_rollback=dry_run):
+        # Statements after the lock must see what was committed before it.
+        conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         _prepare(conn)
+        # Give up on a row lock before PostgreSQL looks for a deadlock and ends
+        # the service's transaction, and do not hold up the service for long.
+        conn.execute("SET LOCAL lock_timeout='500ms'")
+        conn.execute("SET LOCAL statement_timeout='10s'")
+        _hold_tables(conn)
         found = _all(
             conn, "SELECT repo_id,run_id FROM work_evidence.historical_manifest "
             "WHERE manifest_sha256=%s", (digest,)
         )
         _need(found, "no such import")
         repo_id, run_id = found[0]
-        cited = _cited(conn, digest, repo_id, run_id)
-        _need(not cited, "other records name the imported ones: " + json.dumps(cited))
+        imported, events = _cited(conn, digest)
+        _need(not imported, "other records name the imported ones: " + json.dumps(imported))
+        _need(events == (allow_event_ids or {}),
+              "other records name imported event ids: " + json.dumps(events))
         guards = [(f"work_evidence.{name}", "immutable_row") for name in schema.TABLES
                   if name != "import_policy"]
         guards.append(("work.evidence_item", "sprintctl_historical_guard_row"))
-        for table, _ in guards:
-            conn.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
         before = state(conn)
         for table, guard in guards:
             conn.execute(f"ALTER TABLE {table} DISABLE TRIGGER {guard}")
@@ -175,6 +226,9 @@ def main(argv=None) -> int:
         else:
             step.add_argument("--expect-state", help="state_before, as `approve` printed it; "
                               "any other result is rolled back")
+            step.add_argument("--allow-event-ids", type=json.loads, metavar="JSON",
+                              help="event_ids_elsewhere, as `approve` printed it: rows that "
+                              "named these events before the import; any other count refuses")
         step.add_argument("--import-manifest-sha256", required=True)
         step.add_argument("--dry-run", action="store_true", help="do it, report, and roll back")
     args = parser.parse_args(argv)
@@ -196,9 +250,14 @@ def main(argv=None) -> int:
                 receipts = json.dumps(result.pop("receipts"), sort_keys=True).encode()
                 result["receipts_sha256"] = hashlib.sha256(receipts).hexdigest()
             else:
-                result = undo(conn, digest, expect_state=args.expect_state, dry_run=args.dry_run)
+                result = undo(conn, digest, expect_state=args.expect_state,
+                              allow_event_ids=args.allow_event_ids, dry_run=args.dry_run)
     except Refused as error:
         print(f"refused, nothing changed: {error}", file=sys.stderr)
+        return 1
+    except psycopg.errors.LockNotAvailable:
+        print("refused, nothing changed: the database is busy; run the command again",
+              file=sys.stderr)
         return 1
     except psycopg.Error as error:
         # The server's text can hold record content.
