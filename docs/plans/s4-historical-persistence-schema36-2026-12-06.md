@@ -145,6 +145,15 @@ continue their previous chain contract. Historical evidence cannot satisfy
 the protected artifact verification kind or bound effect causal-tail
 admission. It never writes terminal/effect authority.
 
+### Undo
+
+Rows stay append-only for every role and through every function. One exception
+exists outside the schema: `scripts/s4_shard_import.py undo`, run by the direct
+migration owner. In one transaction it suspends the row guards, removes one
+manifest with everything imported under it, puts the guards back and checks the
+catalog fingerprint. It refuses while other Work rows name an imported record.
+See the [guide](../guides/s4-evidence-rehearsal.md#undo-an-import).
+
 ## Restore boundary and gates
 
 All private material/manifest/closure/source identities and exact receipts

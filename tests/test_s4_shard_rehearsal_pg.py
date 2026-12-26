@@ -1,10 +1,4 @@
-"""Import shard material into the disposable cluster, then compare the database with Git.
-
-SPRINTCTL_S4_REHEARSAL_INPUT may list frozen and reviewed directories, separated
-by colons. Each holds one repository and its sources.json, [[repo_id, git_dir,
-commit]]. It goes to a target repository of the same name, and the counts are
-written to its comparison.json.
-"""
+"""Import shard material into the disposable cluster, then compare the database with Git."""
 
 import json
 import os
@@ -34,7 +28,6 @@ pytestmark = [
         not ROOT, reason="requires scripts/s4-disposable-pg.sh isolated cluster"
     ),
 ]
-INPUT = os.environ.get("SPRINTCTL_S4_REHEARSAL_INPUT")
 
 
 def target(estate, run):  # noqa: F811
@@ -251,8 +244,8 @@ def test_import_under_another_target_fails(estate, tmp_path):  # noqa: F811
         assert not compare(conn, asked)["match"]
 
 
-def test_two_imports_side_by_side_each_match(estate, approved, tmp_path):  # noqa: F811
-    """Rows of another manifest are not taken for strays, also for the same events."""
+def test_events_imported_twice_are_reported_and_nothing_else_is(estate, approved, tmp_path):  # noqa: F811
+    """Rows of another manifest are not taken for strays, but its events count as repeats."""
     load(estate, approved)
     (tmp_path / "second").mkdir()
     second = rehearse(
@@ -263,8 +256,11 @@ def test_two_imports_side_by_side_each_match(estate, approved, tmp_path):  # noq
     load(estate, second)
     with estate[1]("migration") as conn:
         for made in (approved, second):
-            result = compare(conn, made)
-            assert result["match"], result["problems"]
+            assert compare(conn, made)["problems"] == {
+                "event is in another import too": len({
+                    entry["event_id"] for entry in json.loads(made["manifest"])["entries"]
+                })
+            }
 
 
 def test_command_line_reads_as_owner_only_and_reports_failure(
@@ -301,41 +297,3 @@ def test_command_line_reads_as_owner_only_and_reports_failure(
     monkeypatch.setenv("PGUSER", names["importer"])
     assert compare_tool.main(args) == 1
     assert capsys.readouterr().err == "comparison did not run: InsufficientPrivilege\n"
-
-
-if INPUT:
-
-    def test_rehearsal_input_matches_the_source(estate):  # noqa: F811
-        migrate(estate)
-        estate[2](True)
-        for directory in map(Path, INPUT.split(":")):
-            rehearse_input(estate, directory)
-
-
-def rehearse_input(estate, directory):  # noqa: F811
-    sources = json.loads((directory / "sources.json").read_bytes())
-    [repo_id] = {source[0] for source in sources}
-    review = (directory / "review.json").read_bytes()
-    raw_manifest = (directory / "source-manifest.json").read_bytes()
-    chosen = target(estate, registered_run(estate, repo=repo_id)) | {"target_repo_id": repo_id}
-    materials, manifest, digest = tool.prepare(directory, sha(raw_manifest), sha(review), chosen)
-    made = {
-        "sources": sources, "review": review, "materials": materials, "manifest": manifest,
-        "digest": digest, "target": chosen, "owner": estate[0]["migration"],
-        "index": [
-            (entry["source_repo_id"], *(
-                (directory / "index" / f"{entry[key]}.json").read_bytes()
-                for key in ("report_sha256", "material_sha256")
-            ))
-            for entry in json.loads(review)["index_rows"]
-        ],
-    }
-    approve(estate, manifest, digest)
-    receipts = load(estate, made)
-    domain = json.loads(raw_manifest)["sources"][0]["record_digest_domain"]
-    with estate[1]("migration") as conn:
-        result = compare(conn, made, domain)
-    (directory / "comparison.json").write_text(json.dumps(result, indent=2, sort_keys=True))
-    assert result["match"], result["problems"]
-    stored = counts(estate)
-    assert load(estate, made) == receipts and counts(estate) == stored

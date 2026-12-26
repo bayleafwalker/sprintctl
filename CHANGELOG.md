@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `scripts/s4_shard_import.py` approves, imports and undoes one prepared shard manifest, each in one transaction and each with `--dry-run`. `undo` removes exactly one import and restores the state from before its approval. `approve` refuses events that another import already holds, and `scripts/s4_shard_compare.py` now reports such events. No schema change. See `docs/guides/s4-evidence-rehearsal.md`.
+
 ## 0.38.0
 
 **Upgrade.** There is no migration: PostgreSQL stays at schema 38 (32 to 38 accepted) and SQLite at 26.

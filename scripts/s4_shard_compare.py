@@ -429,7 +429,10 @@ def read_tables(conn, manifest_sha256: str, target: dict, events: list[str]) -> 
         return {
             name: cur.execute(f"SELECT t.* FROM {query}", values).fetchall()
             for name, (_, query) in TABLES.items()
-        }
+        } | {"repeated": cur.execute(
+            "SELECT DISTINCT event_id FROM work_evidence.historical_expected "
+            "WHERE manifest_sha256<>%(manifest)s AND event_id=ANY(%(events)s)", values,
+        ).fetchall()}
 
 
 def _differences(name: str, wanted: dict, found: dict):
@@ -473,6 +476,7 @@ def compare(source, index, stored_in, *, review: bytes, target: dict, approved_b
         raise ValueError("no source records, or not a target")
     stored = stored_in([doc["source_row"]["event_id"] for doc in docs])
     wanted = derive_tables(docs, target, approved_by, manifest_sha256, stored)
+    problems["event is in another import too"] = len(stored.get("repeated", ()))
     rows = {}
     for name, (key, _) in TABLES.items():
         left, right = (

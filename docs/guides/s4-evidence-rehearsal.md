@@ -1,12 +1,15 @@
-# Rehearse the move of auditctl shards into the evidence schema
+# Move auditctl shards into the evidence schema, and back
 
-Two scripts, run from a checkout. Neither changes a live database.
+Three scripts, run from a checkout.
 
 - `scripts/s4_shard_material.py` turns shard files at pinned Git commits into
   reviewed material and an import manifest.
 - `scripts/s4_shard_compare.py` reads an import back from PostgreSQL and compares
   whole rows with what Git, the review and the target say they should be. It
   shares no code with the first script.
+- `scripts/s4_shard_import.py` approves, imports and undoes one prepared manifest.
+  It writes to the database that libpq's environment names. Use it on a live one
+  only as part of an agreed cutover.
 
 The working directory holds full record text. Keep it private and delete it
 afterwards. What the scripts print is counts and digests only.
@@ -66,8 +69,59 @@ afterwards. What the scripts print is counts and digests only.
    Separate several directories with colons. This runs the made-up cases too. The result is in `WORK_DIR/comparison.json`.
    This step prepares again for its own import run; it does not use the files of step 4.
 
-There is no command for a live import. `import_all` runs one approved manifest in
-one transaction, so an interrupted import leaves nothing.
+   With `SPRINTCTL_S4_REHEARSAL_INPUT` set, this also undoes every import again and
+   checks that each earlier state comes back.
+
+## Import one prepared manifest
+
+This uses the files of step 4. Every command takes `--dry-run`: it does the same
+work, reports, and rolls back. Each is one transaction, so an interruption leaves
+nothing.
+
+```sh
+# As the owner of the storage. Keep the output: undo needs state_before.
+PGSERVICE=... python scripts/s4_shard_import.py approve WORK_DIR \
+  --import-manifest-sha256 IMPORT_MANIFEST_SHA256
+# As the importer.
+PGSERVICE=... python scripts/s4_shard_import.py import WORK_DIR \
+  --import-manifest-sha256 IMPORT_MANIFEST_SHA256
+```
+
+Then run the comparison below. A repeated `approve` or `import` changes nothing.
+A dry run of `import` needs the approval first, because only the owner may
+approve and only the importer may import.
+
+`approve` refuses a manifest with an event that another manifest already holds,
+imported or not. So nothing is stored twice. When lines arrive late, undo the
+import and import a newer freeze, which holds the old and the new lines.
+
+## Undo an import
+
+```sh
+# As the owner of the storage.
+PGSERVICE=... python scripts/s4_shard_import.py undo \
+  --import-manifest-sha256 IMPORT_MANIFEST_SHA256 --expect-state STATE_BEFORE
+```
+
+This removes the approval, a closure, and every record, receipt and evidence item
+of that one import. Other imports and ordinary work stay. The storage refuses all
+deletions, so the script suspends those guards inside its own transaction, where
+no other session sees it, and checks the whole definition of the storage before it
+commits.
+
+- `state_before` is a digest over every imported row in every table. With
+  `--expect-state`, any other result is rolled back. To undo several imports, start
+  with the last. Without the option, an earlier import can be removed on its own.
+- It refuses while another record in Work names an imported record. The message
+  gives the tables and counts.
+- It stops after 3 seconds if another session holds a lock. Nothing is changed; run
+  it again. While it runs, writers of evidence wait.
+- The registered import run stays, as an empty run. It is an ordinary Work row from
+  before the approval.
+- The database keeps no trace of the undone import. Keep the printed result with the
+  private import receipts.
+- The records are then only in Git, and index rows only in the private index files.
+  Do not undo an import whose source is gone.
 
 ## Classes and digests
 
@@ -105,6 +159,8 @@ It cannot work out these values:
 - The importer build. It is read from the stored manifest, which must have the
   digest you give.
 - The digest of auditctl's report. It is taken from the review.
+
+It fails if another import holds one of the same events.
 
 It does not look at the run's own row in `work.run`, which exists before the
 import, or at a later closure of the manifest.
