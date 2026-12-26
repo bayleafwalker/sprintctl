@@ -112,6 +112,7 @@ _ADMIN_SHUTDOWN_READ_OPERATIONS = frozenset(
         "work.evidence.entry-v1",
         "work.lease.parking-context-v1",
         "work.evidence.evaluate-v1",
+        "work.evidence.evaluate-v2",
         "work.lease.read-v1",
         # Reads: a replay on a fresh connection only selects.
         "work.effect.get-v1",

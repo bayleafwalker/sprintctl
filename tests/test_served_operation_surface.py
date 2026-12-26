@@ -60,6 +60,7 @@ PUBLISHED_OPERATIONS = (
         "work.evidence.append-v1",
         "work.evidence.entry-v1",
         "work.evidence.evaluate-v1",
+        "work.evidence.evaluate-v2",
         "work.evidence.ingest",
         "work.evidence.tail-v1",
         "work.handoff.record",

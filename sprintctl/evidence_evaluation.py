@@ -13,9 +13,11 @@ import hashlib
 import json
 from typing import Any
 import re
-from . import releases
+from . import effect_attempt, releases
+from .principals import same_principal
 
 EVALUATOR_REVISION = "s4-evidence-evaluation/v1"
+EVALUATOR_REVISION_V2 = "s4-evidence-evaluation/v2"
 MAX_CHAIN_ITEMS = 100_000
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 MAX_INPUTS = 256
@@ -347,4 +349,62 @@ def evaluate(
         "supporting_ids": [],
         "conflicting_ids": [],
         "authorizes_execution": False,
+    }
+
+
+def validate_request_v2(arguments: dict) -> tuple[str, dict]:
+    """The v1 request plus the one attempt to evaluate, named by its id."""
+    attempt_id = arguments.get("attempt_id")
+    if not isinstance(attempt_id, str) or not effect_attempt._ATTEMPT.fullmatch(
+        attempt_id
+    ):
+        raise EvaluationError("invalid-arguments", "invalid attempt identifier")
+    evidence = {k: v for k, v in arguments.items() if k != "attempt_id"}
+    validate_request(evidence)
+    return attempt_id, evidence
+
+
+def effect_state(attempt: dict, intent: dict) -> tuple[str, str]:
+    """Derive one effect's state from owner records: (state, reason code).
+
+    There is no clock here on purpose. A lapsed reservation, an expired
+    authorization or a silent harness proves nothing about the effect, so time
+    alone never changes the answer.
+
+    An application record (work.effect.mark-applied) counts only from someone who
+    neither proposed the effect nor held its authorization, and only for the
+    exact prepared commit. The applier's own report, early or late, is a claim
+    and resolves nothing.
+    """
+    parties = (attempt["principal_id"], intent["proposer_principal"])
+    if (
+        intent["state"] == "applied"
+        and not any(same_principal(intent["applier_principal"], p) for p in parties)
+        and intent["applied_commit_sha"] == attempt["target"]["commit_sha"]
+    ):
+        return "effect_applied", "independent-application-recorded"
+    if attempt["state"] == "redeemed":
+        return "effect_uncertain", "authorization-used-outcome-unproven"
+    # Also when the authorization was sealed: that closes this authorization,
+    # it does not prove that nobody acted.
+    return "unknown", "authorization-use-not-established"
+
+
+def with_effect(result: dict, attempt_id: str, state: str, reason: str) -> dict:
+    """Turn a v1 result into v2. Attempt facts stay with their own read."""
+    # A resolved effect needs no reconciliation; a stale basis or lapsed evidence still does.
+    open_reasons = [r for r in result["reason_codes"] if r != "execution-authority-unsupported"]
+    settled = state == "effect_applied" and not open_reasons
+    effect = {"attempt_id": attempt_id, "effect_state": state, "reason_code": reason}
+    return {
+        **result,
+        "schema_version": "evidence-evaluation/v2",
+        "evaluator_revision": EVALUATOR_REVISION_V2,
+        "attempt_id": attempt_id,
+        "snapshot_digest": digest({"evidence": result["snapshot_digest"], **effect}),
+        "authority_coverage": "named-attempt",
+        "effect_state": state,
+        "effect_reason_code": reason,
+        "recommendation": "none" if settled else "reconcile",
+        "reason_codes": [reason, *open_reasons],
     }

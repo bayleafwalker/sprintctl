@@ -82,8 +82,37 @@ or unrelated actors may still act. A report is an authenticated applier claim,
 not an independent completion observation, and it does not transition the
 legacy intent to `applied`. Independent provider evidence and a separately
 qualified evaluator are still required. `work.evidence.evaluate-v1` retains
-its existing unsupported execution-fact result; instrumentation and an
-additive evaluator remain subsequent work.
+its existing unsupported execution-fact result.
+
+## Derived effect state
+
+`work.evidence.evaluate-v2` takes the arguments of `evaluate-v1` plus a required
+`attempt_id`, and needs the same authorities (`work:read` and `work:evidence`).
+It derives the state on each read and stores nothing:
+
+| Owner records | `effect_state` | `effect_reason_code` |
+|---|---|---|
+| authorization not used, or sealed | `unknown` | `authorization-use-not-established` |
+| authorization used | `effect_uncertain` | `authorization-used-outcome-unproven` |
+| application recorded independently | `effect_applied` | `independent-application-recorded` |
+
+- **Time decides nothing.** An expired authorization, a lapsed reservation or a
+  silent harness does not change the state. The state does not say whether the
+  harness is alive.
+- **What resolves it.** Only `work.effect.mark-applied-v1`, called by a principal
+  that neither proposed the effect nor held the authorization, for exactly the
+  prepared commit. sprintctl records that statement; it does not check the
+  target. The applier's own report is kept, but resolves nothing and never
+  replaces a recorded application.
+- **`recommendation`** is `reconcile`, except for `effect_applied` with a current
+  Release and valid evidence, where it is `none`. `authorizes_execution` is
+  always false.
+- **Who may ask.** Only the run that proposed the effect, for the attempt's own
+  work item. Any other attempt is refused exactly like an unknown one
+  (`effect-attempt-not-found`, 404). The result carries no attempt facts, and it
+  does not say that an authorization was sealed or that a report arrived; those
+  stay with `work.effect.attempt-get-v1`.
+- PostgreSQL only; the local SQLite backend answers `unsupported-backend` (501).
 
 The deployment-owned migrator installs schema22 atomically under its existing
 global migration lock. It refuses foreign names. Immutable guards prevent

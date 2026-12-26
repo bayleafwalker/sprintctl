@@ -862,6 +862,7 @@ class WorkApplication:
             "work.evidence.entry-v1": target._evidence_entry,
             "work.lease.parking-context-v1": target._parking_context,
             "work.evidence.evaluate-v1": target._evidence_evaluate,
+            "work.evidence.evaluate-v2": target._evidence_evaluate_v2,
             "work.completion.assess-v1": target._completion_assess,
             "work.evidence.append-v1": target._evidence_append,
             "work.session-note.write-v1": target._session_note_write,
@@ -2765,8 +2766,17 @@ class WorkApplication:
         item = self.backend.evidence_entry(self.store, run_id, sequence)
         return {"repo_id": self.repo_id, "run_id": run_id, "item": item}
 
-    def _evidence_evaluate(
+    def _evidence_evaluate_v2(
         self, arguments: dict[str, Any], context: InvocationContext
+    ) -> dict[str, Any]:
+        if not callable(getattr(self.backend, "evaluate_evidence_snapshot", None)):
+            raise ApplicationRejection(
+                "unsupported-backend", "evidence evaluation requires the PostgreSQL owner", 501
+            )
+        return self._evidence_evaluate(arguments, context, with_attempt=True)
+
+    def _evidence_evaluate(
+        self, arguments: dict[str, Any], context: InvocationContext, *, with_attempt: bool = False
     ) -> dict[str, Any]:
         from . import evidence_evaluation as evaluation
         from . import pg as _pg
@@ -2787,9 +2797,15 @@ class WorkApplication:
         principal_id, workspace_id = _identity_binding(context)
         client_id, grant_id = _grant_binding(context)
         try:
-            evaluation.validate_request(arguments)
+            attempt = {}
+            if with_attempt:
+                attempt_id, arguments = evaluation.validate_request_v2(arguments)
+                attempt = {"attempt_id": attempt_id}
+            else:
+                evaluation.validate_request(arguments)
             return self.backend.evaluate_evidence_snapshot(
                 self.store,
+                **attempt,
                 binding={
                     "principal_id": principal_id,
                     "workspace_id": workspace_id,
@@ -2800,6 +2816,8 @@ class WorkApplication:
             )
         except _pg.RunNotFound as exc:
             raise ApplicationRejection("run-not-found", str(exc), 404) from exc
+        except _pg.EffectRefused as exc:
+            raise self._effect_refused(exc) from exc
         except evaluation.EvaluationError as exc:
             raise ApplicationRejection(exc.code, str(exc), exc.status) from exc
 
