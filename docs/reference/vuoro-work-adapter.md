@@ -173,6 +173,20 @@ evidence or ledger storage.
     authority away from the predecessor (a consumer refuses it); it never
     grants the successor anything of the predecessor's, since the
     predecessor's run still resolves only to its own binding.
+
+    **Accepted trade-off: any workspace agent can supersede any run.**
+    Supersession is workspace-wide and needs only `work:evidence` and
+    `work:read`, the default agent grant. Any agent in the workspace can
+    therefore permanently supersede another agent's run. Links are
+    append-only (schema-26 triggers) and can be undone only by
+    migration-role DDL. Superseding voids an existing approval for the run
+    (consumers refuse it) and blocks new approvals (`run-superseded`). This
+    is a denial of service, accepted for trusted same-workspace agents; the
+    successor gains no authority. It is not harmless, and workspaces that
+    cannot trust their agents with it should not share one workspace.
+    Consumers must gate on `state`, never pin `superseded_by_run_id`: run
+    ids are random and the lowest successor id is reported, so the value can
+    change on a later read when another successor registers.
 - `work.evidence.append-v1` extends the run's chain under a per-run lock.
   `chain_seq` must be one past the stored tail. `chain_prev_digest` must be
   the tail's `entry_digest` as `vuoro_evidence.core.chain` defines it, or null
@@ -747,10 +761,10 @@ descriptor is byte-frozen, while an approval names a run and expires.
 - Authority: recording needs `work:approve`, which no other operation
   requires and the default agent grant does not carry; the owner re-checks it
   and fails closed. `work.approval.get-v1` needs `work:read`.
-  `work:approve` is minted only by the operator-controlled Vuoro identity
-  registry, into operator identities. Vuoro Cloud (the OAuth edge) has no
-  scope that maps to it, so no OAuth grant, and no agent session, can hold
-  it.
+  Minting `work:approve` is operator identity-registry policy: vuoro's
+  static-bearer registry accepts any authority string, so it is not
+  code-enforced there. Vuoro Cloud's OAuth scope map and PAT allowlist
+  exclude it.
 - The run must be a run of this repository in the approver's workspace
   (`run-not-found`, 404, for unknown and foreign alike) and must not already
   have a registered successor (`run-superseded`, 409). The approver may not

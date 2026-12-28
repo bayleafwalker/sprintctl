@@ -363,13 +363,18 @@ schema-25 runtimes cannot serve the upgraded store.
   plus `issued_at` (the owner's `run.created_at`), `superseded_by_run_id`
   (a successor: the lowest `run_id` among runs registered with this run as
   `predecessor_run_id`, else null) and `state` (`active` or `superseded`; a run has no recorded close,
-  so there is no `closed`). resolve-v1 is unchanged: its catalog descriptor
+  so there is no `closed`). Consumers gate on `state`, never pin
+  `superseded_by_run_id` (it can change as lower-id successors register).
+  Superseding is workspace-wide (`work:evidence` + `work:read`) and
+  permanent: any workspace agent can void another's run and its approval, an
+  accepted denial-of-service trade-off among trusted agents. resolve-v1 is unchanged: its catalog descriptor
   is byte-frozen, so the new fields are a new version.
 - Structured approvals: `work.approval.record-v1` records an immutable
   approval of a `transition` for a `run_id` until `expires_at` (at most 7
   days), as the authenticated approver, under the new `work:approve`
-  authority (minted only by the operator-controlled identity registry; Vuoro
-  Cloud has no scope for it); `work.approval.get-v1` (`work:read`) reads one
+  authority (minting it is operator identity-registry policy, not
+  code-enforced in vuoro's static-bearer registry; Vuoro Cloud's OAuth scope
+  map and PAT allowlist exclude it); `work.approval.get-v1` (`work:read`) reads one
   by `approval_id` with the owner's `evaluated_at` and `expired`. A principal
   cannot approve its own run (`self-approval-refused`). Approvals are not
   consumed: the consumer must record each use itself. Rationales are
