@@ -15,9 +15,17 @@ client and grant), the repository and the workspace come from the
 authenticated call only, never from arguments.  The approved run must be a
 run of this repository in the approver's workspace, and must not already be
 superseded; an approval never widens what the run's own binding resolves to.
-A principal never approves its own run.  ``work:approve`` is minted only
-by the operator-controlled identity registry; no Vuoro Cloud scope maps to
-it.
+A principal never approves its own run.  Minting ``work:approve`` is
+operator identity-registry policy (vuoro's static-bearer registry accepts
+any authority string, so it is not code-enforced there); Vuoro Cloud's
+OAuth scope map and PAT allowlist exclude it.
+
+Supersession is workspace-wide and needs only ``work:evidence`` and
+``work:read``, so any agent in the workspace can permanently supersede
+another's run (append-only links; undone only by migration-role DDL),
+voiding its approval and blocking new ones.  This is an accepted
+denial-of-service trade-off among trusted agents; the successor gains no
+authority.  Consumers gate on ``state``, never on ``superseded_by_run_id``.
 
 Approvals are not consumed: the owner records no use, so a consumer that
 needs one-use semantics records each use itself.  Rationales are readable by
