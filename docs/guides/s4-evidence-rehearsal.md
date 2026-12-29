@@ -95,7 +95,7 @@ on with step 2. Give `s4_shard_compare.py` the same `--archive --source NAME GIT
   makes the same choice with its own code.
 - It refuses files that share only some of their lines, because no choice of whole files
   then holds each line once.
-- It refuses the whole archive if any `.ndjson` file has no owning name, so that nothing
+- It refuses the whole archive if any `.ndjson` file, wherever it lies, has no owning name, so that nothing
   is left out unseen.
 - `target_repo_id` need not be the owning name. The name stays in every record as
   `source_repo_id`.
@@ -157,15 +157,15 @@ commits.
   without waiting. If the database stays busy for 5 seconds it refuses and nothing is
   changed; run it again. While it runs, reads of Work go on and every write to Work
   waits, so use a quiet moment. The time grows with everything in Work and the import
-  storage: with 7,603 imported records and 50,000 other rows it took about 4 seconds
-  on a disposable database. With several times as many records, allow about half a
-  minute. A service write with a shorter lock timeout fails in that time and
+  storage: with 20,000 made-up records and 20,000 other rows it took about 4 seconds
+  on a disposable database, and longer on a busy computer. A service write with a shorter lock timeout fails in that time and
   can be repeated.
 - No single statement of the undo may take longer than 10 seconds; then it refuses and
   nothing is changed. `--statement-seconds` raises that. Try it with `--dry-run` on a
   disposable database of the same size first.
 - For the time of the undo it adds two indexes to the import storage. They are gone
-  before it commits.
+  before it commits. While it drops them, for a moment at the end, reads of the import
+  storage wait too.
 - The registered import run stays, as an empty run. It is an ordinary Work row from
   before the approval.
 - The database keeps no trace of the undone import. Keep the printed result with the

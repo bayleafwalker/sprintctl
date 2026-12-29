@@ -642,11 +642,16 @@ def test_archive_refuses_what_it_cannot_take_whole(tmp_path):
     assert not (tmp_path / "two").exists()
 
 
-def test_archive_shard_without_an_owning_name_stops_every_freeze(tmp_path):
-    where = archive_of(tmp_path, {
-        "_artifacts/fixture-good/audit/1.ndjson": shard(record("1", 1)),
-        "_artifacts/fixture-good/loose.ndjson": shard(record("2", 2)),
-    })
+@pytest.mark.parametrize("stray", [
+    f"{FIRST}/{STORE}/_artifacts/fixture-good/loose.ndjson",
+    f"{FIRST}/{STORE}/_artifacts/fixture-good/audit/2.NDJSON",
+    "elsewhere/_artifacts/fixture-good/audit/2.ndjson",
+])
+def test_archive_shard_without_an_owning_name_stops_every_freeze(tmp_path, stray):
+    where = str(tmp_path / "a"), commit(tmp_path / "a", {
+        f"{FIRST}/{STORE}/_artifacts/fixture-good/audit/1.ndjson": shard(record("1", 1)),
+        stray: shard(record("2", 2)),
+    }, "fixture")
     with pytest.raises(HistoricalSourceError, match="without an owning name"):
         tool.freeze([("fixture-good", *where)], tmp_path / "out", DOMAIN, archive=True)
 

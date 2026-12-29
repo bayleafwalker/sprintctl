@@ -117,10 +117,10 @@ def _cited(conn, digest: str) -> tuple[dict, dict]:
         "AND relnamespace='work'::regnamespace ORDER BY relname"
     ):
         rows = sql.SQL("SELECT * FROM work.{}").format(sql.Identifier(table))
-        if table == "evidence_item":  # not the import's own items
+        if table == "evidence_item":  # not the import's own items, nor what the importer wrote
             rows += sql.SQL(
-                " WHERE (repo_id,run_id) NOT IN (SELECT repo_id,run_id FROM "
-                "work_evidence.historical_manifest WHERE manifest_sha256={})"
+                " WHERE kind<>'historical-source/v1' AND (repo_id,run_id) NOT IN (SELECT "
+                "repo_id,run_id FROM work_evidence.historical_manifest WHERE manifest_sha256={})"
             ).format(digest)
         found = dict(_all(conn, sql.SQL(
             "WITH ours(token,event) AS MATERIALIZED ("
@@ -209,9 +209,8 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
                  "FROM work_evidence.historical_expected WHERE manifest_sha256=%s)", (digest,)),
                 # Another import made without `approve` may share an event.
                 ("work_evidence.historical_identity", "event_id IN (SELECT event_id "
-                 "FROM work_evidence.historical_expected WHERE manifest_sha256=%s) AND NOT EXISTS("
-                 "SELECT 1 FROM work_evidence.historical_material m WHERE m.event_id=t.event_id)",
-                 (digest,)),
+                 "FROM work_evidence.historical_expected WHERE manifest_sha256=%s EXCEPT "
+                 "SELECT event_id FROM work_evidence.historical_material)", (digest,)),
                 ("work.evidence_item", "(repo_id,run_id)=(%s,%s)", (repo_id, run_id)),
                 ("work_evidence.historical_expected", "manifest_sha256=%s", (digest,)),
                 ("work_evidence.historical_manifest_close", "manifest_sha256=%s", (digest,)),
@@ -220,10 +219,11 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
         }
         for table, guard in guards:
             conn.execute(f"ALTER TABLE {table} ENABLE TRIGGER {guard}")
+        after = state(conn)
+        # Late, because from here until the commit nobody else can read these tables.
         for name in UNDO_INDEXES:
             conn.execute(f"DROP INDEX work_evidence.{name}")
-        _prepare(conn)  # the guards are back, exactly as installed
-        after = state(conn)
+        _prepare(conn)  # the storage is back, exactly as installed
         _need(expect_state in (None, after), "the result is not the expected state")
         return {"removed": removed, "state_before": before, "state_after": after}
 

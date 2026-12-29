@@ -88,8 +88,8 @@ def _tree(git_dir: str, commit: str, top: str) -> list[tuple[str, str, str]]:
 def archive_names(git_dir: str, commit: str) -> dict[str, list[tuple[str, str, str]]]:
     """The archived shards of every owning name. A shard without one stops the freeze."""
     names: dict[str, list] = {}
-    for entry in _tree(git_dir, commit, "sources"):
-        if entry[0].endswith(".ndjson"):
+    for entry in _tree(git_dir, commit, "."):
+        if entry[0].lower().endswith(".ndjson"):
             match = ARCHIVED.fullmatch(entry[0])
             _need(match is not None, "archive holds a shard without an owning name")
             names.setdefault(match["name"], []).append(entry)

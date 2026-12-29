@@ -412,6 +412,47 @@ def test_every_reference_to_a_deleted_row_is_indexed_during_the_undo(estate, pre
     assert unindexed == [[]]
 
 
+def test_undo_does_not_slow_down_with_the_square_of_an_analyzed_import(estate, monkeypatch):  # noqa: F811
+    """With fresh statistics the planner may compare every deleted event with every other one."""
+    import psycopg
+
+    migrate(estate)
+    estate[2](True)
+    for _ in range(20):  # ordinary rows beside the import
+        append_ordinary(estate[1], registered_run(estate))
+    raws = [
+        prepare({
+            "id": f"ad:{number:026d}", "ts": "2026-01-01T00:00:00Z", "type": "fixture",
+            "metadata": {"message": "made up"},
+        })
+        for number in range(300)
+    ]
+    run = registered_run(estate)
+    before = everything(estate)
+    manifest, digest = make_manifest(estate, run, raws)
+    made = {"manifest": manifest, "digest": digest, "materials": raws}
+    approved = approve(estate, made)
+    load(estate, made)
+    with estate[1]("migration") as conn:
+        for name in (*(f"work_evidence.{name}" for name in tool.schema.TABLES), "work.evidence_item"):
+            conn.execute(f"ANALYZE {name}")
+    execute, plans = psycopg.Connection.execute, {}
+
+    def explained(conn, query, params=None, **options):
+        if isinstance(query, str) and query.startswith("DELETE"):
+            rows = execute(conn, "EXPLAIN " + query, params).fetchall()
+            plans[query.split()[2]] = "\n".join(row["QUERY PLAN"] for row in rows)
+        return execute(conn, query, params, **options)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", explained)
+    undo(estate, made, expect_state=approved["state_before"])
+    monkeypatch.undo()
+    assert len(plans) == 7
+    # A join that has only a filter reads one side again for each row of the other.
+    assert not [table for table, plan in plans.items() if "Join Filter" in plan], plans
+    assert everything(estate) == before
+
+
 @pytest.mark.parametrize("purpose", ["importer", "runtime"])
 def test_only_the_owner_can_undo(estate, prepared, purpose):  # noqa: F811
     import psycopg
