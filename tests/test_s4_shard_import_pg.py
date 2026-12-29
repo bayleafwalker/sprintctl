@@ -28,7 +28,7 @@ from tests.test_historical_import_pg import (
 from tests.test_historical_import_pg import approve as approve_directly
 from tests.test_historical_import_pg import manifest as make_manifest
 from tests.test_historical_source import prepare, sha
-from tests.test_s4_shard_rehearsal import rehearse
+from tests.test_s4_shard_rehearsal import LEGACY_REPO, MAIN_REPO, rehearse
 from tests.test_s4_shard_rehearsal_pg import compare, target
 
 pytestmark = [
@@ -52,6 +52,9 @@ def everything(estate):  # noqa: F811
             ).fetchall()
             for name in tool.schema.TABLES
         }
+        catalog["indexes"] = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname IN ('work','work_evidence') ORDER BY 1"
+        ).fetchall()
     return work_rows(connect), stored, catalog
 
 
@@ -152,6 +155,29 @@ def test_undo_leaves_another_import_alone(estate, prepared):  # noqa: F811
     load(estate, prepared)
     undo(estate, prepared)
     assert everything(estate) == before
+
+
+def test_archive_names_import_side_by_side_and_come_out_again(estate, tmp_path):  # noqa: F811
+    """One manifest for each owning name, all into one target repository."""
+    migrate(estate)
+    estate[2](True)
+    done = []
+    for name in (LEGACY_REPO, MAIN_REPO):
+        (tmp_path / name).mkdir()
+        made = rehearse(tmp_path / name, target=target(estate, registered_run(estate)), owner=name)
+        made["owner"] = estate[0]["migration"]
+        before = everything(estate)
+        made["state"] = approve(estate, made)["state_before"]
+        load(estate, made)
+        done.append((made, before))
+    with estate[1]("migration") as conn:
+        for made, _ in done:
+            result = compare(conn, made)
+            assert result["match"], result["problems"]
+            assert result["exact_copies"] == 0
+    for made, before in reversed(done):
+        undo(estate, made, expect_state=made["state"])
+        assert everything(estate)[1:] == before[1:]
 
 
 def test_later_freeze_with_known_events_waits_for_the_undo(estate, prepared, tmp_path):  # noqa: F811
@@ -363,6 +389,70 @@ def test_interrupted_undo_removes_nothing(estate, prepared, monkeypatch):  # noq
     assert len(calls) == 2 and everything(estate) == loaded
 
 
+def test_every_reference_to_a_deleted_row_is_indexed_during_the_undo(estate, prepared, monkeypatch):  # noqa: F811
+    """Otherwise each deleted row makes PostgreSQL read a whole table, and a large undo never ends."""
+    approve(estate, prepared)
+    load(estate, prepared)
+    unindexed, enabled = [], tool.UNDO_INDEXES
+
+    class Watched(dict):
+        def __iter__(self):  # the second pass drops the indexes, after the deletions
+            unindexed.append(conn.execute(
+                "SELECT conrelid::regclass::text AS t, conname FROM pg_constraint c WHERE contype='f' "
+                "AND confrelid=ANY(ARRAY['work.evidence_item','work_evidence.historical_material',"
+                "'work_evidence.historical_identity','work_evidence.historical_expected']::regclass[]) "
+                "AND NOT EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=c.conrelid AND "
+                "i.indkey::int2[] <@ c.conkey)"
+            ).fetchall())
+            return super().__iter__()
+
+    monkeypatch.setattr(tool, "UNDO_INDEXES", Watched(enabled))
+    with estate[1]("migration") as conn:
+        tool.undo(conn, prepared["digest"])
+    assert unindexed == [[]]
+
+
+def test_undo_does_not_slow_down_with_the_square_of_an_analyzed_import(estate, monkeypatch):  # noqa: F811
+    """With fresh statistics the planner may compare every deleted event with every other one."""
+    import psycopg
+
+    migrate(estate)
+    estate[2](True)
+    for _ in range(20):  # ordinary rows beside the import
+        append_ordinary(estate[1], registered_run(estate))
+    raws = [
+        prepare({
+            "id": f"ad:{number:026d}", "ts": "2026-01-01T00:00:00Z", "type": "fixture",
+            "metadata": {"message": "made up"},
+        })
+        for number in range(300)
+    ]
+    run = registered_run(estate)
+    before = everything(estate)
+    manifest, digest = make_manifest(estate, run, raws)
+    made = {"manifest": manifest, "digest": digest, "materials": raws}
+    approved = approve(estate, made)
+    load(estate, made)
+    with estate[1]("migration") as conn:
+        for name in (*(f"work_evidence.{name}" for name in tool.schema.TABLES), "work.evidence_item"):
+            conn.execute(f"ANALYZE {name}")
+    execute, plans = psycopg.Connection.execute, {}
+
+    def explained(conn, query, params=None, **options):
+        if isinstance(query, str) and query.startswith("DELETE"):
+            rows = execute(conn, "EXPLAIN " + query, params).fetchall()
+            plans[query.split()[2]] = "\n".join(row["QUERY PLAN"] for row in rows)
+        return execute(conn, query, params, **options)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", explained)
+    undo(estate, made, expect_state=approved["state_before"])
+    monkeypatch.undo()
+    assert len(plans) == 7
+    # A join that has only a filter reads one side again for each row of the other.
+    assert not [table for table, plan in plans.items() if "Join Filter" in plan], plans
+    assert everything(estate) == before
+
+
 @pytest.mark.parametrize("purpose", ["importer", "runtime"])
 def test_only_the_owner_can_undo(estate, prepared, purpose):  # noqa: F811
     import psycopg
@@ -404,6 +494,13 @@ def test_command_line(estate, prepared, monkeypatch, capsys):  # noqa: F811
     (directory / "materials.jsonl").write_bytes(prepared["materials"][0] + b"\n")
     assert "refused" in run("importer", "import", str(directory), status=1)
     assert "refused" in run("migration", "undo", "--expect-state", "0" * 64, status=1)
+    loaded, cited = everything(estate), tool._cited
+    monkeypatch.setattr(tool, "_cited", lambda conn, digest: conn.execute("SELECT pg_sleep(1.5)"))
+    assert "a statement took too long" in run(
+        "migration", "undo", "--statement-seconds", "1", status=1
+    )
+    monkeypatch.setattr(tool, "_cited", cited)
+    assert everything(estate) == loaded
     run("migration", "undo", "--expect-state", approved["state_before"],
         "--allow-event-ids", "{}")
     assert everything(estate) == before

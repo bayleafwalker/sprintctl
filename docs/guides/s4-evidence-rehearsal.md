@@ -25,6 +25,8 @@ afterwards. What the scripts print is counts and digests only.
    python scripts/s4_shard_material.py freeze --source REPO_ID GIT_DIR COMMIT WORK_DIR
    ```
 
+   If the shards are kept in an archive, see [below](#shards-from-an-archive).
+
 2. Let auditctl 0.4.0 judge the lines. The scripts do not do this themselves.
 
    ```sh
@@ -71,6 +73,35 @@ afterwards. What the scripts print is counts and digests only.
 
    With `SPRINTCTL_S4_REHEARSAL_INPUT` set, this also undoes every import again and
    checks that each earlier state comes back.
+
+## Shards from an archive
+
+An archive collects the shards of many checkouts in one Git repository, as
+`sources/<installation>/<store>/<path in the store>`. The directory that holds
+`audit` is the owning name: `sources/HOST/STORE/copy/_artifacts/example/audit/1.ndjson`
+belongs to `example`, whichever checkout it came from.
+
+```sh
+python scripts/s4_shard_material.py names GIT_DIR COMMIT
+python scripts/s4_shard_material.py freeze --archive --source NAME GIT_DIR COMMIT WORK_DIR
+```
+
+`names` lists every owning name with its number of files. Make one manifest for each
+name, because one manifest holds at most 100,000 lines; `freeze` refuses more. Then go
+on with step 2. Give `s4_shard_compare.py` the same `--archive --source NAME GIT_DIR COMMIT`.
+
+- An archive usually has several copies of a shard, some of them shorter. `freeze` takes
+  whole files, longest first, and leaves out those that add no line. The comparison
+  makes the same choice with its own code.
+- It refuses files that share only some of their lines, because no choice of whole files
+  then holds each line once.
+- It refuses the whole archive if any `.ndjson` file, wherever it lies, has no owning name, so that nothing
+  is left out unseen.
+- `target_repo_id` need not be the owning name. The name stays in every record as
+  `source_repo_id`.
+- Step 5 does not read archives. Use the commands below on a disposable database.
+- If the archive is private, so is everything these commands write, and the output of
+  `names`.
 
 ## Import one prepared manifest
 
@@ -124,11 +155,17 @@ commits.
   tickets or in abbreviated form are not found.
 - It takes its locks before it searches, on every table of Work, all at once and
   without waiting. If the database stays busy for 5 seconds it refuses and nothing is
-  changed; run it again. While it runs, reads go on and every write to Work waits,
-  so use a quiet moment. With 7,603 imported records and 50,000 other rows that took
-  about 4 seconds on a disposable database. A service write with a shorter lock
-  timeout fails in that time and can be repeated. No single statement of the undo may
-  take longer than 10 seconds.
+  changed; run it again. While it runs, reads of Work go on and every write to Work
+  waits, so use a quiet moment. The time grows with everything in Work and the import
+  storage: with 20,000 made-up records and 20,000 other rows it took about 4 seconds
+  on a disposable database, and longer on a busy computer. A service write with a shorter lock timeout fails in that time and
+  can be repeated.
+- No single statement of the undo may take longer than 10 seconds; then it refuses and
+  nothing is changed. `--statement-seconds` raises that. Try it with `--dry-run` on a
+  disposable database of the same size first.
+- For the time of the undo it adds two indexes to the import storage. They are gone
+  before it commits. While it drops them, for a moment at the end, reads of the import
+  storage wait too.
 - The registered import run stays, as an empty run. It is an ordinary Work row from
   before the approval.
 - The database keeps no trace of the undone import. Keep the printed result with the

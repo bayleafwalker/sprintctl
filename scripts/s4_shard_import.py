@@ -23,6 +23,13 @@ from scripts.s4_shard_material import import_all
 from sprintctl import historical_import_schema as schema
 
 PATIENCE_SECONDS = 5
+STATEMENT_SECONDS = 10
+# Two references of the storage have no index on the referring side. Without one,
+# every deleted row makes PostgreSQL read the whole referring table.
+UNDO_INDEXES = {
+    "s4_undo_receipt_item": "work_evidence.historical_receipt (repo_id,run_id,item_id)",
+    "s4_undo_material_event": "work_evidence.historical_material (event_id)",
+}
 
 
 class Refused(Exception):
@@ -110,10 +117,10 @@ def _cited(conn, digest: str) -> tuple[dict, dict]:
         "AND relnamespace='work'::regnamespace ORDER BY relname"
     ):
         rows = sql.SQL("SELECT * FROM work.{}").format(sql.Identifier(table))
-        if table == "evidence_item":  # not the import's own items
+        if table == "evidence_item":  # not the import's own items, nor what the importer wrote
             rows += sql.SQL(
-                " WHERE (repo_id,run_id) NOT IN (SELECT repo_id,run_id FROM "
-                "work_evidence.historical_manifest WHERE manifest_sha256={})"
+                " WHERE kind<>'historical-source/v1' AND (repo_id,run_id) NOT IN (SELECT "
+                "repo_id,run_id FROM work_evidence.historical_manifest WHERE manifest_sha256={})"
             ).format(digest)
         found = dict(_all(conn, sql.SQL(
             "WITH ours(token,event) AS MATERIALIZED ("
@@ -162,7 +169,8 @@ def undo(conn, digest: str, **options) -> dict:
 
 
 def _undo(conn, digest: str, *, expect_state: str | None = None,
-          allow_event_ids: dict | None = None, dry_run: bool = False) -> dict:
+          allow_event_ids: dict | None = None, dry_run: bool = False,
+          statement_seconds: int = STATEMENT_SECONDS) -> dict:
     """The storage refuses every deletion, so its owner suspends those guards inside
     this transaction. Nobody else ever sees them suspended.
     """
@@ -173,7 +181,7 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
         # Give up on a row lock before PostgreSQL looks for a deadlock and ends
         # the service's transaction, and do not hold up the service for long.
         conn.execute("SET LOCAL lock_timeout='500ms'")
-        conn.execute("SET LOCAL statement_timeout='10s'")
+        conn.execute("SELECT set_config('statement_timeout',%s,true)", (f"{statement_seconds}s",))
         _hold_tables(conn)
         found = _all(
             conn, "SELECT repo_id,run_id FROM work_evidence.historical_manifest "
@@ -189,6 +197,8 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
                   if name != "import_policy"]
         guards.append(("work.evidence_item", "sprintctl_historical_guard_row"))
         before = state(conn)
+        for name, columns in UNDO_INDEXES.items():
+            conn.execute(f"CREATE INDEX {name} ON {columns}")
         for table, guard in guards:
             conn.execute(f"ALTER TABLE {table} DISABLE TRIGGER {guard}")
         removed = {
@@ -199,9 +209,8 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
                  "FROM work_evidence.historical_expected WHERE manifest_sha256=%s)", (digest,)),
                 # Another import made without `approve` may share an event.
                 ("work_evidence.historical_identity", "event_id IN (SELECT event_id "
-                 "FROM work_evidence.historical_expected WHERE manifest_sha256=%s) AND NOT EXISTS("
-                 "SELECT 1 FROM work_evidence.historical_material m WHERE m.event_id=t.event_id)",
-                 (digest,)),
+                 "FROM work_evidence.historical_expected WHERE manifest_sha256=%s EXCEPT "
+                 "SELECT event_id FROM work_evidence.historical_material)", (digest,)),
                 ("work.evidence_item", "(repo_id,run_id)=(%s,%s)", (repo_id, run_id)),
                 ("work_evidence.historical_expected", "manifest_sha256=%s", (digest,)),
                 ("work_evidence.historical_manifest_close", "manifest_sha256=%s", (digest,)),
@@ -210,8 +219,11 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
         }
         for table, guard in guards:
             conn.execute(f"ALTER TABLE {table} ENABLE TRIGGER {guard}")
-        _prepare(conn)  # the guards are back, exactly as installed
         after = state(conn)
+        # Late, because from here until the commit nobody else can read these tables.
+        for name in UNDO_INDEXES:
+            conn.execute(f"DROP INDEX work_evidence.{name}")
+        _prepare(conn)  # the storage is back, exactly as installed
         _need(expect_state in (None, after), "the result is not the expected state")
         return {"removed": removed, "state_before": before, "state_after": after}
 
@@ -229,6 +241,10 @@ def main(argv=None) -> int:
             step.add_argument("--allow-event-ids", type=json.loads, metavar="JSON",
                               help="event_ids_elsewhere, as `approve` printed it: rows that "
                               "named these events before the import; any other count refuses")
+            step.add_argument("--statement-seconds", type=int, default=STATEMENT_SECONDS,
+                              choices=range(1, 601), metavar="1-600",
+                              help="give up if one statement takes longer; writes to Work wait "
+                              "all that time (default %(default)s)")
         step.add_argument("--import-manifest-sha256", required=True)
         step.add_argument("--dry-run", action="store_true", help="do it, report, and roll back")
     args = parser.parse_args(argv)
@@ -251,12 +267,17 @@ def main(argv=None) -> int:
                 result["receipts_sha256"] = hashlib.sha256(receipts).hexdigest()
             else:
                 result = undo(conn, digest, expect_state=args.expect_state,
-                              allow_event_ids=args.allow_event_ids, dry_run=args.dry_run)
+                              allow_event_ids=args.allow_event_ids, dry_run=args.dry_run,
+                              statement_seconds=args.statement_seconds)
     except Refused as error:
         print(f"refused, nothing changed: {error}", file=sys.stderr)
         return 1
     except psycopg.errors.LockNotAvailable:
         print("refused, nothing changed: the database is busy; run the command again",
+              file=sys.stderr)
+        return 1
+    except psycopg.errors.QueryCanceled:
+        print("refused, nothing changed: a statement took too long; see --statement-seconds",
               file=sys.stderr)
         return 1
     except psycopg.Error as error:

@@ -87,7 +87,7 @@ def compare(conn, made, domain=DOMAIN):
 
 def comparer(made, domain=DOMAIN):
     """Read the source once, then compare it with whatever a connection sees."""
-    source = compare_tool.read_source(made["sources"], domain)
+    source = compare_tool.read_source(made["sources"], domain, made.get("archive", False))
     index = compare_tool.read_index(made["index"])
     return lambda conn: compare_tool.compare(
         source, index,

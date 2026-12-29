@@ -1,5 +1,6 @@
 """Turn auditctl shards at pinned Git commits into reviewed import material.
 
+    names    list the owning names in an archive of shards, one manifest for each
     freeze   copy the shard files out of Git and write the source manifest
     (auditctl 0.4.0 `source-diagnostics` then writes source-report.json)
     review   write review.json: classes, digest status and stream gaps to read
@@ -35,6 +36,12 @@ from sprintctl.index_source_material import prepare_index_material_batch
 
 MAPPING_REVISION = "s4-shard-material/v1"
 SHARD = re.compile(r"_artifacts/(?:[^/]+/)*audit/[^/]+\.ndjson")
+# sources/<installation>/<store>/<path in the store>. The directory that holds
+# `audit` is the owning name; the installation and store only say who copied it.
+ARCHIVED = re.compile(
+    r"sources/[^/]+/[^/]+/(?:[^/]+/)*_artifacts/(?:[^/]+/)*(?P<name>[^/]+)/audit/[^/]+\.ndjson"
+)
+MAX_LINES = 100_000  # of one manifest, in auditctl and in the import storage
 SOURCE_ID = re.compile(r"(?P<repo>[^@]+)@(?P<commit>[0-9a-f]{40}|[0-9a-f]{64}):(?P<path>.+)")
 LINE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)")
 CURRENT = "current-valid"
@@ -67,21 +74,71 @@ def _lines(raw: bytes) -> list[bytes]:
     return lines
 
 
-def freeze(sources: Sequence[Sequence[str]], out: Path, digest_domain: str) -> dict:
-    """Copy every shard at each pinned commit; the manifest names commit and path."""
-    out.mkdir(mode=0o700)
-    (out / "shards").mkdir(mode=0o700)
-    entries, other = [], 0
-    for repo_id, git_dir, commit in sorted(sources):
-        for item in _git(git_dir, "ls-tree", "-r", "-z", commit, "--", "_artifacts").split(b"\0"):
-            if not item:
-                continue
+def _tree(git_dir: str, commit: str, top: str) -> list[tuple[str, str, str]]:
+    """(path, mode, blob) of every file below one top directory of a commit."""
+    found = []
+    for item in _git(git_dir, "ls-tree", "-r", "-z", commit, "--", top).split(b"\0"):
+        if item:
             meta, path = item.split(b"\t", 1)
             mode, _, blob = meta.decode().split()
-            name = path.decode()
-            if not SHARD.fullmatch(name):
-                other += name.endswith(".ndjson")
-                continue
+            found.append((path.decode(), mode, blob))
+    return found
+
+
+def archive_names(git_dir: str, commit: str) -> dict[str, list[tuple[str, str, str]]]:
+    """The archived shards of every owning name. A shard without one stops the freeze."""
+    names: dict[str, list] = {}
+    for entry in _tree(git_dir, commit, "."):
+        if entry[0].lower().endswith(".ndjson"):
+            match = ARCHIVED.fullmatch(entry[0])
+            _need(match is not None, "archive holds a shard without an owning name")
+            names.setdefault(match["name"], []).append(entry)
+    _need(names, "no shards in the archive")
+    return dict(sorted(names.items()))
+
+
+def _without_copies(git_dir: str, entries: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    """Whole files that hold every distinct line exactly once.
+
+    An archive keeps the same shard from several checkouts, often a shorter, older
+    copy. Longest first, a file is taken only if it adds a line. Files are never cut,
+    so two files that share only some of their lines cannot be used and are refused.
+    """
+    lines = {path: [_sha(line) for line in _lines(_git(git_dir, "cat-file", "blob", blob))]
+             for path, _, blob in entries}
+    held: set[str] = set()
+    taken = set()
+    for path in sorted(lines, key=lambda path: (-len(lines[path]), path)):
+        new = set(lines[path]) - held
+        if new:
+            _need(len(new) == len(lines[path]), "archived shards repeat some lines, not whole files")
+            held |= new
+            taken.add(path)
+    return [entry for entry in entries if entry[0] in taken]
+
+
+def freeze(
+    sources: Sequence[Sequence[str]], out: Path, digest_domain: str, *, archive: bool = False
+) -> dict:
+    """Copy every shard at each pinned commit; the manifest names commit and path.
+
+    With `archive`, the one source is an archive of shards and its repo_id is the
+    owning name to take. Every distinct line of that name is frozen once.
+    """
+    _need(not archive or len(sources) == 1, "an archive needs one manifest per owning name")
+    out.mkdir(mode=0o700)
+    (out / "shards").mkdir(mode=0o700)
+    entries, other, copies = [], 0, 0
+    for repo_id, git_dir, commit in sorted(sources):
+        if archive:
+            files = archive_names(git_dir, commit).get(repo_id, [])
+            chosen = _without_copies(git_dir, files)
+            copies = len(files) - len(chosen)
+        else:
+            files = _tree(git_dir, commit, "_artifacts")
+            chosen = [entry for entry in files if SHARD.fullmatch(entry[0])]
+            other += sum(path.endswith(".ndjson") for path, _, _ in files) - len(chosen)
+        for name, mode, blob in chosen:
             _need(mode in ("100644", "100755"), "shard is not a regular file")
             data = _git(git_dir, "cat-file", "blob", blob)
             source_id = f"{repo_id}@{commit}:{name}"
@@ -102,6 +159,8 @@ def freeze(sources: Sequence[Sequence[str]], out: Path, digest_domain: str) -> d
         len({entry["source_id"] for entry in entries}) == len(entries) > 0,
         "no shards, or a source given twice",
     )
+    lines = sum(entry["line_count"] for entry in entries)
+    _need(lines <= MAX_LINES, f"more than {MAX_LINES} lines for one manifest")
     manifest = _canonical(
         {"schema_version": "auditctl-source-snapshot-manifest/v1", "sources": entries}
     )
@@ -109,8 +168,9 @@ def freeze(sources: Sequence[Sequence[str]], out: Path, digest_domain: str) -> d
     return {
         "source_manifest_sha256": _sha(manifest),
         "files": len(entries),
-        "lines": sum(entry["line_count"] for entry in entries),
+        "lines": lines,
         "ndjson_files_outside_audit": other,
+        **({"archive_files_without_new_lines": copies} if archive else {}),
     }
 
 
@@ -316,7 +376,11 @@ def import_all(conn, manifest_sha256: str, materials: Iterable[bytes]) -> list[d
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    step = commands.add_parser("names")
+    step.add_argument("archive", nargs=2, metavar=("GIT_DIR", "COMMIT"))
     step = commands.add_parser("freeze")
+    step.add_argument("--archive", action="store_true",
+                      help="GIT_DIR is an archive of shards; REPO_ID is the owning name to take")
     step.add_argument("--source", nargs=3, action="append", required=True,
                       metavar=("REPO_ID", "GIT_DIR", "COMMIT"))
     step.add_argument("--record-digest-domain", default="unknown",
@@ -334,8 +398,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         step.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.command == "freeze":
-            result = freeze(args.source, args.directory, args.record_digest_domain)
+        if args.command == "names":
+            result = {name: len(files) for name, files in archive_names(*args.archive).items()}
+        elif args.command == "freeze":
+            result = freeze(
+                args.source, args.directory, args.record_digest_domain, archive=args.archive
+            )
         elif args.command == "review":
             index = [
                 (repo_id, Path(report).read_bytes(), Path(material).read_bytes())

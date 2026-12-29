@@ -9,6 +9,8 @@ only reads, and prints the target, field names, counts and digests.
         --source REPO_ID GIT_DIR COMMIT --review review.json --target target.json \\
         --approved-by ROLE --import-manifest-sha256 DIGEST
 
+With --archive, GIT_DIR is an archive of shards and REPO_ID the owning name to read.
+
 The connection comes from libpq's own environment, so no secret is an argument.
 It needs a role that may read `work_evidence`; the importer may not.
 Exit status: 0 only if everything matches, 1 otherwise.
@@ -138,18 +140,45 @@ def describe(raw: bytes, digest_domain: str) -> dict:
     return out
 
 
-def read_source(sources, digest_domain: str = "unknown") -> tuple[list[dict], str]:
+def _archived_under(parts: list[str], name: str) -> bool:
+    """sources/<installation>/<store>/.../_artifacts/.../<name>/audit/<file>"""
+    return (
+        parts[0] == "sources" and "_artifacts" in parts[3:-3] and parts[-3:-1] == [name, "audit"]
+    )
+
+
+def _whole_files(shards: list[tuple]) -> list[tuple]:
+    """An archive has copies of the same shard. Leave out each file, from the shortest
+    up, whose lines the files that are left hold anyway."""
+    held = Counter(line for _, _, data in shards for line in set(data.splitlines(keepends=True)))
+    left = []
+    for shard in sorted(shards, key=lambda s: s[0], reverse=True):
+        left.append((shard, set(shard[2].splitlines(keepends=True))))
+    left.sort(key=lambda entry: entry[0][2].count(b"\n"))
+    dropped = set()
+    for (path, _, _), lines in left:
+        if all(held[line] > 1 for line in lines):
+            held.subtract(lines)
+            dropped.add(path)
+    return [shard for shard in shards if shard[0] not in dropped]
+
+
+def read_source(sources, digest_domain: str = "unknown", archive: bool = False):
     """Every shard line in repository, path and line order, and the source manifest digest."""
     records, entries = [], []
     for repo_id, git_dir, commit in sorted(sources):
         listing = _git(git_dir, "ls-tree", "-r", "-z", "--full-tree", commit)
+        shards = []
         for item in filter(None, listing.split(b"\0")):
             meta, path = item.decode().split("\t", 1)
             parts = path.split("/")
-            if parts[0] != "_artifacts" or parts[-2:-1] != ["audit"] or path[-7:] != ".ndjson":
-                continue
-            blob = meta.split()[2]
-            data = _git(git_dir, "cat-file", "blob", blob)
+            wanted = _archived_under(parts, repo_id) if archive else (
+                parts[0] == "_artifacts" and parts[-2:-1] == ["audit"]
+            )
+            if wanted and path[-7:] == ".ndjson":
+                blob = meta.split()[2]
+                shards.append((path, blob, _git(git_dir, "cat-file", "blob", blob)))
+        for path, blob, data in _whole_files(shards) if archive else shards:
             lines = data.splitlines(keepends=True)
             if not lines:
                 continue
@@ -518,6 +547,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--source", nargs=3, action="append", required=True,
                         metavar=("REPO_ID", "GIT_DIR", "COMMIT"))
+    parser.add_argument("--archive", action="store_true",
+                        help="GIT_DIR is an archive of shards; REPO_ID is the owning name to read")
     parser.add_argument("--index", nargs=3, action="append", default=[],
                         metavar=("REPO_ID", "REPORT", "MATERIAL"))
     parser.add_argument("--review", type=Path, required=True)
@@ -533,7 +564,7 @@ def main(argv=None) -> int:
 
     try:
         target = json.loads(args.target.read_bytes())
-        source = read_source(args.source, args.record_digest_domain)
+        source = read_source(args.source, args.record_digest_domain, args.archive)
         index = read_index(
             [(repo, Path(a).read_bytes(), Path(b).read_bytes()) for repo, a, b in args.index]
         )
