@@ -25,6 +25,8 @@ afterwards. What the scripts print is counts and digests only.
    python scripts/s4_shard_material.py freeze --source REPO_ID GIT_DIR COMMIT WORK_DIR
    ```
 
+   If the shards are kept in an archive, see [below](#shards-from-an-archive).
+
 2. Let auditctl 0.4.0 judge the lines. The scripts do not do this themselves.
 
    ```sh
@@ -71,6 +73,35 @@ afterwards. What the scripts print is counts and digests only.
 
    With `SPRINTCTL_S4_REHEARSAL_INPUT` set, this also undoes every import again and
    checks that each earlier state comes back.
+
+## Shards from an archive
+
+An archive collects the shards of many checkouts in one Git repository, as
+`sources/<installation>/<store>/<path in the store>`. The directory that holds
+`audit` is the owning name: `sources/HOST/STORE/copy/_artifacts/example/audit/1.ndjson`
+belongs to `example`, whichever checkout it came from.
+
+```sh
+python scripts/s4_shard_material.py names GIT_DIR COMMIT
+python scripts/s4_shard_material.py freeze --archive --source NAME GIT_DIR COMMIT WORK_DIR
+```
+
+`names` lists every owning name with its number of files. Make one manifest for each
+name, because one manifest holds at most 100,000 lines; `freeze` refuses more. Then go
+on with step 2. Give `s4_shard_compare.py` the same `--archive --source NAME GIT_DIR COMMIT`.
+
+- An archive usually has several copies of a shard, some of them shorter. `freeze` takes
+  whole files, longest first, and leaves out those that add no line. The comparison
+  makes the same choice with its own code.
+- It refuses files that share only some of their lines, because no choice of whole files
+  then holds each line once.
+- It refuses the whole archive if any `.ndjson` file has no owning name, so that nothing
+  is left out unseen.
+- `target_repo_id` need not be the owning name. The name stays in every record as
+  `source_repo_id`.
+- Step 5 does not read archives. Use the commands below on a disposable database.
+- If the archive is private, so is everything these commands write, and the output of
+  `names`.
 
 ## Import one prepared manifest
 

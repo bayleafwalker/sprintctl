@@ -85,6 +85,31 @@ def files():
     }
 
 
+FIRST = "sources/00000000-0000-4000-8000-000000000000"
+SECOND = "sources/11111111-1111-4111-8111-111111111111"
+STORE = "a" * 64
+
+
+def archive():
+    """The files above as an archive keeps them: from two hosts, with shorter and equal copies."""
+    main, legacy = files()[MAIN_REPO], files()[LEGACY_REPO]
+    one, two = (main[f"_artifacts/x/audit/events-{n}.ndjson"] for n in (1, 2))
+    here, there = f"{FIRST}/{STORE}", f"{SECOND}/{STORE}"
+    return {
+        "archive-format.json": b"{}",
+        f"{here}/checkout/_artifacts/{MAIN_REPO}/audit/events-1.ndjson": one,
+        f"{here}/checkout/_artifacts/{MAIN_REPO}/audit/events-2.ndjson":
+            b"".join(two.splitlines(True)[:2]),
+        f"{here}/checkout-copy/_artifacts/{MAIN_REPO}/audit/events-1.ndjson":
+            b"".join(one.splitlines(True)[:1]),
+        f"{there}/_artifacts/{MAIN_REPO}/audit/events-1.ndjson": one,
+        f"{there}/_artifacts/{MAIN_REPO}/audit/events-2.ndjson": two,
+        f"{there}/_artifacts/{MAIN_REPO}/audit/empty.ndjson": b"",
+        **{f"{here}/{path.replace('/y/', f'/{LEGACY_REPO}/')}": data
+           for path, data in legacy.items()},
+    }
+
+
 def index_files(*rows):
     """An auditctl preflight report and the typed rows made from it."""
     entries = list(rows) or [
@@ -157,16 +182,19 @@ def write_report(directory, manifest_sha256):
     (directory / "source-report.json").write_bytes(encode(report))
 
 
-def rehearse(tmp_path, *, target=TARGET, message="fixture"):
-    """Freeze, review and prepare made-up repositories."""
-    sources = [
-        (name, str(tmp_path / name), commit(tmp_path / name, content, message))
-        for name, content in files().items()
-    ]
+def rehearse(tmp_path, *, target=TARGET, message="fixture", owner=None):
+    """Freeze, review and prepare made-up repositories, or one owning name of an archive."""
+    if owner is None:
+        sources = [
+            (name, str(tmp_path / name), commit(tmp_path / name, content, message))
+            for name, content in files().items()
+        ]
+    else:
+        sources = [(owner, str(tmp_path / "archive"), commit(tmp_path / "archive", archive(), message))]
     out = tmp_path / "work"
-    frozen = tool.freeze(sources, out, DOMAIN)
+    frozen = tool.freeze(sources, out, DOMAIN, archive=owner is not None)
     write_report(out, frozen["source_manifest_sha256"])
-    index = [index_files()]
+    index = [] if owner == LEGACY_REPO else [index_files()]
     reviewed, summary = tool.review(out, frozen["source_manifest_sha256"], index)
     tool.keep_index(out, index)
     (out / "review.json").write_bytes(reviewed)
@@ -174,7 +202,7 @@ def rehearse(tmp_path, *, target=TARGET, message="fixture"):
         out, frozen["source_manifest_sha256"], sha(reviewed), target
     )
     return {
-        "sources": sources, "index": index, "target": target, "directory": out, "frozen": frozen, "review": reviewed,
+        "sources": sources, "archive": owner is not None, "index": index, "target": target, "directory": out, "frozen": frozen, "review": reviewed,
         "summary": summary, "materials": materials, "manifest": manifest, "digest": digest,
     }
 
@@ -256,7 +284,7 @@ def stored_tables(made, materials=None):
 
 def comparer(made, *, target=None, review=None):
     """Read the source once; then compare it with any stored tables."""
-    source = compare_tool.read_source(made["sources"], DOMAIN)
+    source = compare_tool.read_source(made["sources"], DOMAIN, made["archive"])
     index = compare_tool.read_index(made["index"])
     return lambda tables: compare_tool.compare(
         source, index, lambda events: tables, review=review or made["review"],
@@ -551,3 +579,95 @@ def test_command_line_repeats_the_same_result(made, tmp_path, capsys):
     assert (out / "materials.jsonl").stat().st_mode & 0o77 == 0
     assert tool.main([*prepare, "0" * 64, str(out)]) == 1
     assert capsys.readouterr().err == "refused: review digest mismatch\n"
+
+
+def lines_of(made):
+    raw = [json.loads(m)["raw_line_base64"] for m in made["materials"]]
+    return Counter(base64.b64decode(line) for line in raw if line is not None)
+
+
+def test_archive_gives_every_line_of_one_name_once(tmp_path):
+    distinct = {
+        name: {line for path, data in content.items() if tool.SHARD.fullmatch(path)
+               for line in data.splitlines(True)}
+        for name, content in files().items()
+    }
+    for name, taken, copies in ((MAIN_REPO, 2, 4), (LEGACY_REPO, 1, 1)):
+        (tmp_path / name).mkdir()
+        made = rehearse(tmp_path / name, owner=name)
+        assert lines_of(made) == Counter(distinct[name])
+        assert made["frozen"]["files"] == taken
+        assert made["frozen"]["archive_files_without_new_lines"] == copies
+        assert made["summary"]["exact_duplicate_copies"] == 0
+        for source in json.loads((made["directory"] / "source-manifest.json").read_bytes())["sources"]:
+            assert source["source_repo_id"] == name
+            assert source["source_id"].startswith(f"{name}@{made['sources'][0][2]}:sources/")
+        result = comparer(made)(stored_tables(made))
+        assert result["match"], result["problems"]
+
+
+def test_archive_comparison_fails_on_a_lost_line_and_on_another_name(tmp_path):
+    made = rehearse(tmp_path, owner=MAIN_REPO)
+    tables = stored_tables(made)
+    lost = copy.deepcopy(tables)
+    lost["historical_material"].pop(0)
+    assert not comparer(made)(lost)["match"]
+    [(_, git_dir, pinned)] = made["sources"]
+    other = made | {"sources": [(LEGACY_REPO, git_dir, pinned)]}
+    assert not comparer(other)(tables)["match"]
+
+
+def archive_of(tmp_path, content):
+    prefix = f"{FIRST}/{STORE}"
+    return str(tmp_path / "a"), commit(
+        tmp_path / "a", {f"{prefix}/{path}": data for path, data in content.items()}, "fixture"
+    )
+
+
+def test_archive_refuses_what_it_cannot_take_whole(tmp_path):
+    a, b, c = (record(name, seq) for name, seq in (("1", 1), ("2", 2), ("3", 3)))
+    where = archive_of(tmp_path, {
+        "x/_artifacts/fixture-part/audit/1.ndjson": shard(a, b),
+        "y/_artifacts/fixture-part/audit/1.ndjson": shard(b, c),
+        "x/_artifacts/fixture-twice/audit/1.ndjson": shard(a, a),
+        "x/_artifacts/fixture-good/audit/1.ndjson": shard(a),
+    })
+    for number, name in enumerate(("fixture-part", "fixture-twice")):
+        with pytest.raises(HistoricalSourceError, match="repeat some lines"):
+            tool.freeze([(name, *where)], tmp_path / str(number), DOMAIN, archive=True)
+    with pytest.raises(HistoricalSourceError, match="no shards"):
+        tool.freeze([("fixture-absent", *where)], tmp_path / "absent", DOMAIN, archive=True)
+    with pytest.raises(HistoricalSourceError, match="one manifest per owning name"):
+        tool.freeze([("fixture-good", *where)] * 2, tmp_path / "two", DOMAIN, archive=True)
+    assert not (tmp_path / "two").exists()
+
+
+def test_archive_shard_without_an_owning_name_stops_every_freeze(tmp_path):
+    where = archive_of(tmp_path, {
+        "_artifacts/fixture-good/audit/1.ndjson": shard(record("1", 1)),
+        "_artifacts/fixture-good/loose.ndjson": shard(record("2", 2)),
+    })
+    with pytest.raises(HistoricalSourceError, match="without an owning name"):
+        tool.freeze([("fixture-good", *where)], tmp_path / "out", DOMAIN, archive=True)
+
+
+def test_manifest_over_the_line_limit_is_refused(tmp_path, monkeypatch):
+    where = archive_of(tmp_path, {
+        "_artifacts/fixture-good/audit/1.ndjson": shard(record("1", 1), record("2", 2)),
+    })
+    monkeypatch.setattr(tool, "MAX_LINES", 2)
+    assert tool.freeze([("fixture-good", *where)], tmp_path / "fits", DOMAIN, archive=True)["lines"] == 2
+    monkeypatch.setattr(tool, "MAX_LINES", 1)
+    with pytest.raises(HistoricalSourceError, match="more than 1 lines"):
+        tool.freeze([("fixture-good", *where)], tmp_path / "over", DOMAIN, archive=True)
+
+
+def test_archive_command_line(tmp_path, capsys):
+    git_dir, pinned = str(tmp_path / "archive"), commit(tmp_path / "archive", archive(), "fixture")
+    assert tool.main(["names", git_dir, pinned]) == 0
+    assert json.loads(capsys.readouterr().out) == {LEGACY_REPO: 2, MAIN_REPO: 6}
+    args = ["freeze", "--source", MAIN_REPO, git_dir, pinned]
+    assert tool.main([*args, str(tmp_path / "plain")]) == 1
+    assert capsys.readouterr().err == "refused: no shards, or a source given twice\n"
+    assert tool.main([*args, "--archive", str(tmp_path / "out")]) == 0
+    assert json.loads(capsys.readouterr().out)["lines"] == 6

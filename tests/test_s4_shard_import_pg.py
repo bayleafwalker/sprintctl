@@ -28,7 +28,7 @@ from tests.test_historical_import_pg import (
 from tests.test_historical_import_pg import approve as approve_directly
 from tests.test_historical_import_pg import manifest as make_manifest
 from tests.test_historical_source import prepare, sha
-from tests.test_s4_shard_rehearsal import rehearse
+from tests.test_s4_shard_rehearsal import LEGACY_REPO, MAIN_REPO, rehearse
 from tests.test_s4_shard_rehearsal_pg import compare, target
 
 pytestmark = [
@@ -152,6 +152,29 @@ def test_undo_leaves_another_import_alone(estate, prepared):  # noqa: F811
     load(estate, prepared)
     undo(estate, prepared)
     assert everything(estate) == before
+
+
+def test_archive_names_import_side_by_side_and_come_out_again(estate, tmp_path):  # noqa: F811
+    """One manifest for each owning name, all into one target repository."""
+    migrate(estate)
+    estate[2](True)
+    done = []
+    for name in (LEGACY_REPO, MAIN_REPO):
+        (tmp_path / name).mkdir()
+        made = rehearse(tmp_path / name, target=target(estate, registered_run(estate)), owner=name)
+        made["owner"] = estate[0]["migration"]
+        before = everything(estate)
+        made["state"] = approve(estate, made)["state_before"]
+        load(estate, made)
+        done.append((made, before))
+    with estate[1]("migration") as conn:
+        for made, _ in done:
+            result = compare(conn, made)
+            assert result["match"], result["problems"]
+            assert result["exact_copies"] == 0
+    for made, before in reversed(done):
+        undo(estate, made, expect_state=made["state"])
+        assert everything(estate)[1:] == before[1:]
 
 
 def test_later_freeze_with_known_events_waits_for_the_undo(estate, prepared, tmp_path):  # noqa: F811
