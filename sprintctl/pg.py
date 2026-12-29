@@ -3427,8 +3427,9 @@ class _SprintPg:
 
     ph = "%s"
 
-    def __init__(self, store: PgStore) -> None:
+    def __init__(self, store: PgStore, *, commit_insert: bool = True) -> None:
         self._store = store
+        self._commit_insert = commit_insert
 
     def tenant_params(self) -> tuple:
         return (self._store.repo_id,)
@@ -3454,7 +3455,8 @@ class _SprintPg:
         with self._store.conn.cursor() as cur:
             cur.execute(f"{sql} RETURNING id", params)
             row = cur.fetchone()
-        self._store.conn.commit()
+        if self._commit_insert:
+            self._store.conn.commit()
         return row["id"]
 
 
@@ -3825,6 +3827,213 @@ def create_work_item_in_transaction(
                 },
             )
     return item_id, release_digest
+
+
+# ---------------------------------------------------------------------------
+# Task authoring (work.item.create-v2, update-v1, comment-v1 and the declared
+# agent).  Every function runs in the caller's transaction and never commits.
+# ---------------------------------------------------------------------------
+
+TASK_SPRINT_NAME = "Open tasks"
+
+
+class TaskRefused(ValueError):
+    """A task operation the owner refuses; ``code`` is caller-visible."""
+
+    def __init__(self, code: str, message: str, details: dict | None = None,
+                 http_status: int = 409) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details
+        self.http_status = http_status
+
+
+class _WorkItemInTransactionPg(_WorkItemPg):
+    """The work-item adapter for a caller that owns the transaction."""
+
+    def __init__(self, store: PgStore) -> None:
+        super().__init__(store, commit_insert=False)
+
+    def update_one(self, sql: str, params: tuple) -> bool:
+        with self._store.conn.cursor() as cur:
+            cur.execute(f"{sql} RETURNING id", params)
+            return cur.fetchone() is not None
+
+    def commit(self) -> None:
+        pass
+
+    def rollback(self) -> None:
+        pass
+
+
+def resolve_task_sprint(store: PgStore, cur: Any) -> tuple[dict, bool]:
+    """The sprint a task without one goes to, and whether this call opened it.
+
+    Takes the repository lock first, so concurrent first tasks open one sprint.
+    """
+    _lock_repo_for_claims(cur, store)
+    adapter = _SprintPg(store, commit_insert=False)
+    active = _sprintcore.list_active_sprints(adapter)
+    if len(active) == 1:
+        return active[0], False
+    if active:
+        named = [sprint for sprint in active if sprint["name"] == TASK_SPRINT_NAME]
+        if len(named) == 1:
+            return named[0], False
+        choices = sorted(
+            ({"id": int(sprint["id"]), "name": sprint["name"]} for sprint in active),
+            key=lambda sprint: sprint["id"],
+        )
+        listed = ", ".join(f"#{sprint['id']} {sprint['name']!r}" for sprint in choices)
+        raise TaskRefused(
+            "sprint-id-required",
+            f"several sprints are active; send sprint_id, one of: {listed}",
+            {"sprints": choices}, 422,
+        )
+    sprint_id = _sprintcore.create_sprint(
+        adapter, TASK_SPRINT_NAME, "Tasks created without a sprint", None, None,
+        "active", "active_sprint",
+    )
+    return _sprintcore.get_sprint(adapter, sprint_id), True
+
+
+def record_task_event(
+    store: PgStore, item: Mapping[str, Any], event_type: str, actor: str, payload: dict
+) -> int:
+    """Append who did something to a task: ``actor`` verified, ``payload.agent`` declared."""
+    return _insert_event(
+        store, int(item["sprint_id"]), actor, event_type,
+        source_type="actor", work_item_id=int(item["id"]), payload=payload,
+    )
+
+
+def record_lease_agent(
+    store: PgStore, cur: Any, *, lease: Mapping[str, Any], actor: str, operation: str,
+    agent: str | None, only_if_changed: bool = False,
+) -> None:
+    """Record the declared agent of a lease operation on the lease's item.
+
+    ``only_if_changed`` is for heartbeats, which repeat for as long as the
+    work lasts: nothing is written unless a name is sent that differs from the
+    last one recorded for the lease.
+    """
+    if only_if_changed:
+        if agent is None:
+            return
+        cur.execute(
+            "SELECT payload->>'agent' AS agent FROM event WHERE repo_id = %s "
+            "AND work_item_id = %s AND event_type = %s AND payload->>'lease_id' = %s "
+            "ORDER BY id DESC LIMIT 1",
+            (store.repo_id, lease["item_id"], _contracts.AGENT_DECLARED_EVENT_TYPE,
+             lease["lease_id"]),
+        )
+        last = cur.fetchone()
+        if last is not None and last["agent"] == agent:
+            return
+    item = get_work_item(store, int(lease["item_id"]))
+    record_task_event(
+        store, item, _contracts.AGENT_DECLARED_EVENT_TYPE, actor,
+        {"agent": agent, "operation": operation, "lease_id": lease["lease_id"]},
+    )
+
+
+def lock_task(store: PgStore, cur: Any, item_id: int) -> dict:
+    """Lock the repository for claims, then the item (the lease paths' order)."""
+    _lock_repo_for_claims(cur, store)
+    item = _lock_item(cur, store, item_id)
+    if item is None:
+        raise TaskRefused("item-not-found", f"Item #{item_id} not found", http_status=404)
+    return item
+
+
+def _refuse_other_lease(
+    store: PgStore, cur: Any, item_id: int, principal_id: str, what: str
+) -> None:
+    cur.execute(
+        "SELECT * FROM work_lease WHERE repo_id = %s AND work_item_id = %s "
+        "AND state = 'active' FOR UPDATE",
+        (store.repo_id, item_id),
+    )
+    lease = cur.fetchone()
+    if lease is None or same_principal(lease["principal_id"], principal_id):
+        return
+    if _lease_is_stale(lease, _lease_now(cur)):
+        return
+    expires = lease["heartbeat_at"] + timedelta(seconds=int(lease["ttl_seconds"]))
+    raise TaskRefused(
+        "lease-held",
+        f"another principal is working on item #{item_id}, so its {what} cannot change; "
+        f"retry after {_iso(expires)} if its lease is not renewed, or add a comment",
+    )
+
+
+def _refuse_review_gated(store: PgStore, cur: Any, item_id: int) -> None:
+    requirements = set(verification_config(cur, store, item_id)["requirements"])
+    if not (
+        _requires_browser_review(cur, store.repo_id, item_id)
+        or _independent.required(cur, store.repo_id, item_id)
+        or requirements - _releases.HOLDER_REQUIREMENTS
+    ):
+        return
+    raise TaskRefused(
+        "review-required",
+        f"item #{item_id} requires independent review, so its status cannot be set here; "
+        "claim it and report the outcome, then a reviewer accepts it",
+    )
+
+
+def set_task_status(
+    store: PgStore, cur: Any, item: Mapping[str, Any], status: str, *,
+    principal_id: str, actor: str, reason: str | None,
+) -> None:
+    """Move a locked, open task to ``status`` under the owner's transition rules.
+
+    ``cancelled`` is a ``withdraw`` decision; ``done`` is the existing
+    ``active -> done`` accept.
+    """
+    item_id = int(item["id"])
+    _refuse_review_gated(store, cur, item_id)
+    _refuse_other_lease(store, cur, item_id, principal_id, "status")
+    try:
+        if status == "cancelled":
+            if reason is not None:
+                raise InvalidTransition("reason is only accepted when the target status is pending")
+            _decide_locked(cur, store.repo_id, item, _decisions.normalize_decision(
+                "withdraw", actor=actor, rationale="cancelled through work.item.update-v1",
+            ))
+        else:
+            _set_work_item_status_locked(
+                store, _WorkItemInTransactionPg(store), item_id, status, actor, reason=reason,
+            )
+    except InvalidTransition as exc:
+        hint = ""
+        if status == "done" and item["status"] != "active":
+            hint = "; set status to active first"
+        elif status == "pending" and reason is None:
+            hint = f"; send reason, one of: {', '.join(RELEASE_REASONS)}"
+        raise TaskRefused("invalid-transition", f"{exc}{hint}") from exc
+
+
+def set_task_description(
+    store: PgStore, cur: Any, item_id: int, description: str, *,
+    principal_id: str, actor: str,
+) -> None:
+    """Edit a description, which is the basis leases and reviews are bound to."""
+    _refuse_other_lease(store, cur, item_id, principal_id, "description")
+    _refuse_awaiting_verification(cur, store, item_id)
+    _workitemcore.update_work_item_description(
+        _WorkItemInTransactionPg(store), item_id, description, actor=actor,
+    )
+
+
+def set_task_fields(store: PgStore, cur: Any, item_id: int, fields: Mapping[str, Any]) -> None:
+    """Write ``title``, ``priority`` and ``assignee`` of a locked task."""
+    columns = [name for name in ("title", "priority", "assignee") if name in fields]
+    assignments = "".join(f"{name} = %s, " for name in columns)
+    cur.execute(
+        f"UPDATE work_item SET {assignments}updated_at = now() WHERE repo_id = %s AND id = %s",
+        (*(fields[name] for name in columns), store.repo_id, item_id),
+    )
 
 
 @contextmanager
@@ -8275,8 +8484,11 @@ def heartbeat_lease(
     workspace_id: str,
     client_id: str | None,
     grant_id: str | None,
+    after: Callable[[Any, dict], None] | None = None,
 ) -> dict:
     """Refresh the caller's current lease.
+
+    ``after(cur, lease)`` writes inside the same transaction.
 
     Refused for a lease that is superseded (``claim-superseded``), ended or
     already expired: expiry is checked before the heartbeat lands, so a
@@ -8315,6 +8527,8 @@ def heartbeat_lease(
             )
             row = cur.fetchone()
             result = _lease_row(row, _lease_generation(cur, store, row))
+            if after is not None:
+                after(cur, result)
         store.conn.commit()
     except Exception:
         store.conn.rollback()
