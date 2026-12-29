@@ -246,6 +246,53 @@ evidence or ledger storage.
   RESTRICT`). From schema 26 the successor cannot be deleted either: its
   link is append-only, so the CASCADE that would remove it is refused.
 
+## Task operations for bots
+
+The owner side of the bots-and-agents contract (agents-any-vendor v1). All need
+the PostgreSQL owner and take an `idempotency_key`; the effect and its ledger
+row commit together. There is no schema change.
+
+| Operation | Authority | Input |
+|---|---|---|
+| `work.item.create-v2` | `work:task.create` | as `create-v1`, with `sprint_id` optional and `agent` |
+| `work.item.update-v1` | `work:task.update` | `item_id`, and at least one of `title`, `description`, `priority`, `assignee`, `status`; `reason`, `agent` |
+| `work.item.comment-v1` | `work:task.update` | `item_id`, `text` (at most 4000 characters), `agent` |
+| `work.lease.acquire-v2`, `heartbeat-v2`, `report-outcome-v3` | `work:claim` | as the earlier version, with `agent`; v3 takes `checkpoint` optionally |
+
+**Agent.** An optional name of 1 to 63 characters
+(`[A-Za-z0-9][A-Za-z0-9 ._-]*`), trimmed. It is never verified, is not part of
+the request digest, and no permission, lease or acceptance rule reads it. The
+events `item-created`, `item-updated`, `item-commented` and `agent-declared`
+carry the verified actor as the event actor and `payload.agent` as the declared
+name, `null` when none was sent. A heartbeat records one only when it sends a
+name that differs from the last one recorded for the lease.
+
+**Sprint.** Without `sprint_id`, under the repository lock: the only active
+sprint; else the only active one named `Open tasks`; else `sprint-id-required`,
+with `details.sprints`; with none active, an active sprint `Open tasks` is
+opened. Backlog, archive, planned and closed sprints are never chosen. The
+result's `sprint` is `{id, name, opened}`.
+
+**Update.** A field that already has the value sent is left alone; `null` clears
+`priority` and `assignee`. `status` follows the item transitions: `done` accepts
+an `active` item, `cancelled` records a `withdraw` decision, and `pending` needs
+`reason` (`rework`, `partial`, `abandoned`). `done` and `blocked` on an item
+that is not `active` take both steps (through `active`) in one transaction, each
+under its own rule; the `item-updated` event lists them in `changes.status.steps`. A closed item cannot be reopened.
+In results a closed item has status `done` and its `resolution`. The
+`item-updated` event gives `from` and `to` for each field; for the description it
+gives the `event_id` of the `item-edited` event, which holds both texts.
+
+Refusals: `sprint-id-required`, `sprint-not-found`, `item-not-found`,
+`item-terminal`, `invalid-transition`, `review-required` (any status change of
+an item that needs more than its holder's report, and any title or description
+change once such an item is closed), `lease-held` (status, title or description
+while another principal's lease is live),
+`work-awaiting-verification` (title or description while a report waits),
+`event-type-reserved`, `invalid-arguments`, `idempotency-conflict`. The holder's
+own principal is not refused: closing its item settles its lease, and a release
+to `pending` ends it.
+
 ## Work leases
 
 Added in sprintctl 0.9.0 with remote schema 18 (agentops#2520, E2b). These

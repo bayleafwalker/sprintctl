@@ -111,6 +111,8 @@ def test_only_attempt_and_declared_preview_descriptors_are_added_to_released_cat
             "work.run.register-correlated-v1",
             "work.run.invocation-receipt-get-v1",
             "work.item.create-v1", "work.outcome.accept-v1", "work.outcome.verify-v1",
+            "work.item.create-v2", "work.item.update-v1", "work.item.comment-v1",
+            "work.lease.acquire-v2", "work.lease.heartbeat-v2", "work.lease.report-outcome-v3",
             "work.project.dep.add-v1", "work.project.dep.list-v1", "work.project.dep.remove-v1",
             "work.archive.export-v1", "work.archive.restore-v1", "work.archive.restored-source-v1", "work.outcome.review-v1", "work.outcome.review-queue-v1",
         }
