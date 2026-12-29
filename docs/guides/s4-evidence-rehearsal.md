@@ -155,11 +155,17 @@ commits.
   tickets or in abbreviated form are not found.
 - It takes its locks before it searches, on every table of Work, all at once and
   without waiting. If the database stays busy for 5 seconds it refuses and nothing is
-  changed; run it again. While it runs, reads go on and every write to Work waits,
-  so use a quiet moment. With 7,603 imported records and 50,000 other rows that took
-  about 4 seconds on a disposable database. A service write with a shorter lock
-  timeout fails in that time and can be repeated. No single statement of the undo may
-  take longer than 10 seconds.
+  changed; run it again. While it runs, reads of Work go on and every write to Work
+  waits, so use a quiet moment. The time grows with everything in Work and the import
+  storage: with 7,603 imported records and 50,000 other rows it took about 4 seconds
+  on a disposable database. With several times as many records, allow about half a
+  minute. A service write with a shorter lock timeout fails in that time and
+  can be repeated.
+- No single statement of the undo may take longer than 10 seconds; then it refuses and
+  nothing is changed. `--statement-seconds` raises that. Try it with `--dry-run` on a
+  disposable database of the same size first.
+- For the time of the undo it adds two indexes to the import storage. They are gone
+  before it commits.
 - The registered import run stays, as an empty run. It is an ordinary Work row from
   before the approval.
 - The database keeps no trace of the undone import. Keep the printed result with the

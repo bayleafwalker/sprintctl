@@ -52,6 +52,9 @@ def everything(estate):  # noqa: F811
             ).fetchall()
             for name in tool.schema.TABLES
         }
+        catalog["indexes"] = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname IN ('work','work_evidence') ORDER BY 1"
+        ).fetchall()
     return work_rows(connect), stored, catalog
 
 
@@ -386,6 +389,29 @@ def test_interrupted_undo_removes_nothing(estate, prepared, monkeypatch):  # noq
     assert len(calls) == 2 and everything(estate) == loaded
 
 
+def test_every_reference_to_a_deleted_row_is_indexed_during_the_undo(estate, prepared, monkeypatch):  # noqa: F811
+    """Otherwise each deleted row makes PostgreSQL read a whole table, and a large undo never ends."""
+    approve(estate, prepared)
+    load(estate, prepared)
+    unindexed, enabled = [], tool.UNDO_INDEXES
+
+    class Watched(dict):
+        def __iter__(self):  # the second pass drops the indexes, after the deletions
+            unindexed.append(conn.execute(
+                "SELECT conrelid::regclass::text AS t, conname FROM pg_constraint c WHERE contype='f' "
+                "AND confrelid=ANY(ARRAY['work.evidence_item','work_evidence.historical_material',"
+                "'work_evidence.historical_identity','work_evidence.historical_expected']::regclass[]) "
+                "AND NOT EXISTS(SELECT 1 FROM pg_index i WHERE i.indrelid=c.conrelid AND "
+                "i.indkey::int2[] <@ c.conkey)"
+            ).fetchall())
+            return super().__iter__()
+
+    monkeypatch.setattr(tool, "UNDO_INDEXES", Watched(enabled))
+    with estate[1]("migration") as conn:
+        tool.undo(conn, prepared["digest"])
+    assert unindexed == [[]]
+
+
 @pytest.mark.parametrize("purpose", ["importer", "runtime"])
 def test_only_the_owner_can_undo(estate, prepared, purpose):  # noqa: F811
     import psycopg
@@ -427,6 +453,13 @@ def test_command_line(estate, prepared, monkeypatch, capsys):  # noqa: F811
     (directory / "materials.jsonl").write_bytes(prepared["materials"][0] + b"\n")
     assert "refused" in run("importer", "import", str(directory), status=1)
     assert "refused" in run("migration", "undo", "--expect-state", "0" * 64, status=1)
+    loaded, cited = everything(estate), tool._cited
+    monkeypatch.setattr(tool, "_cited", lambda conn, digest: conn.execute("SELECT pg_sleep(1.5)"))
+    assert "a statement took too long" in run(
+        "migration", "undo", "--statement-seconds", "1", status=1
+    )
+    monkeypatch.setattr(tool, "_cited", cited)
+    assert everything(estate) == loaded
     run("migration", "undo", "--expect-state", approved["state_before"],
         "--allow-event-ids", "{}")
     assert everything(estate) == before
