@@ -754,6 +754,19 @@ def canonicalize_event_payload(event_type: str, payload: Mapping[str, Any] | Non
     return dict(payload or {})
 
 
+#: Events a task operation records about who did it (agents-any-vendor v1):
+#: the event actor is the verified credential, ``payload.agent`` the name the
+#: caller declared, or null.  The served generic writers refuse these types.
+ITEM_CREATED_EVENT_TYPE = "item-created"
+ITEM_UPDATED_EVENT_TYPE = "item-updated"
+ITEM_COMMENTED_EVENT_TYPE = "item-commented"
+AGENT_DECLARED_EVENT_TYPE = "agent-declared"
+TASK_EVENT_TYPES = frozenset({
+    ITEM_CREATED_EVENT_TYPE, ITEM_UPDATED_EVENT_TYPE, ITEM_COMMENTED_EVENT_TYPE,
+    AGENT_DECLARED_EVENT_TYPE,
+})
+
+
 def require_generic_event_write_allowed(event_type: str) -> None:
     """Reject event names whose provenance requires an internal workflow."""
     if event_type == ITEM_EDITED_EVENT_TYPE:

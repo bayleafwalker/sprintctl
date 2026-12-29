@@ -123,6 +123,10 @@ _UNMET_OBLIGATIONS_RESULT: dict[str, Any] = {
 }
 
 
+#: The name a bot declares for itself. The owner trims and validates it.
+_AGENT_SCHEMA: dict[str, Any] = {"type": ["string", "null"]}
+
+
 def _result_schema(
     required: tuple[str, ...], properties: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1901,6 +1905,49 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
         "not-allowed",
         required_remote_schema_version=29,
     ),
+    # The same lease operations with an optional declared ``agent``. New
+    # versions, so the published descriptors above keep their digests.
+    WorkOperationContract(
+        "work.lease.acquire-v2",
+        _object_schema(
+            {
+                "item_id": {"type": "integer", "minimum": 1},
+                "run_id": _RUN_ID_SCHEMA,
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+                "agent": _AGENT_SCHEMA,
+            },
+            required=("item_id", "run_id", "idempotency_key"),
+        ),
+        _CLAIM_RESULT,
+        "work:claim",
+        "write",
+        "not-allowed",
+        required_remote_schema_version=29,
+    ),
+    WorkOperationContract(
+        "work.lease.heartbeat-v2",
+        _object_schema(
+            {"lease_id": _LEASE_ID_SCHEMA, "run_id": _RUN_ID_SCHEMA, "agent": _AGENT_SCHEMA},
+            required=("lease_id", "run_id"),
+        ),
+        _result_schema(
+            ("repo_id", "lease"), {"repo_id": {"type": "string"}, "lease": _LEASE_SCHEMA}
+        ),
+        "work:claim",
+        "write",
+        "not-allowed",
+        required_remote_schema_version=29,
+    ),
+    WorkOperationContract(
+        "work.lease.report-outcome-v3",
+        _object_schema({**_REPORT_OUTCOME_INPUT["properties"],
+                        "checkpoint": _CONTINUATION_BASIS_SCHEMA,
+                        "agent": _AGENT_SCHEMA},
+                       required=_REPORT_OUTCOME_INPUT["required"]),
+        _REPORT_OUTCOME_RESULT,
+        "work:claim", "write", "not-allowed",
+        required_remote_schema_version=29,
+    ),
     WorkOperationContract(
         _currentness.OPERATION,
         _object_schema({"run_id":_RUN_ID_SCHEMA,"lease_id":_LEASE_ID_SCHEMA,
@@ -2756,6 +2803,89 @@ WORK_OPERATION_CONTRACTS: tuple[WorkOperationContract, ...] = (
             },
         ),
         "work:task.create", "write", "required", required_remote_schema_version=17,
+    ),
+    WorkOperationContract(
+        "work.item.create-v2",
+        _object_schema(
+            {
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+                "require_review": {"type": "boolean"},
+                "sprint_id": {"type": ["integer", "null"], "minimum": 1},
+                "track_name": {"type": "string", "minLength": 1},
+                "title": {"type": "string", "minLength": 1},
+                "description": {"type": ["string", "null"]},
+                "assignee": {"type": ["string", "null"]},
+                "priority": {"type": ["integer", "null"], "minimum": 1, "maximum": 9},
+                "agent": _AGENT_SCHEMA,
+            }, required=("track_name", "title", "idempotency_key"),
+        ),
+        _result_schema(
+            ("item", "track_name", "sprint"),
+            {
+                "item": {"type": "object"}, "track_name": {"type": "string"},
+                "review_release_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "sprint": _object_schema(
+                    {"id": {"type": "integer", "minimum": 1}, "name": {"type": "string"},
+                     "opened": {"type": "boolean"}},
+                    required=("id", "name", "opened"),
+                ),
+            },
+        ),
+        "work:task.create", "write", "required", required_remote_schema_version=17,
+    ),
+    WorkOperationContract(
+        "work.item.update-v1",
+        _object_schema(
+            {
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+                "item_id": {"type": "integer", "minimum": 1},
+                "title": {"type": "string", "minLength": 1},
+                "description": {"type": "string", "minLength": 1},
+                "priority": {"type": ["integer", "null"], "minimum": 1, "maximum": 9},
+                "assignee": {"type": ["string", "null"], "minLength": 1},
+                "status": {"enum": ["pending", "active", "blocked", "done", "cancelled"]},
+                "reason": {"enum": ["rework", "partial", "abandoned"]},
+                "agent": _AGENT_SCHEMA,
+            }, required=("item_id", "idempotency_key"),
+        ),
+        _result_schema(
+            ("repo_id", "item_id", "item", "changed", "event_id", "actor", "agent"),
+            {
+                "repo_id": {"type": "string"},
+                "item_id": {"type": "integer", "minimum": 1},
+                "item": {"type": "object"},
+                "changed": {
+                    "type": "array",
+                    "items": {"enum": ["assignee", "description", "priority", "status", "title"]},
+                },
+                "event_id": {"type": "integer", "minimum": 1},
+                "actor": {"type": "string", "minLength": 1},
+                "agent": {"type": ["string", "null"]},
+            },
+        ),
+        "work:task.update", "write", "required", required_remote_schema_version=29,
+    ),
+    WorkOperationContract(
+        "work.item.comment-v1",
+        _object_schema(
+            {
+                "idempotency_key": _IDEMPOTENCY_KEY_SCHEMA,
+                "item_id": {"type": "integer", "minimum": 1},
+                "text": {"type": "string", "minLength": 1, "maxLength": 4000},
+                "agent": _AGENT_SCHEMA,
+            }, required=("item_id", "text", "idempotency_key"),
+        ),
+        _result_schema(
+            ("repo_id", "item_id", "event_id", "actor", "agent"),
+            {
+                "repo_id": {"type": "string"},
+                "item_id": {"type": "integer", "minimum": 1},
+                "event_id": {"type": "integer", "minimum": 1},
+                "actor": {"type": "string", "minLength": 1},
+                "agent": {"type": ["string", "null"]},
+            },
+        ),
+        "work:task.update", "write", "required", required_remote_schema_version=17,
     ),
     WorkOperationContract(
         "work.item.edit",

@@ -71,6 +71,49 @@ def _grant_binding(context: InvocationContext) -> tuple[str | None, str | None]:
     )
 
 
+_TASK_STATUSES = ("pending", "active", "blocked", "done", "cancelled")
+_MAX_COMMENT = 4000
+
+
+def _task_status(item: Mapping[str, Any]) -> str:
+    """The item's status in ``update-v1``'s terms."""
+    if item["status"] != "done":
+        return item["status"]
+    if item["resolution"] == "withdrawn":
+        return "cancelled"
+    return "done" if item["resolution"] in (None, "accepted") else item["resolution"]
+
+
+_AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}")
+
+
+def _declared_agent(value: Any) -> str | None:
+    """The name a bot declares for itself: trimmed, never verified.
+
+    It is recorded beside the actor and decides nothing.
+    """
+    if value is None:
+        return None
+    name = value.strip() if isinstance(value, str) else ""
+    if not _AGENT_NAME.fullmatch(name):
+        raise ApplicationRejection(
+            "invalid-arguments",
+            "agent must be 1 to 63 letters, digits, spaces, '.', '_' or '-', starting "
+            "with a letter or digit; leave it out if you have no name",
+            422,
+        )
+    return name
+
+
+def _refuse_task_event_type(event_type: str) -> None:
+    if event_type in _contracts.TASK_EVENT_TYPES:
+        raise ApplicationRejection(
+            "event-type-reserved",
+            f"{event_type} is reserved: it is recorded by the task and lease operations",
+            422,
+        )
+
+
 def _request_digest(tool: str, arguments: dict, *, exclude: frozenset[str] = frozenset()) -> str:
     """sha256 of the tool name and canonical JSON of the non-key arguments.
 
@@ -829,6 +872,9 @@ class WorkApplication:
             "work.handoff.record": target._handoff_record,
             "work.item.create": target._item_create,
             "work.item.create-v1": target._item_create_keyed,
+            "work.item.create-v2": target._item_create_v2,
+            "work.item.update-v1": target._item_update,
+            "work.item.comment-v1": target._item_comment,
             "work.item.edit": target._item_edit,
             "work.item.priority": target._item_priority,
             "work.item.ref.add": target._item_ref_add,
@@ -868,6 +914,9 @@ class WorkApplication:
             "work.session-note.write-v1": target._session_note_write,
             "work.lease.acquire-v1": target._claim_acquire,
             "work.lease.heartbeat-v1": target._claim_heartbeat,
+            "work.lease.acquire-v2": target._claim_acquire_v2,
+            "work.lease.heartbeat-v2": target._claim_heartbeat_v2,
+            "work.lease.report-outcome-v3": target._claim_complete_v3,
             "work.lease.report-outcome-v1": target._claim_complete,
             "work.lease.report-outcome-v2": target._claim_complete_current,
             "work.lease.currentness-v1": target._lease_currentness,
@@ -1728,6 +1777,7 @@ class WorkApplication:
         if not event_type:
             raise ApplicationRejection("invalid-arguments", "event_type is required", 422)
         _refuse_decision_like_event_type(event_type)
+        _refuse_task_event_type(event_type)
         if self.backend.get_sprint(self.store, sprint_id) is None:
             raise ApplicationRejection("sprint-not-found", f"Sprint #{sprint_id} not found", 404)
         work_item_id = _optional_positive_int(arguments.get("work_item_id"), "work_item_id")
@@ -1782,6 +1832,217 @@ class WorkApplication:
                 review_actor=context.identity.actor if require_review else None,
             ),
         )
+
+    def _require_task_owner(self, schema: int, what: str) -> None:
+        if (getattr(self.store, "remote_schema_version", None) or 0) < schema:
+            raise ApplicationRejection(
+                "owner-capability-unavailable",
+                f"{what} requires the PostgreSQL schema {schema} owner",
+                503,
+            )
+
+    def _task_write(
+        self, context: InvocationContext, tool: str, arguments: dict[str, Any],
+        effect: Callable[[Any], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """One keyed task write: effect and ledger commit together; ``agent``
+        is not part of the request, so a retry without it replays."""
+        key = _idempotency_key(arguments.get("idempotency_key"))
+        if context.idempotency_key is not None and context.idempotency_key != key:
+            raise ApplicationRejection(
+                "invalid-arguments",
+                "invocation and task idempotency keys must match",
+                422,
+            )
+        from . import pg as _pg  # Lazy: standalone SQLite needs no psycopg.
+
+        def refusing(cur: Any, _digest: str) -> dict[str, Any]:
+            try:
+                return effect(cur)
+            except (_pg.TaskRefused, _pg.LeaseRefused) as exc:
+                raise ApplicationRejection(
+                    exc.code, str(exc), getattr(exc, "http_status", 409), details=exc.details,
+                ) from exc
+
+        return self._idempotent_write(
+            context, tool, arguments, refusing, digest_exclude=frozenset({"agent"}),
+        )
+
+    def _item_create_v2(
+        self, arguments: dict[str, Any], context: InvocationContext
+    ) -> dict[str, Any]:
+        """``create-v1`` with an optional sprint and a declared agent."""
+        self._require_task_owner(17, "keyed task creation")
+        require_review = arguments.get("require_review", False)
+        if type(require_review) is not bool:
+            raise ApplicationRejection("invalid-arguments", "require_review must be a boolean", 422)
+        if require_review:
+            self._require_task_owner(29, "a reviewer-gated task")
+        agent = _declared_agent(arguments.get("agent"))
+        sprint_id = _optional_positive_int(arguments.get("sprint_id"), "sprint_id")
+        request = {name: value for name, value in arguments.items() if value is not None}
+        if not require_review:
+            request.pop("require_review", None)
+        actor = context.identity.actor
+
+        def effect(cur: Any) -> dict[str, Any]:
+            if sprint_id is None:
+                sprint, opened = self.backend.resolve_task_sprint(self.store, cur)
+            else:
+                sprint, opened = self.backend.get_sprint(self.store, sprint_id), False
+                if sprint is None:
+                    raise ApplicationRejection(
+                        "sprint-not-found", f"Sprint #{sprint_id} not found", 404
+                    )
+            result = self._item_create(
+                {**arguments, "sprint_id": int(sprint["id"])}, context, transactional=True,
+                review_actor=actor if require_review else None,
+            )
+            item = result["item"]
+            self.backend.record_task_event(
+                self.store, item, _contracts.ITEM_CREATED_EVENT_TYPE, actor,
+                {"agent": agent, "sprint_id": int(sprint["id"]), "sprint_opened": opened,
+                 "title": item["title"], "priority": item["priority"],
+                 "assignee": item["assignee"]},
+            )
+            result["sprint"] = {"id": int(sprint["id"]), "name": sprint["name"], "opened": opened}
+            return result
+
+        return self._task_write(context, "work.item.create-v2", request, effect)
+
+    def _item_update(
+        self, arguments: dict[str, Any], context: InvocationContext
+    ) -> dict[str, Any]:
+        """Change a task's title, description, priority, assignee or status.
+
+        A field that already has the value sent is left alone.  Null clears
+        ``priority`` and ``assignee``, so presence, not value, selects a field.
+        """
+        self._require_task_owner(29, "task updates")
+        item_id = _positive_int(arguments.get("item_id"), "item_id")
+        agent = _declared_agent(arguments.get("agent"))
+        fields = {
+            name: arguments[name]
+            for name in ("title", "description", "priority", "assignee", "status")
+            if name in arguments
+        }
+        if not fields:
+            raise ApplicationRejection(
+                "invalid-arguments",
+                "send at least one of title, description, priority, assignee, status",
+                422,
+            )
+        try:
+            if "title" in fields:
+                title = fields["title"]
+                if not isinstance(title, str) or not title.strip() or "\x00" in title:
+                    raise ValueError("title must be a non-empty string")
+            if "description" in fields:
+                db.validate_work_item_description(fields["description"])
+            if "priority" in fields:
+                db.validate_priority(fields["priority"])
+        except ValueError as exc:
+            raise ApplicationRejection("invalid-arguments", str(exc), 422) from exc
+        assignee = fields.get("assignee")
+        if assignee is not None and (not isinstance(assignee, str) or not assignee.strip()):
+            raise ApplicationRejection(
+                "invalid-arguments", "assignee must be a non-empty string or null", 422
+            )
+        status = fields.get("status")
+        if "status" in fields and status not in _TASK_STATUSES:
+            raise ApplicationRejection(
+                "invalid-arguments", f"status must be one of: {', '.join(_TASK_STATUSES)}", 422
+            )
+        reason = arguments.get("reason")
+        if reason is not None and status != "pending":
+            raise ApplicationRejection(
+                "invalid-arguments", "reason is only accepted with status pending", 422
+            )
+        principal_id, _workspace_id = _identity_binding(context)
+        actor = context.identity.actor
+
+        def effect(cur: Any) -> dict[str, Any]:
+            item = self.backend.lock_task(self.store, cur, item_id)
+            changes: dict[str, Any] = {}
+            plain = {
+                name: fields[name] for name in ("title", "priority", "assignee")
+                if name in fields and fields[name] != item[name]
+            }
+            for name, value in plain.items():
+                changes[name] = {"from": item[name], "to": value}
+            description_changes = (
+                "description" in fields and fields["description"] != item["description"]
+            )
+            for name, changing in (
+                ("title", "title" in plain), ("description", description_changes),
+            ):
+                if changing:
+                    self.backend.refuse_task_text_change(
+                        self.store, cur, item, name, principal_id=principal_id,
+                    )
+            if description_changes:
+                edited = self.backend.set_task_description(
+                    self.store, cur, item_id, fields["description"], actor=actor,
+                )
+                # Both texts are on that item-edited event.
+                changes["description"] = {"event_id": edited["event_id"]}
+            current = _task_status(item)
+            if status is not None and status != current:
+                if item["status"] == "done":
+                    raise ApplicationRejection(
+                        "item-terminal",
+                        f"item #{item_id} is closed ({item['resolution'] or 'done'}) and a closed "
+                        "task cannot be reopened; create a new task that refers to it",
+                        409,
+                    )
+                steps = self.backend.set_task_status(
+                    self.store, cur, item, status,
+                    principal_id=principal_id, actor=actor, reason=reason,
+                )
+                changes["status"] = {"from": current, "to": status, "steps": steps}
+            if plain or changes:
+                self.backend.set_task_fields(self.store, cur, item_id, plain)
+            updated = self.backend.get_work_item(self.store, item_id)
+            event_id = self.backend.record_task_event(
+                self.store, updated, _contracts.ITEM_UPDATED_EVENT_TYPE, actor,
+                {"agent": agent, "changes": changes,
+                 **({"reason": reason} if reason is not None else {})},
+            )
+            return {
+                "repo_id": self.repo_id, "item_id": item_id, "item": updated,
+                "changed": sorted(changes), "event_id": event_id,
+                "actor": actor, "agent": agent,
+            }
+
+        return self._task_write(context, "work.item.update-v1", arguments, effect)
+
+    def _item_comment(
+        self, arguments: dict[str, Any], context: InvocationContext
+    ) -> dict[str, Any]:
+        """Add a comment to a task, read back with ``work.read.item``."""
+        self._require_task_owner(17, "task comments")
+        item_id = _positive_int(arguments.get("item_id"), "item_id")
+        agent = _declared_agent(arguments.get("agent"))
+        text = _required_text(arguments.get("text"), "text")
+        if len(text) > _MAX_COMMENT or "\x00" in text:
+            raise ApplicationRejection(
+                "invalid-arguments",
+                f"text must be at most {_MAX_COMMENT} characters without NUL", 422,
+            )
+        actor = context.identity.actor
+
+        def effect(cur: Any) -> dict[str, Any]:
+            item = self._require_item(item_id)
+            event_id = self.backend.record_task_event(
+                self.store, item, _contracts.ITEM_COMMENTED_EVENT_TYPE, actor,
+                {"agent": agent, "text": text},
+            )
+            return {
+                "repo_id": self.repo_id, "item_id": item_id, "event_id": event_id,
+                "actor": actor, "agent": agent,
+            }
+
+        return self._task_write(context, "work.item.comment-v1", arguments, effect)
 
     def _item_create(
         self, arguments: dict[str, Any], _context: InvocationContext, *,
@@ -3202,7 +3463,20 @@ class WorkApplication:
             "grant_id": grant_id,
         }
 
-    def _claim_acquire(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+    def _claim_acquire_v2(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+        return self._claim_acquire(arguments, context, declares_agent=True)
+
+    def _claim_heartbeat_v2(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+        return self._claim_heartbeat(arguments, context, declares_agent=True)
+
+    def _claim_complete_v3(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+        return self._claim_complete(
+            arguments, context, current_basis="checkpoint" in arguments, declares_agent=True,
+        )
+
+    def _claim_acquire(self, arguments: dict[str, Any], context: InvocationContext,
+                       *, declares_agent: bool = False) -> dict[str, Any]:
+        agent = _declared_agent(arguments.get("agent")) if declares_agent else None
         item_id = _positive_int(arguments.get("item_id"), "item_id")
         run_id = _required_text(arguments.get("run_id"), "run_id")
         if "ttl_seconds" in arguments:
@@ -3232,6 +3506,11 @@ class WorkApplication:
                 )
             except _pg.LeaseRefused as exc:
                 raise self._lease_refused(exc) from exc
+            if declares_agent:
+                self.backend.record_lease_agent(
+                    self.store, cur, lease=claimed["lease"], actor=actor,
+                    operation="acquire", agent=agent,
+                )
             return {"repo_id": self.repo_id, **claimed}
 
         # The digest covers the item, the run and the grant binding:
@@ -3239,6 +3518,7 @@ class WorkApplication:
         # resume of a different claim.
         result = self._idempotent_write(
             context, "claim_work", arguments, effect,
+            digest_exclude=frozenset({"agent"} if declares_agent else ()),
             digest_binding={"client_id": binding["client_id"], "grant_id": binding["grant_id"]},
         )
         if ran.get("effect"):
@@ -3255,15 +3535,24 @@ class WorkApplication:
             raise self._lease_refused(exc) from exc
         return {"repo_id": self.repo_id, **resumed}
 
-    def _claim_heartbeat(self, arguments: dict[str, Any], context: InvocationContext) -> dict[str, Any]:
+    def _claim_heartbeat(self, arguments: dict[str, Any], context: InvocationContext,
+                         *, declares_agent: bool = False) -> dict[str, Any]:
+        agent = _declared_agent(arguments.get("agent")) if declares_agent else None
         lease_id = _required_text(arguments.get("lease_id"), "lease_id")
         run_id = _required_text(arguments.get("run_id"), "run_id")
         self._require_owned_run(run_id, context)
         from . import pg as _pg  # Lazy: standalone SQLite needs no psycopg.
 
+        def declared(cur: Any, lease: dict[str, Any]) -> None:
+            self.backend.record_lease_agent(
+                self.store, cur, lease=lease, actor=context.identity.actor,
+                operation="heartbeat", agent=agent, only_if_changed=True,
+            )
+
         try:
             lease = self.backend.heartbeat_lease(
-                self.store, lease_id=lease_id, run_id=run_id, **self._claim_binding(context)
+                self.store, lease_id=lease_id, run_id=run_id, **self._claim_binding(context),
+                **({"after": declared} if agent is not None else {}),
             )
         except _pg.LeaseRefused as exc:
             raise self._lease_refused(exc) from exc
@@ -3308,7 +3597,9 @@ class WorkApplication:
         return self._claim_complete(arguments, context, current_basis=True)
 
     def _claim_complete(self, arguments: dict[str, Any], context: InvocationContext,
-                        *, current_basis: bool = False) -> dict[str, Any]:
+                        *, current_basis: bool = False,
+                        declares_agent: bool = False) -> dict[str, Any]:
+        agent = _declared_agent(arguments.get("agent")) if declares_agent else None
         lease_id = _required_text(arguments.get("lease_id"), "lease_id")
         run_id = _required_text(arguments.get("run_id"), "run_id")
         checkpoint = arguments.get("checkpoint") if current_basis else None
@@ -3347,6 +3638,10 @@ class WorkApplication:
                 )
             except _pg.LeaseRefused as exc:
                 raise self._lease_refused(exc) from exc
+            if declares_agent:
+                self.backend.record_lease_agent(
+                    self.store, cur, lease=report, actor=actor, operation="report", agent=agent,
+                )
             return {
                 "repo_id": self.repo_id,
                 "report": report,
@@ -3362,6 +3657,7 @@ class WorkApplication:
             context, "report_outcome_current" if current_basis else "report_outcome",
             {**arguments, "summary": summary, "payload": payload, "checks": checks},
             effect,
+            digest_exclude=frozenset({"agent"} if declares_agent else ()),
             digest_binding={"client_id": binding["client_id"], "grant_id": binding["grant_id"]},
         )
         report = result["report"]
@@ -4485,6 +4781,7 @@ class WorkApplication:
                 "invalid-arguments", "note_type and summary are required", 422
             )
         _refuse_decision_like_event_type(note_type)
+        _refuse_task_event_type(note_type)
         item = self.backend.get_work_item(self.store, item_id)
         if item is None:
             raise ApplicationRejection(
