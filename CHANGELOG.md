@@ -4,6 +4,7 @@
 
 - `scripts/s4_shard_material.py freeze --archive` and `scripts/s4_shard_compare.py --archive` read shards from an archive repository that holds copies from many checkouts. They take one owning name at a time and every distinct line once. `names` lists the owning names. `freeze` now refuses more than 100,000 lines, the limit of one manifest.
 - **Fix:** `scripts/s4_shard_import.py undo` could not remove an import from a storage with tens of thousands of records: two references had no index, so each deleted row read a whole table until the 10-second statement limit ended it. The undo now has both indexes while it runs, and `--statement-seconds` raises the limit. Nothing was changed when it stopped.
+- **Fix:** `scripts/s4_shard_import.py undo` searched all of Work for rows that name the import while every write to Work waited. With a million rows that took longer than the 10-second limit, so it refused. It now searches before it takes its locks, and under them reads only the rows written since.
 
 ## 0.39.0
 
