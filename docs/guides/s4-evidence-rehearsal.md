@@ -153,15 +153,18 @@ commits.
   later prints the counts of that moment, with rows added since then included.
 - It searches the `work` schema only. References in other schemas, in files, in
   tickets or in abbreviated form are not found.
-- It takes its locks before it searches, on every table of Work, all at once and
-  without waiting. If the database stays busy for 5 seconds it refuses and nothing is
-  changed; run it again. While it runs, reads of Work go on and every write to Work
-  waits, so use a quiet moment. The time grows with everything in Work and the import
-  storage: with 20,000 made-up records and 20,000 other rows it took about 4 seconds
-  on a disposable database, and longer on a busy computer. A service write with a shorter lock timeout fails in that time and
-  can be repeated.
-- No single statement of the undo may take longer than 10 seconds; then it refuses and
-  nothing is changed. `--statement-seconds` raises that. Try it with `--dry-run` on a
+- It searches twice. The first search reads every row of Work and locks nothing. Then
+  it locks every table of Work, all at once and without waiting, and reads only the
+  rows written since. If the database stays busy for 5 seconds it refuses and nothing
+  is changed; run it again. A row changed or removed between the searches counts
+  there too, so that can only cause a refusal.
+- While it holds the locks, reads of Work go on and every write to Work waits, so use a
+  quiet moment. A service write with a shorter lock timeout fails in that time and can
+  be repeated. The locked part grows with the import storage. The search grows with
+  Work: with a million small rows it took about half a minute on a disposable
+  database. `approve` makes the same search and holds up no write to Work.
+- No single statement under the locks may take longer than 10 seconds; then it refuses
+  and nothing is changed. `--statement-seconds` raises that. Try it with `--dry-run` on a
   disposable database of the same size first.
 - For the time of the undo it adds two indexes to the import storage. They are gone
   before it commits. While it drops them, for a moment at the end, reads of the import

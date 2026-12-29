@@ -310,10 +310,46 @@ def test_nothing_in_work_can_be_written_while_the_undo_runs(estate, prepared, mo
                 service.rollback()
             tried.append(table)
 
-    monkeypatch.setattr(tool, "_cited", probe(tool._cited))
-    monkeypatch.setattr(tool, "state", probe(tool.state))
+    hold = tool._hold_tables
+
+    def held(conn):
+        hold(conn)
+        monkeypatch.setattr(tool, "_cited", probe(tool._cited))
+        monkeypatch.setattr(tool, "state", probe(tool.state))
+
+    monkeypatch.setattr(tool, "_hold_tables", held)
     undo(estate, prepared)
     assert len(tried) == 6  # at the search, and before and after the deletions
+
+
+def test_a_row_written_after_the_long_search_is_still_found(estate, prepared, monkeypatch):  # noqa: F811
+    approve(estate, prepared)
+    load(estate, prepared)
+    loaded, hold = everything(estate), tool._hold_tables
+
+    def late(conn):
+        with estate[1]("runtime") as service:
+            cite(service, "sprint", prepared["digest"])
+        hold(conn)
+
+    monkeypatch.setattr(tool, "_hold_tables", late)
+    with pytest.raises(tool.Refused, match='name the imported ones: {"sprint": 1}'):
+        undo(estate, prepared)
+    assert everything(estate)[1:] == loaded[1:]  # the import storage; Work has the late row
+
+
+def test_each_row_is_counted_once_beside_an_open_transaction(estate, prepared):  # noqa: F811
+    event = json.loads(prepared["manifest"])["entries"][0]["event_id"]
+    with estate[1]("runtime") as service, estate[1]("runtime") as other:
+        cite(other, "sprint", event)
+        other.commit()  # older than the open transaction
+        service.execute("SELECT pg_current_xact_id()")
+        cite(other, "sprint", event)
+        other.commit()  # newer, and so only read under the lock
+        named = approve(estate, prepared)["event_ids_elsewhere"]
+        assert named == {"sprint": 2}
+        load(estate, prepared)
+        undo(estate, prepared, allow_event_ids=named)
 
 
 def test_event_ids_named_before_the_import_do_not_trap_it(estate, prepared):  # noqa: F811
@@ -495,7 +531,7 @@ def test_command_line(estate, prepared, monkeypatch, capsys):  # noqa: F811
     assert "refused" in run("importer", "import", str(directory), status=1)
     assert "refused" in run("migration", "undo", "--expect-state", "0" * 64, status=1)
     loaded, cited = everything(estate), tool._cited
-    monkeypatch.setattr(tool, "_cited", lambda conn, digest: conn.execute("SELECT pg_sleep(1.5)"))
+    monkeypatch.setattr(tool, "_cited", lambda conn, *_: conn.execute("SELECT pg_sleep(1.5)"))
     assert "a statement took too long" in run(
         "migration", "undo", "--statement-seconds", "1", status=1
     )

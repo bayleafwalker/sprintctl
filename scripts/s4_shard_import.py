@@ -103,11 +103,12 @@ def run_import(conn, digest: str, materials: list[bytes], *, dry_run: bool = Fal
     return {"records": len(receipts), "already_imported": repeat, "receipts": receipts}
 
 
-def _cited(conn, digest: str) -> tuple[dict, dict]:
+def _cited(conn, digest: str, written: str = "true") -> tuple[dict, dict]:
     """Rows of Work that name this import, and rows that name an event id in it.
 
     Two counts for each table. An event id belongs to the event, so rows may have
     named it before the import. Everything else exists only because of the import.
+    `written` is a condition on when a row `r` was written.
     """
     from psycopg import sql
 
@@ -116,29 +117,29 @@ def _cited(conn, digest: str) -> tuple[dict, dict]:
         conn, "SELECT relname FROM pg_class WHERE relkind IN ('r','p') "
         "AND relnamespace='work'::regnamespace ORDER BY relname"
     ):
-        rows = sql.SQL("SELECT * FROM work.{}").format(sql.Identifier(table))
+        rows = sql.SQL(written)
         if table == "evidence_item":  # not the import's own items, nor what the importer wrote
             rows += sql.SQL(
-                " WHERE kind<>'historical-source/v1' AND (repo_id,run_id) NOT IN (SELECT "
+                " AND r.kind<>'historical-source/v1' AND (r.repo_id,r.run_id) NOT IN (SELECT "
                 "repo_id,run_id FROM work_evidence.historical_manifest WHERE manifest_sha256={})"
             ).format(digest)
-        found = dict(_all(conn, sql.SQL(
-            "WITH ours(token,event) AS MATERIALIZED ("
-            "SELECT event_id,true FROM work_evidence.historical_expected WHERE manifest_sha256={0} "
-            "UNION SELECT split_part(content_digest,':',2),false "
+        # Each row is read once and looked up in two hashed lists, so the time
+        # follows the size of Work and not the size of the import.
+        found = _all(conn, sql.SQL(
+            "SELECT count(*) FILTER (WHERE named.import),count(*) FILTER (WHERE named.event) "
+            "FROM work.{1} r CROSS JOIN LATERAL (SELECT "
+            "bool_or(m[1] IN (SELECT split_part(content_digest,':',2) "
             "FROM work_evidence.historical_expected WHERE manifest_sha256={0} "
-            "UNION SELECT split_part(v,':',2),false FROM work_evidence.historical_receipt, "
+            "UNION ALL SELECT split_part(v,':',2) FROM work_evidence.historical_receipt, "
             "unnest(ARRAY[item_id,entry_digest]) v WHERE manifest_sha256={0} "
-            "UNION SELECT {0},false) "
-            "SELECT o.event,count(DISTINCT t.n) FROM (SELECT row_number() OVER () AS n,"
-            "to_jsonb(r)::text AS body FROM ({1}) r) t CROSS JOIN LATERAL "
-            "regexp_matches(t.body,'[0-9a-f]{{64}}|ad:[0-9A-HJKMNP-TV-Z]{{26}}','g') m "
-            "JOIN ours o ON o.token=m[1] GROUP BY o.event"
-        ).format(digest, rows)))
-        if found.get(False):
-            imported[table] = found[False]
-        if found.get(True):
-            events[table] = found[True]
+            "UNION ALL SELECT {0})) AS import, "
+            "bool_or(m[1] IN (SELECT event_id FROM work_evidence.historical_expected "
+            "WHERE manifest_sha256={0})) AS event FROM regexp_matches(to_jsonb(r)::text,"
+            "'[0-9a-f]{{64}}|ad:[0-9A-HJKMNP-TV-Z]{{26}}','g') m) named WHERE {2}"
+        ).format(digest, sql.Identifier(table), rows))[0]
+        for count, where in zip(found, (imported, events), strict=True):
+            if count:
+                where[table] = count
     return imported, events
 
 
@@ -159,6 +160,16 @@ def undo(conn, digest: str, **options) -> dict:
     """Remove one approved manifest and everything imported under it, or nothing."""
     from psycopg.errors import LockNotAvailable
 
+    # Work can hold a million rows, and reading them all takes long. So that is
+    # done before anything is locked, for every row whose transaction had ended
+    # by then. The rest, later rows included, are read under the lock.
+    with conn.transaction():
+        _prepare(conn)
+        _need(_all(conn, "SELECT 1 FROM work_evidence.historical_manifest "
+                   "WHERE manifest_sha256=%s", (digest,)), "no such import")
+        oldest = _one(conn, "SELECT pg_snapshot_xmin(pg_current_snapshot())::xid::text")[0]
+        earlier = _cited(conn, digest, f"age(r.xmin)>age('{int(oldest)}'::xid)")
+    options["searched"] = oldest, earlier
     until = time.monotonic() + PATIENCE_SECONDS
     while True:
         try:
@@ -168,7 +179,7 @@ def undo(conn, digest: str, **options) -> dict:
             time.sleep(0.05)
 
 
-def _undo(conn, digest: str, *, expect_state: str | None = None,
+def _undo(conn, digest: str, *, searched: tuple, expect_state: str | None = None,
           allow_event_ids: dict | None = None, dry_run: bool = False,
           statement_seconds: int = STATEMENT_SECONDS) -> dict:
     """The storage refuses every deletion, so its owner suspends those guards inside
@@ -189,7 +200,14 @@ def _undo(conn, digest: str, *, expect_state: str | None = None,
         )
         _need(found, "no such import")
         repo_id, run_id = found[0]
-        imported, events = _cited(conn, digest)
+        # A row that was changed or removed since the search counts there too, so
+        # it can only cause a refusal. The next run then sees it as it is.
+        oldest, earlier = searched
+        later = _cited(conn, digest, f"age(r.xmin)<=age('{int(oldest)}'::xid)")
+        imported, events = (
+            {table: a.get(table, 0) + b.get(table, 0) for table in sorted({*a, *b})}
+            for a, b in zip(earlier, later, strict=True)
+        )
         _need(not imported, "other records name the imported ones: " + json.dumps(imported))
         _need(events == (allow_event_ids or {}),
               "other records name imported event ids: " + json.dumps(events))
