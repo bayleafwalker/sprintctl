@@ -276,7 +276,9 @@ result's `sprint` is `{id, name, opened}`.
 **Update.** A field that already has the value sent is left alone; `null` clears
 `priority` and `assignee`. `status` follows the item transitions: `done` accepts
 an `active` item, `cancelled` records a `withdraw` decision, and `pending` needs
-`reason` (`rework`, `partial`, `abandoned`). A closed item cannot be reopened.
+`reason` (`rework`, `partial`, `abandoned`). `done` and `blocked` on an item
+that is not `active` take both steps (through `active`) in one transaction, each
+under its own rule; the `item-updated` event lists them in `changes.status.steps`. A closed item cannot be reopened.
 In results a closed item has status `done` and its `resolution`.
 
 Refusals: `sprint-id-required`, `sprint-not-found`, `item-not-found`,

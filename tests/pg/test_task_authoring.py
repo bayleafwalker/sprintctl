@@ -303,9 +303,9 @@ def test_update_several_fields_at_once_and_an_unchanged_one(repo):
 
 def test_a_refused_field_leaves_the_whole_update_undone(repo):
     item_id = _task(repo)
+    pg.add_dep(repo, _task(repo), item_id)
     refused = _refused(lambda: _update(repo, item_id, title="T2", description="D", status="done"))
-    assert refused.code == "invalid-transition"
-    assert "set status to active first" in refused.message
+    assert refused.code == "invalid-transition" and "blockers" in refused.message
     item = _item(repo, item_id)
     assert (item["title"], item["description"], item["status"]) == ("A task", "", "pending")
     assert _events(repo, item_id, "item-edited") == []
@@ -334,8 +334,6 @@ def test_update_replay_and_conflicting_replay(repo):
 @pytest.mark.parametrize("status,resolution", [("done", "accepted"), ("cancelled", "withdrawn")])
 def test_close_and_a_closed_task_stays_closed(repo, status, resolution):
     item_id = _task(repo)
-    if status == "done":
-        _update(repo, item_id, status="active")
     closed = _update(repo, item_id, status=status, agent="Kajo")
     assert (closed["item"]["status"], closed["item"]["resolution"]) == ("done", resolution)
     decisions = pg.list_decisions(repo, item_id)
@@ -347,6 +345,71 @@ def test_close_and_a_closed_task_stays_closed(repo, status, resolution):
         assert "create a new task" in refused.message
     # Its text can still be corrected, as with item edit and priority.
     assert _update(repo, item_id, title="Fixed")["changed"] == ["title"]
+
+
+@pytest.mark.parametrize("start,status,steps", [
+    ("pending", "done", ["active", "done"]),
+    ("pending", "blocked", ["active", "blocked"]),
+    ("pending", "cancelled", ["cancelled"]),
+    ("active", "done", ["done"]),
+    ("active", "cancelled", ["cancelled"]),
+    ("blocked", "done", ["active", "done"]),
+    ("blocked", "cancelled", ["cancelled"]),
+])
+def test_one_call_takes_the_owners_steps_and_records_them(repo, start, status, steps):
+    item_id = _task(repo)
+    if start != "pending":
+        _update(repo, item_id, status=start)
+    arguments = {"item_id": item_id, "status": status, "idempotency_key": _key()}
+    first = _invoke(repo, "work.item.update-v1", arguments)
+    expected = {"status": "done" if status == "cancelled" else status}
+    assert first["item"]["status"] == expected["status"]
+    event = _events(repo, item_id, "item-updated")[-1]
+    assert event["payload"]["changes"]["status"] == {"from": start, "to": status, "steps": steps}
+    events = len(_events(repo, item_id))
+    assert _invoke(repo, "work.item.update-v1", arguments) == first
+    assert len(_events(repo, item_id)) == events
+    assert len(pg.list_decisions(repo, item_id)) == (status in ("done", "cancelled"))
+
+
+@pytest.mark.parametrize("status", ["done", "blocked"])
+def test_dependencies_refuse_the_chain_as_they_refuse_its_first_step(repo, status):
+    item_id = _task(repo)
+    pg.add_dep(repo, _task(repo), item_id)
+    for target in ("active", status):
+        refused = _refused(lambda: _update(repo, item_id, status=target))
+        assert refused.code == "invalid-transition" and "blockers" in refused.message
+    assert _item(repo, item_id)["status"] == "pending"
+    # Cancelling needs no start, so a dependency does not stop it.
+    assert _update(repo, item_id, status="cancelled")["item"]["resolution"] == "withdrawn"
+
+
+@pytest.mark.parametrize("status", ["done", "blocked"])
+def test_a_refused_second_step_leaves_nothing(repo, monkeypatch, status):
+    item_id = _task(repo)
+    real = pg._set_work_item_status_locked
+    taken: list[str] = []
+
+    def refuse_the_second(store, wi, ident, step, *args, **kwargs):
+        if taken:
+            raise pg.InvalidTransition("the owner refuses this step")
+        taken.append(step)
+        real(store, wi, ident, step, *args, **kwargs)
+
+    arguments = {
+        "item_id": item_id, "title": "T2", "description": "D", "status": status,
+        "idempotency_key": _key(),
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(pg, "_set_work_item_status_locked", refuse_the_second)
+        refused = _refused(lambda: _invoke(repo, "work.item.update-v1", arguments))
+    assert refused.code == "invalid-transition" and taken == ["active"]
+    item = _item(repo, item_id)
+    assert (item["status"], item["title"], item["description"]) == ("pending", "A task", "")
+    assert [e["event_type"] for e in _events(repo, item_id)] == ["item-created"]
+    assert pg.list_decisions(repo, item_id) == []
+    # The key was not spent.
+    assert _invoke(repo, "work.item.update-v1", arguments)["item"]["status"] == status
 
 
 def test_a_started_task_is_reopened_to_pending_with_a_reason(repo):
@@ -375,7 +438,7 @@ def test_status_of_a_review_gated_task_is_refused(repo, contract):
             acceptance_contract=contract,
         )
     repo.conn.commit()
-    for status in ("active", "cancelled", "done"):
+    for status in ("active", "blocked", "cancelled", "done"):
         refused = _refused(lambda: _update(repo, item_id, status=status))
         assert refused.code == "review-required", status
         assert "reviewer" in refused.message
@@ -425,6 +488,7 @@ def test_a_description_under_verification_cannot_be_moved(repo):
     assert report["report"]["disposition"] == "awaiting-verification"
     refused = _refused(lambda: _update(repo, item_id, description="moved"))
     assert refused.code == "work-awaiting-verification"
+    assert _refused(lambda: _update(repo, item_id, status="done")).code == "review-required"
 
 
 @pytest.mark.parametrize("status,lease_state", [

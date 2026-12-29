@@ -3985,15 +3985,22 @@ def _refuse_review_gated(store: PgStore, cur: Any, item_id: int) -> None:
 def set_task_status(
     store: PgStore, cur: Any, item: Mapping[str, Any], status: str, *,
     principal_id: str, actor: str, reason: str | None,
-) -> None:
+) -> list[str]:
     """Move a locked, open task to ``status`` under the owner's transition rules.
 
     ``cancelled`` is a ``withdraw`` decision; ``done`` is the existing
-    ``active -> done`` accept.
+    ``active -> done`` accept.  Where the owner reaches ``done`` or ``blocked``
+    only through ``active``, both steps are taken here, each under the rule it
+    would meet on its own, and a refused step leaves neither (the caller's
+    transaction).  Returns the statuses passed through, ``status`` last.
     """
     item_id = int(item["id"])
     _refuse_review_gated(store, cur, item_id)
+    _refuse_awaiting_verification(cur, store, item_id)
     _refuse_other_lease(store, cur, item_id, principal_id, "status")
+    steps = [status]
+    if status in ("done", "blocked") and status not in VALID_TRANSITIONS[item["status"]]:
+        steps.insert(0, "active")
     try:
         if status == "cancelled":
             if reason is not None:
@@ -4002,16 +4009,16 @@ def set_task_status(
                 "withdraw", actor=actor, rationale="cancelled through work.item.update-v1",
             ))
         else:
-            _set_work_item_status_locked(
-                store, _WorkItemInTransactionPg(store), item_id, status, actor, reason=reason,
-            )
+            for step in steps:
+                _set_work_item_status_locked(
+                    store, _WorkItemInTransactionPg(store), item_id, step, actor, reason=reason,
+                )
     except InvalidTransition as exc:
         hint = ""
-        if status == "done" and item["status"] != "active":
-            hint = "; set status to active first"
-        elif status == "pending" and reason is None:
+        if status == "pending" and reason is None:
             hint = f"; send reason, one of: {', '.join(RELEASE_REASONS)}"
         raise TaskRefused("invalid-transition", f"{exc}{hint}") from exc
+    return steps
 
 
 def set_task_description(

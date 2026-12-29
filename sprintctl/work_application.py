@@ -1986,11 +1986,11 @@ class WorkApplication:
                         "task cannot be reopened; create a new task that refers to it",
                         409,
                     )
-                self.backend.set_task_status(
+                steps = self.backend.set_task_status(
                     self.store, cur, item, status,
                     principal_id=principal_id, actor=actor, reason=reason,
                 )
-                changes["status"] = {"from": current, "to": status}
+                changes["status"] = {"from": current, "to": status, "steps": steps}
             if plain or changes:
                 self.backend.set_task_fields(self.store, cur, item_id, plain)
             updated = self.backend.get_work_item(self.store, item_id)
