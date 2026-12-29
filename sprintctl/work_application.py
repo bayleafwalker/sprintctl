@@ -1970,13 +1970,22 @@ class WorkApplication:
             }
             for name, value in plain.items():
                 changes[name] = {"from": item[name], "to": value}
-            if "description" in fields and fields["description"] != item["description"]:
-                self.backend.set_task_description(
-                    self.store, cur, item_id, fields["description"],
-                    principal_id=principal_id, actor=actor,
+            description_changes = (
+                "description" in fields and fields["description"] != item["description"]
+            )
+            for name, changing in (
+                ("title", "title" in plain), ("description", description_changes),
+            ):
+                if changing:
+                    self.backend.refuse_task_text_change(
+                        self.store, cur, item, name, principal_id=principal_id,
+                    )
+            if description_changes:
+                edited = self.backend.set_task_description(
+                    self.store, cur, item_id, fields["description"], actor=actor,
                 )
-                # The text is on the item-edited event.
-                changes["description"] = {"changed": True}
+                # Both texts are on that item-edited event.
+                changes["description"] = {"event_id": edited["event_id"]}
             current = _task_status(item)
             if status is not None and status != current:
                 if item["status"] == "done":

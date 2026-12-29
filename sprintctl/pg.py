@@ -3967,13 +3967,18 @@ def _refuse_other_lease(
     )
 
 
-def _refuse_review_gated(store: PgStore, cur: Any, item_id: int) -> None:
+def _review_gated(store: PgStore, cur: Any, item_id: int) -> bool:
+    """Whether the item needs more than its lease holder's report."""
     requirements = set(verification_config(cur, store, item_id)["requirements"])
-    if not (
+    return bool(
         _requires_browser_review(cur, store.repo_id, item_id)
         or _independent.required(cur, store.repo_id, item_id)
         or requirements - _releases.HOLDER_REQUIREMENTS
-    ):
+    )
+
+
+def _refuse_review_gated(store: PgStore, cur: Any, item_id: int) -> None:
+    if not _review_gated(store, cur, item_id):
         return
     raise TaskRefused(
         "review-required",
@@ -4021,14 +4026,29 @@ def set_task_status(
     return steps
 
 
-def set_task_description(
-    store: PgStore, cur: Any, item_id: int, description: str, *,
-    principal_id: str, actor: str,
+def refuse_task_text_change(
+    store: PgStore, cur: Any, item: Mapping[str, Any], what: str, *, principal_id: str
 ) -> None:
-    """Edit a description, which is the basis leases and reviews are bound to."""
-    _refuse_other_lease(store, cur, item_id, principal_id, "description")
+    """Refuse to change the ``title`` or ``description`` of a locked task while
+    someone works on it or judges it, or after it was closed through review:
+    the text is what they were asked to do and what was accepted.
+    """
+    item_id = int(item["id"])
+    if item["status"] == "done" and _review_gated(store, cur, item_id):
+        raise TaskRefused(
+            "review-required",
+            f"item #{item_id} was closed under independent review, so its {what} cannot "
+            "change; add a comment",
+        )
+    _refuse_other_lease(store, cur, item_id, principal_id, what)
     _refuse_awaiting_verification(cur, store, item_id)
-    _workitemcore.update_work_item_description(
+
+
+def set_task_description(
+    store: PgStore, cur: Any, item_id: int, description: str, *, actor: str
+) -> dict:
+    """Edit a description; the ``item-edited`` event keeps both texts."""
+    return _workitemcore.update_work_item_description(
         _WorkItemInTransactionPg(store), item_id, description, actor=actor,
     )
 

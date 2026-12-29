@@ -343,8 +343,16 @@ def test_close_and_a_closed_task_stays_closed(repo, status, resolution):
         refused = _refused(lambda: _update(repo, item_id, status=reopened))
         assert refused.code == "item-terminal"
         assert "create a new task" in refused.message
-    # Its text can still be corrected, as with item edit and priority.
-    assert _update(repo, item_id, title="Fixed")["changed"] == ["title"]
+    # Without review, its text can still be corrected, with from and to recorded.
+    assert _update(repo, item_id, title="Fixed", description="Why")["changed"] == [
+        "description", "title",
+    ]
+    changes = _events(repo, item_id, "item-updated")[-1]["payload"]["changes"]
+    assert changes["title"] == {"from": "A task", "to": "Fixed"}
+    (edited,) = _events(repo, item_id, "item-edited")
+    assert changes["description"] == {"event_id": edited["id"]}
+    assert edited["actor"] == "bot:kotona/grok"
+    assert (edited["payload"]["previous_description"], edited["payload"]["description"]) == ("", "Why")
 
 
 @pytest.mark.parametrize("start,status,steps", [
@@ -455,11 +463,11 @@ def test_another_principals_live_lease_blocks_status_and_description(repo):
     item_id = _task(repo)
     lease, _run_id = _claim(repo, item_id, _context("Vire"))
     for change in ({"status": "done"}, {"status": "cancelled"}, {"status": "blocked"},
-                   {"description": "moved"}):
+                   {"description": "moved"}, {"title": "swapped"}):
         refused = _refused(lambda: _update(repo, item_id, **change))
         assert refused.code == "lease-held", change
-    # Neither is what the lease is bound to.
-    assert _update(repo, item_id, priority=1, title="T2")["changed"] == ["priority", "title"]
+    # Planning fields stay open, and an unchanged title is no change.
+    assert _update(repo, item_id, priority=1, title="A task")["changed"] == ["priority"]
     # An agent name equal to the holder changes nothing.
     refused = _refused(lambda: _update(repo, item_id, status="done", agent="Vire"))
     assert refused.code == "lease-held"
@@ -471,7 +479,7 @@ def test_another_principals_live_lease_blocks_status_and_description(repo):
     assert _update(repo, item_id, status="done")["item"]["resolution"] == "accepted"
 
 
-def test_a_description_under_verification_cannot_be_moved(repo):
+def test_text_under_verification_or_accepted_by_review_cannot_change(repo):
     item_id = _task(repo)
     with repo.conn.cursor() as cur:
         item, revision, revise_count = pg._release_basis_locked(cur, repo.repo_id, item_id)
@@ -486,9 +494,62 @@ def test_a_description_under_verification_cannot_be_moved(repo):
         "idempotency_key": _key(), "checks": [{"name": "tests", "status": "passed"}],
     })
     assert report["report"]["disposition"] == "awaiting-verification"
-    refused = _refused(lambda: _update(repo, item_id, description="moved"))
-    assert refused.code == "work-awaiting-verification"
+    for change in ({"description": "moved"}, {"title": "swapped"}):
+        refused = _refused(lambda: _update(repo, item_id, **change))
+        assert refused.code == "work-awaiting-verification", change
     assert _refused(lambda: _update(repo, item_id, status="done")).code == "review-required"
+    verdict_key = _key()
+    verifier = _context("bot:kotona/verifier", key=verdict_key)
+    verifier.identity.authorities = frozenset({"work.outcome.verify", "work:read", "work:evidence"})
+    checking = _run(repo, verifier)
+    verifier.idempotency_key = None
+    evidence = f"evidence-{uuid.uuid4().hex}"
+    WorkApplication.postgres(repo).invoke("work.evidence.append-v1", {
+        "run_id": checking, "item_id": evidence, "kind": "check", "ref": "log:1",
+        "digest": "sha256:" + "a" * 64, "collector": "verifier", "provenance": {},
+        "claims": [{
+            "claim_type": "observation", "subject": "tests", "confirms": True,
+            "detail": {"report_id": report["report"]["report_id"]},
+        }],
+        "validity": {"basis": "indefinite", "valid_from": "2026-01-01T00:00:00Z",
+                     "valid_until": None, "component_digests": {}},
+        "chain_seq": 0, "chain_prev_digest": None, "idempotency_key": evidence,
+    }, verifier)
+    verifier.idempotency_key = verdict_key
+    WorkApplication.postgres(repo).invoke("work.outcome.verify-v1", {
+        "report_id": report["report"]["report_id"], "item_id": item_id, "run_id": checking,
+        "payload_digest": report["report"]["payload_digest"],
+        "release_digest": lease["basis_release_digest"], "rationale": "checked",
+        "checks": [{"name": "tests", "status": "passed", "evidence_item_id": evidence}],
+        "idempotency_key": verdict_key,
+    }, verifier)
+    assert _item(repo, item_id)["resolution"] == "accepted"
+    for change in ({"description": "moved"}, {"title": "swapped"}):
+        refused = _refused(lambda: _update(repo, item_id, **change))
+        assert refused.code == "review-required", change
+    assert _update(repo, item_id, priority=1)["changed"] == ["priority"]
+
+
+def test_a_task_closed_through_browser_review_keeps_its_text(repo):
+    item_id = _task(repo, require_review=True)
+    lease, run_id = _claim(repo, item_id)
+    report = _invoke(repo, "work.lease.report-outcome-v3", {
+        "lease_id": lease["lease_id"], "run_id": run_id, "outcome": "succeeded",
+        "idempotency_key": _key(),
+    })["report"]
+    with repo.conn.cursor() as cur:
+        pg.accept_reviewed_outcome(
+            cur, repo, item_id=item_id, workspace_id="ws-1", principal_id="human:reviewer:1",
+            actor="reviewer", report_id=report["report_id"],
+            payload_digest=report["payload_digest"],
+            release_digest=lease["basis_release_digest"], rationale="reviewed",
+        )
+    repo.conn.commit()
+    assert _item(repo, item_id)["resolution"] == "accepted"
+    for change in ({"description": "moved"}, {"title": "swapped"}):
+        refused = _refused(lambda: _update(repo, item_id, **change))
+        assert refused.code == "review-required", change
+    assert _item(repo, item_id)["title"] == "A task"
 
 
 @pytest.mark.parametrize("status,lease_state", [

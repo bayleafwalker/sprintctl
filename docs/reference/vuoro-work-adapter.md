@@ -279,13 +279,16 @@ an `active` item, `cancelled` records a `withdraw` decision, and `pending` needs
 `reason` (`rework`, `partial`, `abandoned`). `done` and `blocked` on an item
 that is not `active` take both steps (through `active`) in one transaction, each
 under its own rule; the `item-updated` event lists them in `changes.status.steps`. A closed item cannot be reopened.
-In results a closed item has status `done` and its `resolution`.
+In results a closed item has status `done` and its `resolution`. The
+`item-updated` event gives `from` and `to` for each field; for the description it
+gives the `event_id` of the `item-edited` event, which holds both texts.
 
 Refusals: `sprint-id-required`, `sprint-not-found`, `item-not-found`,
 `item-terminal`, `invalid-transition`, `review-required` (any status change of
-an item that needs more than its holder's report), `lease-held` (status or
-description while another principal's lease is live),
-`work-awaiting-verification` (description while a report waits),
+an item that needs more than its holder's report, and any title or description
+change once such an item is closed), `lease-held` (status, title or description
+while another principal's lease is live),
+`work-awaiting-verification` (title or description while a report waits),
 `event-type-reserved`, `invalid-arguments`, `idempotency-conflict`. The holder's
 own principal is not refused: closing its item settles its lease, and a release
 to `pending` ends it.
