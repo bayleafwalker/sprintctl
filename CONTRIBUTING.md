@@ -8,16 +8,29 @@
 
 ## Setup
 
-Install or update CLI tools:
+Install or update the Sprintctl CLI:
 
 ```sh
 pipx install git+https://github.com/bayleafwalker/sprintctl.git
-pipx install git+https://github.com/bayleafwalker/kctl.git
 pipx upgrade sprintctl
-pipx upgrade kctl
 # or: uv tool install git+https://github.com/bayleafwalker/sprintctl.git
+# or: uv tool upgrade sprintctl
+```
+
+Kctl is optional legacy tooling, not a Sprintctl installation requirement. Its
+retained CLI is for legacy workflows and recovery; the deployed knowledge owner
+is Vuoro Workspace. See the [kctl transition notes](https://github.com/bayleafwalker/kctl#readme)
+and [knowledge review flow](docs/reference/knowledge-review-flow.md).
+
+If you still use retained local kctl workflows, install or refresh it separately:
+
+```sh
+pipx install git+https://github.com/bayleafwalker/kctl.git
+pipx upgrade kctl
 # or: uv tool install git+https://github.com/bayleafwalker/kctl.git
-# or: uv tool upgrade sprintctl kctl
+# or: uv tool upgrade kctl
+# combined refresh when both tools are already installed:
+# uv tool upgrade sprintctl kctl
 ```
 
 Copy the direnv template into the project root and allow it:
@@ -28,6 +41,7 @@ direnv allow
 ```
 
 This scopes `SPRINTCTL_DB` to the project directory. Verify with `echo $SPRINTCTL_DB`.
+The same template also sets `KCTL_DB` for optional retained local kctl workflows.
 
 For repo-local development, prefer running the module entrypoint so you always
 exercise the checked-out source:
@@ -38,8 +52,9 @@ exercise the checked-out source:
 ```
 
 If a globally installed `sprintctl` misses documented flags, keep using the
-repo-local module entrypoint and refresh global tools with
-`pipx upgrade sprintctl && pipx upgrade kctl` (or `uv tool upgrade sprintctl kctl`).
+repo-local module entrypoint and refresh the global Sprintctl install with
+`pipx upgrade sprintctl` (or `uv tool upgrade sprintctl`). Refresh optional
+legacy kctl only when you still use those retained local workflows.
 
 Bootstrap your local sprint state:
 
